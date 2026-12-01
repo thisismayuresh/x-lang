@@ -23,10 +23,13 @@ VS Code extension for the X programming language providing:
 
 ### From Source (Development)
 
-1. Install Python dependencies:
+1. Create a virtual environment for the language server and install its
+   dependencies (the root-level Python package is gone — only the server
+   still needs Python):
    ```bash
    cd vscode-xlang/server
-   pip install -e .
+   python3 -m venv .venv
+   .venv/bin/pip install pygls lsprotocol
    ```
 
 2. Install Node.js dependencies and compile TypeScript:
@@ -173,9 +176,10 @@ server = XLanguageServer()
 
 ## Requirements
 
-- Python 3.10+ (for LSP server)
+- Python 3.10+ (for the LSP server only — create `server/.venv` as above)
 - Node.js 18+ (for VS Code extension)
-- X language package installed (`pip install -e ../..`)
+- The Python `xlang` package (type checker) from **outside this repository** —
+  the implementation here is Rust now; see the migration note at the top
 
 ## License
 
@@ -259,13 +263,17 @@ comment toggling, bracket matching/auto-close, folding.
 ### Python interpreter selection (order tried)
 
 1. `xlang.pythonPath` setting, if non-empty
-2. `<workspace>/.venv/bin/python` … `venv/bin/python` (and the Windows equivalents)
-3. `python3`, then `python`
+2. `<workspace>/vscode-xlang/server/.venv/bin/python` (the server's own
+   venv; Windows `.venv\Scripts\python.exe` equivalent)
+3. `<workspace>/.venv/bin/python` … `venv/bin/python` (and the Windows equivalents)
+4. `python3`, then `python`
 
 Each candidate is probed with `python -c "import pygls"` (5 s timeout) before
-being accepted. On this machine `.venv/bin/python` wins — it is the only Python
-that has `pygls` installed. `PYTHONPATH` is also set to the workspace root so
-`import xlang` resolves regardless of the current working directory.
+being accepted. `PYTHONPATH` is also set to the workspace root so
+`import xlang` resolves regardless of the current working directory — note
+that `xlang/` itself no longer lives in this repository (the implementation
+is Rust now), so type-check diagnostics need the Python package installed
+from outside the repo.
 
 ## 4. What was actually wrong, and what we changed
 
@@ -292,8 +300,8 @@ with zero errors.
 
 | Thing | Where | Why | Needed again? |
 |---|---|---|---|
-| `pygls 2.1.1`, `lsprotocol 2025.0.0`, `cattrs` | `.venv/lib/python3.12/site-packages/` | LSP protocol library for `server.py` | Already present |
-| `x-language 0.1.0` (editable) | `.venv`, points at this repo | So the server can `import xlang` | Already present |
+| `pygls 2.1.1`, `lsprotocol 2025.0.0`, `cattrs` | `server/.venv/` (recreate with the install steps above) | LSP protocol library for `server.py` | After deleting the old root `.venv`, recreate this |
+| `x-language` (editable) | *removed* — was the old root `.venv` pointing at this repo | So the server can `import xlang` | The `xlang/` package is gone from this repo; install it from outside if you want type-check diagnostics |
 | `@vscode/vsce` 4.0.0 | npx cache (`~/.npm/_npx/`) | Packaging tool | Only when repackaging |
 | `vscode-textmate` + `vscode-oniguruma` | `/tmp/opencode/grammartest/` | **Verification only** — tokenized the grammar offline to prove it works | No, throwaway |
 | `vscode-languageclient 10.1.2` | `vscode-xlang/node_modules/` (bundled into the `.vsix`) | Client half of LSP | Already present |
@@ -348,10 +356,11 @@ as any marketplace extension.
 * The extension lives in `~/.vscode/extensions/xlang.xlang-0.1.0/` and is listed
   by `code --list-extensions` as `xlang.xlang@0.1.0`. VS Code loads it on every
   start, automatically, whenever you open a `.x` file. There is no manual step.
-* The Python dependencies live in this repo's `.venv/`, which also survives
-  restarts. The interpreter path is **auto-detected** every activation
-  (`.venv/bin/python`), so it is not a hard-coded absolute path baked into
-  settings.
+* The Python dependencies for the language server live in
+  `vscode-xlang/server/.venv/`, which also survives restarts. The interpreter
+  path is **auto-detected** every activation
+  (`server/.venv/bin/python`, then the workspace `.venv`), so it is not a
+  hard-coded absolute path baked into settings.
 * `x.toml` is read from disk on demand — restarts do not affect it.
 
 Things that **would** make you redo work:
@@ -359,9 +368,8 @@ Things that **would** make you redo work:
 | If you… | Then… |
 |---|---|
 | Edit `src/extension.ts`, `package.json`, `syntaxes/*.json` or `server/server.py` | The installed copy is stale → recompile, repackage, reinstall (§8) |
-| Delete or move the `.venv` | Set `xlang.pythonPath` in settings, or recreate the venv and `pip install pygls lsprotocol` |
-| Delete or move this repository | The editable `x-language` install breaks → `pip install -e .` again |
-| Move the repo to a different path | `xlang.xlang` still works (the extension folder is independent), but re-run `pip install -e .` from the new location |
+| Delete or move `server/.venv` | Set `xlang.pythonPath` in settings, or recreate the venv (`python3 -m venv .venv && .venv/bin/pip install pygls lsprotocol`) |
+| Delete or move this repository | Recreate `server/.venv` as above; there is no editable `xlang` install to break (the package left this repo with the Rust rewrite) |
 | Uninstall the extension | `code --uninstall-extension xlang.xlang` — reversible |
 
 Your VS Code **settings.json was never touched**, so there is nothing to
@@ -403,7 +411,7 @@ server fails to start, the error appears there.
 |---|---|
 | No colors at all | Window not reloaded after install; or the file is not associated with language id `x` (status bar bottom-right should say **X**) |
 | Colors but no completions/squiggles | Look at the **X Language** output channel — usually `pygls` missing from the chosen interpreter |
-| Warning "…is missing pygls" | Set `xlang.pythonPath` to `.venv/bin/python`, or `pip install pygls lsprotocol` into that interpreter |
+| Warning "…is missing pygls" | Set `xlang.pythonPath` to `server/.venv/bin/python`, or `pip install pygls lsprotocol` into that interpreter |
 | Diagnostics differ from `x check` | `x.toml` not found — the server searches upward from the **file's** directory, `x check` searches from your shell's cwd |
 | Ctrl+Click does nothing | The identifier has no declaration in the *same* file — see §11 |
 
