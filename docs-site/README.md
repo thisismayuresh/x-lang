@@ -124,15 +124,18 @@ rather use branch-based deploys, rename `docs-site/` to `docs/` and select
 
 ## Setup
 
-Create and activate the virtual environment, then install the local package:
+The implementation is pure Rust (edition 2024, zero external crates):
 
 ```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -e .
+cargo build --release
+cargo test --release
 ```
 
-The installation provides the `x` command.
+The `xrs` CLI binary (`src/main.rs`) is not yet wired up; until it is, run
+programs in the [browser playground](playground.html) or through the test
+suite. The command reference below describes the intended CLI surface. The
+former Python package (`pyproject.toml`, `xlang/`) has been removed — there
+is nothing to `pip install`.
 
 ## Command-line interface
 
@@ -1342,7 +1345,7 @@ other
 after
 ```
 
-The rules, each covered by the regression corpus:
+The rules, each covered by the test suite:
 
 - Scanning is **positional**: execution starts at the first matching `case`,
   or at `default` when `default` appears first. A `default` placed before the
@@ -1359,8 +1362,7 @@ The rules, each covered by the regression corpus:
   (`1.0` does not match `1`). With no match and no `default`, nothing runs.
 
 Bodies nest arbitrarily deep. This six-level example and its fallthrough
-output are pinned by the corpus row `six level nested switch runs every
-following body`:
+output are pinned by the test suite:
 
 ```x
 function main() {
@@ -4245,70 +4247,33 @@ facilities, not a static concurrency or memory-safety model.
 
 ## Tests
 
-Everything lives under `tests/`: the interpreter tests plus the generated
-regression corpus, so one command runs the whole suite.
-
-### Running the interpreter tests
-
-From the project root (with the virtual environment activated, or prefix the
-commands with `.venv/bin/`):
-
-```sh
-python -m pytest tests/ -q
-```
-
-The equivalent standard-library command is:
+The test suite lives in two places: unit tests sit beside the modules they
+cover (`#[cfg(test)]` under `src/`), and `tests/` holds the integration
+suites — `tests/api.rs` exercises the embedding API end to end (run files,
+diagnostics, multi-file merge, formatting, JSON encoding), `tests/formatter.rs`
+pins the reference formatter's output, and `tests/examples.rs`
+golden-parses every program under `examples/`. One command runs everything:
 
 ```sh
-python -m unittest discover -s tests -v
+cargo test --release
 ```
 
-The tests cover parsing and execution of core syntax, functions, classes,
-access control, final classes, decorators, nested types, namespaces,
-exceptions, all loop forms, pattern matching, destructuring, ASI, equality,
-objects, project configuration and feature flags, source diagnostics and
-type diagnostics, string indexing, grouped project imports, filesystem
-operations, rest/spread, async/await, and OS threads.
+### Continuous integration
 
-### Running the regression corpus
+`.github/workflows/tests.yml` runs on every push and pull request to
+`development` and `main` with three jobs:
 
-[`tests/corpus_data.py`](./tests/corpus_data.py) is a generated module
-holding 1403 regression rows (run, check, error, and format). Each row is one
-source program plus its expected stdout, error, or formatted output, and
-[`tests/test_corpus.py`](./tests/test_corpus.py) executes every row as a
-subtest through the real pipeline:
+- **cargo test**: the full suite above.
+- **playground WASM freshness**: rebuilds the wasm library with
+  `cargo build --release --target wasm32-unknown-unknown --lib` and `cmp`s
+  it against the committed `docs-site/xrs.wasm`, then verifies the
+  committed binary exposes the worker's C-ABI exports
+  (`xrs_execute`, `xrs_format`, …). A stale committed wasm fails the check,
+  so the browser playground can never silently run an old interpreter.
+- **docs-site JS syntax**: `node --check` over every authored `.js` file,
+  skipping the vendored `monaco/` tree.
 
-```sh
-python -m pytest tests/test_corpus.py -q
-```
-
-The runner also works without pytest:
-
-```sh
-python tests/test_corpus.py
-```
-
-Keep a subset of rows with `X_CORPUS_FILTER`, which matches against the row
-id, kind, category, or name:
-
-```sh
-X_CORPUS_FILTER=switch python tests/test_corpus.py
-```
-
-Rows are generated, not hand-written. Regenerating rewrites the module and
-aborts if any authored expectation disagrees with what the interpreter
-actually produces:
-
-```sh
-python tests/generate_corpus.py            # regenerate and verify
-python tests/generate_corpus.py --sample 5 # print sample rows per kind
-python tests/generate_corpus.py --no-verify # write without verifying
-```
-
-Regeneration is deterministic: running the generator twice produces a
-byte-identical module, so a diff after regeneration means the corpus builders
-or the interpreter changed. The corpus lives in the suite's own directory, so
-`python -m pytest tests/ -q` alone runs everything CI runs.
+Docs are deployed separately by `.github/workflows/deploy-docs.yml`.
 
 ## Runnable examples
 
@@ -4682,7 +4647,7 @@ running it can do (read and write files through `System.io.FileSystem`, make
 network requests, spawn threads). Treat running untrusted X code like running
 an untrusted binary — use the browser playground (WebAssembly sandbox) or a
 container for untrusted input. Within that model the interpreter itself is
-hardened, and `tests/test_security.py` pins each property:
+hardened, and the test suite pins each property:
 
 - **No escape into the host runtime.** There is no `eval`, `exec`,
   `compile`, `Function` constructor, `open`, `globals`, `getattr`, or
@@ -4731,8 +4696,8 @@ under it is ticked; Milestone 2 stays unticked until it ships.
     constructor, no `.then`/`.catch`
   - [x] Generic type-parameter enforcement
   - [x] `for ... of` over collections with element-type inference
-  - [x] Security hardening (lexer, printing, durations, literals) with a
-    dedicated `tests/test_security.py` suite
+  - [x] Security hardening (lexer, printing, durations, literals) —
+    covered by the Rust test suite
   - [x] The showcase passes `x check --feature strict_typing=on`
   - [x] Editor completions and hovers for every new feature, in the VS Code
     server and the playground catalog

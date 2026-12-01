@@ -1,10 +1,11 @@
 # X Language project
 
-This project is an experimental Python interpreter for **X Language
-Specification Draft 0.1**. It is intended as a working language prototype and
-learning project, not as a production compiler. The implementation requires
-Python 3.10 or newer. Python 3.11+ uses the standard-library TOML reader;
-Python 3.10 installs the small `tomli` compatibility dependency.
+This project is a Rust implementation of **X Language Specification Draft
+0.1**. The lexer, parser, compiler, bytecode VM, and formatter live in
+`src/` (crate `x-lang`); the browser playground runs the same code compiled
+to WebAssembly. It is a working language prototype and learning project, not
+as a production compiler. The former Python package (`pyproject.toml`,
+`xlang/`) has been removed — there is nothing to `pip install`.
 
 The documentation site is published at
 <https://thisismayuresh.github.io/x-lang/>, including the
@@ -14,15 +15,17 @@ you can try X without installing anything.
 
 ## Setup
 
-Create and activate the virtual environment, then install the local package:
+The implementation is pure Rust (edition 2024, zero external crates):
 
 ```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -e .
+cargo build --release
+cargo test --release
 ```
 
-The installation provides the `x` command.
+The `xrs` CLI binary (`src/main.rs`) is not yet wired up; until it is, run
+programs in the [browser playground](https://thisismayuresh.github.io/x-lang/playground.html)
+or through the test suite. The command reference below describes the
+intended CLI surface.
 
 ## Command-line interface
 
@@ -2760,7 +2763,7 @@ function main() {
 // after
 ```
 
-The rules, each covered by the regression corpus:
+The rules, each covered by the test suite:
 
 - Scanning is **positional**: execution starts at the first matching `case`,
   or at `default` when `default` appears first. A `default` placed before the
@@ -2777,8 +2780,7 @@ The rules, each covered by the regression corpus:
   (`1.0` does not match `1`). With no match and no `default`, nothing runs.
 
 Bodies nest arbitrarily deep. This six-level example and its fallthrough
-output are pinned by the corpus row `six level nested switch runs every
-following body`:
+output are pinned by the test suite:
 
 ```x
 function main() {
@@ -3157,7 +3159,7 @@ running it can do (read and write files through `System.io.FileSystem`, make
 network requests, spawn threads). Treat running untrusted X code like running
 an untrusted binary — use the browser playground (WebAssembly sandbox) or a
 container for untrusted input. Within that model the interpreter itself is
-hardened, and `tests/test_security.py` pins each property:
+hardened, and the test suite pins each property:
 
 - **No escape into the host runtime.** There is no `eval`, `exec`,
   `compile`, `Function` constructor, `open`, `globals`, `getattr`, or
@@ -3206,8 +3208,8 @@ under it is ticked; Milestone 2 stays unticked until it ships.
     constructor, no `.then`/`.catch`
   - [x] Generic type-parameter enforcement
   - [x] `for ... of` over collections with element-type inference
-  - [x] Security hardening (lexer, printing, durations, literals) with a
-    dedicated `tests/test_security.py` suite
+  - [x] Security hardening (lexer, printing, durations, literals) —
+    covered by the Rust test suite
   - [x] The showcase passes `x check --feature strict_typing=on`
   - [x] Editor completions and hovers for every new feature, in the VS Code
     server and the playground catalog

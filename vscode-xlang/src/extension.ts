@@ -40,6 +40,9 @@ function resolvePython(workspaceFolders: readonly vscode.WorkspaceFolder[] | und
     const candidates: string[] = [];
     for (const folder of workspaceFolders ?? []) {
         const root = folder.uri.fsPath;
+        // The LSP keeps its own venv next to server/pyproject.toml.
+        candidates.push(path.join(root, 'vscode-xlang', 'server', '.venv', 'bin', 'python'));
+        candidates.push(path.join(root, 'vscode-xlang', 'server', '.venv', 'Scripts', 'python.exe'));
         candidates.push(path.join(root, '.venv', 'bin', 'python'));
         candidates.push(path.join(root, 'venv', 'bin', 'python'));
         candidates.push(path.join(root, '.venv', 'Scripts', 'python.exe'));

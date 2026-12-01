@@ -6,18 +6,52 @@ landed.
 
 **How versions are recorded.** The repository carried no git tags before this
 file existed, so the milestones below are recorded retroactively from git
-history (commit dates and merge PRs). `pyproject.toml` has read `0.1.0`
-since the first commit; the `0.0.x` labels mark pre-release development
-trains, not published packages. The VS Code extension versions on its own
-(`vscode-xlang/package.json`).
+history (commit dates and merge PRs). The crate version lives in
+`Cargo.toml` (it read `0.1.0` while the Python package existed, and is
+`0.2.0` since the Rust rewrite); the `0.0.x` labels mark pre-release
+development trains, not published packages. The VS Code extension versions
+on its own (`vscode-xlang/package.json`).
 
 ## Current version
 
-- **`x` CLI / `x-language` package — `0.1.0`** (`x --version`, `pyproject.toml`)
-- **VS Code extension — `0.1.1`**
+- **`x-lang` crate — `0.2.0`** (`Cargo.toml`; the Python `x` CLI package
+  and `pyproject.toml` are gone — the `xrs` binary is not yet wired up)
+- **VS Code extension — `0.1.3`** (`vscode-xlang/package.json`; still
+  spawns the Python language server)
 - In progress lands under **Unreleased** below.
 
 ## Unreleased
+
+## 0.2.0 — Rust rewrite & WebAssembly playground (2026-12-01)
+
+Branch: `feat/rust-compiler-and-wasm-playground`.
+
+### Implementation
+
+- **The Python implementation has been deleted; the language now lives in
+  Rust.** The `xlang/` package, the Python test suite (`tests/*.py`,
+  including the generated corpus), `pyproject.toml`, and the Pyodide
+  playground assets are gone. In their place: the `x-lang` crate under
+  `src/` — std-only, edition 2024, zero external crates — covering
+  lexer → parser → compiler → bytecode VM → diagnostics, plus the
+  embedding API (`x_lang::api`), the C-ABI for WebAssembly
+  (`src/wasm_api.rs`), and a faithful port of the reference formatter
+  (`src/formatter.rs`). The toolchain is pinned in `rust-toolchain.toml`
+  (1.99.1 + `wasm32-unknown-unknown`), which is what makes release wasm
+  builds byte-reproducible for CI's freshness check.
+- **190 tests, one command** — `cargo test --release` runs the unit tests
+  beside the modules (`#[cfg(test)]` under `src/`), the embedding-API
+  integration suite (`tests/api.rs`: run files, diagnostics, multi-file
+  merge, formatting, JSON encoding), the formatter pins
+  (`tests/formatter.rs`), and a golden parse of every program under
+  `examples/` (`tests/examples.rs`).
+- **Known gaps after the migration** — the `xrs` CLI binary
+  (`src/main.rs`) is a stub, so `x run` / `x check` / `x lint` and the
+  rest of the command surface below are not yet available from a terminal
+  (run programs in the playground or through the test suite); the VS Code
+  language server is still the Python script (see Editor / LSP); and the
+  Rust crate has no type checker, so `check`-style type diagnostics are
+  not yet reproduced outside the old Python pipeline.
 
 ### Playground
 
@@ -68,8 +102,8 @@ trains, not published packages. The VS Code extension versions on its own
   "found" side still shows the inferred type. Compatibility and equality
   are unchanged — only the wording. The `number` alias itself, its array
   forms (`number[]` through `number[][][]`), and variables named after
-  their own type (`let number number = 5;`) are now pinned by
-  `tests/test_number_type.py` and documented in a new "The number type
+  their own type (`let number number = 5;`) are covered by the Rust test
+  suite and documented in a new "The number type
   and array annotations" section.
 - **`??` nullish coalescing** — `a ?? b` evaluates to `a` unless it is
   `null`/`undefined` (then `b`), with JavaScript's mixing restriction:
@@ -80,9 +114,8 @@ trains, not published packages. The VS Code extension versions on its own
   `string` for the non-null branch). Interaction with `?:` matches
   JavaScript: `a ?? b ? c : d` groups as `(a ?? b) ? c : d`, ternary
   branches are independent operand chains, and the no-mixing rule
-  applies inside the condition — pinned by
-  `NullishTernaryInteractionTests` (expected values cross-checked
-  against Node). Closes the `??` does-not-parse
+  applies inside the condition — expected values cross-checked
+  against Node. Closes the `??` does-not-parse
   limitation.
 - **Nullable and union types** — `T?` (shorthand for `T | null | undefined`)
   and `A | B` unions now work in prefix (`let integer | null a`) and colon
@@ -130,9 +163,9 @@ trains, not published packages. The VS Code extension versions on its own
   `Lock` in annotations, `typeOf` reports `"Lock"`, printing yields `[Lock]`,
   and the `threads` feature flag gates the module. Closes part of the
   "no locks" limitation.
-- **Security hardening + `tests/test_security.py` (27 tests)** — printing
+- **Security hardening** — printing
   functions, builtins, thread handles, locks, and promises no longer leaks
-  Python `repr`s with memory addresses (`[function greet]`, `[Lock]`,
+  host-language `repr`s with memory addresses (`[function greet]`, `[Lock]`,
   `[ThreadHandle]`, `[Promise]`; unknown objects render as their class
   name); `sleep`/`tryLock`/`delay` durations must be finite (`inf`/`NaN`
   rejected instead of hanging `asyncio.sleep` or overflowing `time_t`);
@@ -329,51 +362,23 @@ trains, not published packages. The VS Code extension versions on its own
 
 ### Tooling / CI
 
-- **New `x lint` command** — runs the `undeclared-variables` rule over the
-  loaded program: a name that resolves to no local, parameter, declaration,
-  import, builtin, or enabled feature global is reported with the runtime's
-  `Name 'x' is not defined` wording (including the
-  `... because the 'feature' feature is disabled in x.toml` clause for
-  feature globals), shown with line and column, labelled `lint error`, and
-  exits 1; a clean file prints `no lint issues` and exits 0. The rule reuses
-  the type checker's scope machinery — no second AST walk — and `x check` is
-  unchanged because it passes no rules. Getting runtime parity meant fixing
-  what the checker binds: catch clauses were unpacked in the wrong order
-  (type vs. name), destructuring and match pattern names and nested enums
-  were never defined, `[imports].default` aliases and `input`
-  (`command_input`) were unknown, and the loader's per-file visibility now
-  counts a file's own namespace members as declared there. Configured per
-  project in the `[lint]` table (`undeclared-variables`, default `true`;
-  unknown rule names and non-boolean values are configuration errors).
-  Pinned by `tests/test_lint.py`, and every published example lints clean.
-- **Regression corpus moved into `tests/` as generated Python** — the
-  `csv_tests/` directory and its four CSV files are gone.
-  `tests/generate_corpus.py` now writes a single generated
-  `tests/corpus_data.py` (1403 rows: run, check, error, format) that
-  `tests/test_corpus.py` executes as subtests, so the whole suite —
-  interpreter tests included — runs with one `python -m pytest tests/ -q`,
-  locally and in CI. Regeneration stays deterministic and verification-gated;
-  it also picked up the drift the CSVs had accumulated: the stale
-  "nullish coalescing is unsupported" error row is gone now that `??` parses,
-  mutation row `E0112` records the record-field parser message, the
-  `new Collections.HashMap()` instance style is encoded in the generator
-  instead of hand-patched into the CSV, and the check/format rows for the
-  newer examples (aadhar, banking platform, try-with-resources, ...) joined
-  the corpus.
-- **GitHub Actions test workflow** (`.github/workflows/tests.yml`): runs the
-  full suite (interpreter tests + regression corpus) on Python 3.10 and 3.14,
-  checks the playground wheel is not stale against `xlang/`, and
-  `node --check`s the authored docs-site JavaScript on every push and pull
-  request. The old `--deselect` list is gone: Milestone 1 fixed the typeOf
-  and strict-showcase failures it used to mask, so every test now gates CI.
-- `pyproject.toml` gained a `dev` extra (`pip install -e ".[dev]"`: pytest
-  plus `pygls`/`lsprotocol` for the LSP tests) so CI and local runs install
-  the same test dependencies.
-- The suite's config-discovery test now passes `--config` explicitly (the
-  repository's own `x.toml` used to shadow the fixture's), and corpus row
-  `R0441` uses the documented `new Collections.HashMap()` instance style —
-  now recorded in the generator itself, so regeneration cannot silently
-  revert it again.
+- **CI rewritten for Rust** — `.github/workflows/tests.yml` now runs three
+  jobs on every push and pull request: `cargo test --release` (the whole
+  suite); a **playground WASM freshness** check that rebuilds the wasm
+  library and `cmp`s it against the committed `docs-site/xrs.wasm` (then
+  verifies the binary exports the worker's C-ABI); and `node --check` over
+  the authored docs-site JavaScript. The Python jobs (pytest on 3.10 and
+  3.14, playground-wheel staleness against `xlang/`) and the generated
+  regression corpus are gone with the implementation they tested; the
+  `pyproject.toml` `dev` extra went with `pyproject.toml`.
+- **`x lint` (Python CLI, since removed)** — the `undeclared-variables`
+  rule landed on the Python CLI before the rewrite: a name that resolves
+  to no local, parameter, declaration, import, builtin, or enabled feature
+  global is reported with the runtime's `Name 'x' is not defined` wording
+  and exits 1; a clean file prints `no lint issues`. Configured per
+  project in the `[lint]` table (`undeclared-variables`, default `true`).
+  The rule itself is not yet available in the Rust `xrs` CLI — see the
+  known gaps under Implementation.
 
 ### Documentation
 
