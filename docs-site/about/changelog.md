@@ -19,6 +19,37 @@ trains, not published packages. The VS Code extension versions on its own
 
 ## Unreleased
 
+### Playground
+
+- **The browser playground runs the Rust implementation** — the compiler
+  and VM in `src/` are compiled to WebAssembly (`docs-site/xrs.wasm`) and
+  loaded by `playground/worker.js` through a small C-ABI. Pyodide, the
+  interpreter wheel, and the `x playground` rebuild commands are gone; after
+  changing `src/`, rebuild with
+  `cargo build --release --target wasm32-unknown-unknown --lib` and copy
+  `target/wasm32-unknown-unknown/release/x_lang.wasm` to
+  `docs-site/xrs.wasm`. CI's **playground WASM freshness** job rebuilds and
+  `cmp`s the binary so a stale committed wasm fails the check. Multi-file
+  runs merge helper-file declarations into the entry program (`import`
+  linking is not implemented in this VM yet), and **Format** (Ctrl+S) runs
+  the Rust formatter (`src/formatter.rs`, a port of the reference
+  token-stream printer) and replaces the buffer with the canonical source
+  (or leaves it untouched and reports the error on a lex/parse failure).
+- **Migrating the playground from Pyodide to Rust made it dramatically
+  faster.** Both runtimes were benchmarked head-to-head in Node on the same
+  machine, loading the same X sources through the same JSON interface
+  (median of 7 runs after warmup; outputs verified identical):
+
+  | workload | Pyodide (before) | Rust WASM (now) | speedup |
+  | --- | ---: | ---: | ---: |
+  | Cold start (runtime boot to ready) | 6,942 ms | 101 ms | **69×** |
+  | Hello world (per Run click) | 3.9 ms | 0.1 ms | **30×** |
+  | `fib(24)` recursive (compute-bound) | 22,272 ms | 199 ms | **112×** |
+  | 200k-iteration loop (mixed) | 2,573 ms | 128 ms | **20×** |
+
+  The old stack shipped ~14 MB of Pyodide plus a Python wheel; the new one
+  ships a single ~0.9 MB `xrs.wasm`.
+
 ### Formatter
 
 - **Object literals that do not fit in 80 columns** are broken one
@@ -227,6 +258,26 @@ trains, not published packages. The VS Code extension versions on its own
   does not line up.
 
 ### Editor / LSP
+
+- **The VS Code language server is still Python; a Rust port has been
+  assessed but not started.** Everything under `src/` (lexer, parser,
+  compiler, VM, formatter) is now Rust, but `vscode-xlang/server/server.py`
+  (2,296 lines, `pygls` + `lsprotocol`) still drives editor diagnostics,
+  completions, hover, go-to-definition, references, and code actions by
+  importing the Python `xlang` package (type checker 3,715 lines +
+  module loader 1,011 lines + config — packages that no longer exist in
+  this repository). Assessment summary: lex/parse diagnostics and
+  `textDocument/formatting` map directly onto `x_lang` (the Python server
+  has no formatting handler at all — a Rust port would gain one for free
+  from `format_source`); completion/hover/definition/references are
+  regex-driven (~1,400 lines) and portable as logic or rebuildable on the
+  Rust AST; full diagnostics parity requires porting the type checker and
+  module loader (~5,000+ lines). The extension client
+  (`vscode-xlang/src/extension.ts`) only needs its spawn path changed
+  (drop Python interpreter resolution / `PYTHONPATH`, launch a native
+  binary). The std-only rule applies to the `x-lang` crate (it must keep
+  building for `wasm32-unknown-unknown`); an LSP binary would be a
+  separate target free to take its own dependencies.
 
 - **New completion and hover entries for Milestone 1 features** — the
   language server (`vscode-xlang/server/server.py`) and the playground

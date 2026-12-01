@@ -1,8 +1,9 @@
 # Agent instructions — X language
 
-This repository is the X language prototype: a Python interpreter (`xlang/`),
-CLI (`x`), examples, and a static docs site (`docs-site/`) with a browser
-playground that runs the real interpreter in WebAssembly (Pyodide).
+This repository is the X language prototype: a Rust compiler + bytecode VM
+(`src/`, crate `x-lang`, CLI binary `xrs`), examples, and a static docs site
+(`docs-site/`) with a browser playground that runs the same implementation
+compiled to WebAssembly (`xrs.wasm`).
 
 ## Privacy and fabricated details
 
@@ -20,19 +21,25 @@ only what the user provides.
 
 ## Always verify interpreter changes
 
-Two checks are **mandatory whenever anything under `xlang/` changes** — treat a
+Two checks are **mandatory whenever anything under `src/` changes** — treat a
 change without them as unfinished:
 
 1. **Run the full test suite.** Do not run only a subset while iterating and
    stop there; before you call the change done, run
-   `.venv/bin/python -m pytest tests/ -q` and confirm no *new* failures. (A
-   handful of pre-existing `typeOf`/`strict_typing` failures are known; do not
-   introduce new ones.)
-2. **Recompile the WebAssembly playground wheel.** The docs-site playground
-   ships a wheel built from `xlang/`, so it goes stale the moment the
-   interpreter changes. Rebuild it with `x playground` (or
-   `.venv/bin/python docs-site/playground/build.py`) and confirm
-   `x playground-check` passes.
+   `cargo test --release` and confirm no *new* failures.
+2. **Recompile the WebAssembly playground binary.** The docs-site playground
+   ships `docs-site/xrs.wasm`, so it goes stale the moment `src/` changes.
+   Rebuild it with:
+
+   ```sh
+   cargo build --release --target wasm32-unknown-unknown --lib
+   cp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm
+   ```
+
+   CI's **playground WASM freshness** job `cmp`s a fresh build against the
+   committed file (release builds are byte-reproducible for the toolchain
+   pinned in `rust-toolchain.toml`) and also verifies the worker's C-ABI
+   exports. A stale `xrs.wasm` means the browser playground runs old code.
 
 ## Documentation is part of the change
 
@@ -49,12 +56,12 @@ Update docs in the same change (commit / session) as the code for:
 | New CLI flag, config key, or script | CLI / configuration section of `docs-site/README.md` |
 | Playground / WASM / docs-site change | `docs-site/README.md` **and** `docs-site/about/how-it-works.md` |
 | New file under `docs-site/about/` | Link from the main docs page + how-it-works table if relevant |
-| Public API of `xlang.playground` | The playground tech table / worker notes |
+| Public API of `x_lang::api` | The playground tech table / worker notes |
 | New example that is meant to be published | Nearby prose in `docs-site/README.md` |
 
 ### Which file?
 
-1. **Language / interpreter (`xlang/`, `pyproject.toml`)** →
+1. **Language / interpreter (`src/`, `Cargo.toml`)** →
    - User-facing: `docs-site/README.md` (and root `README.md` if it still
      documents the same topic).
    - Build/packaging notes: `docs-site/README.md` “Browser playground”.
@@ -73,15 +80,20 @@ removed or renamed behaviour.
 
 ### Playground-specific notes
 
-- The worker is an **ES module** (`new Worker(..., { type: "module" })`).
-  Pyodide ≥ 314 rejects classic workers (`importScripts`).
+- The worker is an **ES module** (`new Worker(..., { type: "module" })`) and
+  loads `xrs.wasm` via `fetch` + `WebAssembly.instantiate` (the C-ABI in
+  `src/wasm_api.rs`: `xrs_alloc`, `xrs_execute`, `xrs_format`, …).
 - Monaco (VS Code editor core) is **vendored** under
   `docs-site/playground/monaco/` — do not re-introduce CDN script tags.
 - Completions live in `playground/completions.js` (static catalog) +
   `collectDeclarations`/`inferVarType` in `playground.js`
   (declared names at top level, type-aware members after `.`).
-- After editing `xlang/`, rebuild the wheel: `x playground` or
-  `x playground-watch`. Stale wheel → `x playground-check` fails.
+- After editing `src/`, rebuild the wasm binary:
+  `cargo build --release --target wasm32-unknown-unknown --lib` then
+  `cp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm`.
+  Stale `xrs.wasm` → CI's freshness `cmp` fails.
+- The worker fetches `xrs.wasm` with `cache: "no-store"`; no fingerprint
+  query string is used.
 - Fatal / infrastructure errors (WASM boot, worker crash) go to the
   **fatal bar** under the output pane (`#fatal-bar`). User program errors
   stay in `#errors`. Do not put marketing copy in the fatal bar.
@@ -111,13 +123,13 @@ commit and conventional commit messages).
 ## What “done” means
 
 - Code and docs updated together.
-- For interpreter changes (anything under `xlang/`): run the **whole** test
-  suite — `.venv/bin/python -m pytest tests/ -q` — and confirm no *new*
-  failures. A handful of pre-existing `typeOf` failures may remain; never ignore
-  a new one.
-- Recompile the WebAssembly playground wheel whenever `xlang/` changed
-  (`x playground`, or `x playground-watch` while iterating) and confirm
-  `x playground-check` reports `ok`. A stale wheel means the browser playground
-  runs old interpreter code.
+- For interpreter changes (anything under `src/`): run the **whole** test
+  suite — `cargo test --release` — and confirm no *new* failures.
+- Recompile the WebAssembly playground binary whenever `src/` changed
+  (`cargo build --release --target wasm32-unknown-unknown --lib`, then copy
+  `target/wasm32-unknown-unknown/release/x_lang.wasm` to
+  `docs-site/xrs.wasm`) and confirm a fresh build `cmp`s equal to the
+  committed file. A stale `xrs.wasm` means the browser playground runs old
+  interpreter code.
 - For playground JS: `node --check` on edited `.js` files.
 - Do not commit secrets. Do not invent URLs.

@@ -1,0 +1,3528 @@
+//! The X bytecode virtual machine.
+//!
+//! The VM executes [`Program`] bytecode produced by [`crate::compiler`].
+//! Frames keep their locals in shared [`Rc<RefCell<Value>>`] slot cells
+//! (so closures capture by reference) while expression temporaries live on
+//! a single shared value stack. Exception handlers are ranges on the
+//! function's code; unwinding takes the first containing handler in
+//! registration order (innermost first).
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use crate::bytecode::{
+    ClassParent, ClassProto, Constant, Fallback, FunctionProto, Handler, HandlerKind, MethodProto,
+    NO_CONTEXT, Op, PatternProto, PatternSource, Program, Visibility,
+};
+use crate::diagnostics::{Diagnostic, Position, Span};
+use crate::runtime::{
+    ClassValue, Closure, EnumDef, ExceptionValue, FieldBinding, InstanceValue, IteratorState,
+    Location, MethodBinding, NamespaceValue, Native, NativeHost, ObjectKey, ObjectMap,
+    OverloadGroup, SuperValue, Value, XError, add, add_compound, compare, contains, div,
+    div_compound, is_truthy, loose_equal, mul, mul_compound, negate, plus, rem, spread_values,
+    strict_equal, stringify, sub, sub_compound, type_of, values_equal,
+};
+
+/// Nested-call ceiling; exceeding it raises the reference's recursion error.
+const FRAME_LIMIT: usize = 10_000;
+
+/// Builtin exception hierarchy: child → parent (the reference's
+/// `EXCEPTION_PARENTS`), used when matching `catch` clauses against
+/// [`Value::Exception`] payloads.
+const EXCEPTION_PARENTS: &[(&str, &str)] = &[
+    ("Error", "Throwable"),
+    ("Exception", "Throwable"),
+    ("RuntimeException", "Exception"),
+    ("ArithmeticException", "RuntimeException"),
+    ("TypeException", "RuntimeException"),
+    ("IllegalArgumentException", "RuntimeException"),
+    ("IndexOutOfBoundsException", "RuntimeException"),
+    ("IOException", "Exception"),
+    ("FileSystemException", "IOException"),
+    ("HttpException", "IOException"),
+    ("DatabaseException", "Exception"),
+    ("DatabaseError", "Error"),
+];
+
+/// An exception travelling through the VM.
+#[derive(Clone, Debug)]
+pub enum Unwind {
+    /// An internal error that has not yet passed through a `try`/`finally`
+    /// handler (the reference converts it to a thrown value at that point).
+    Fail(XError),
+    /// A user `throw`, or a converted internal error, with the raise site.
+    Throw { value: Value, location: Location },
+}
+
+impl From<XError> for Unwind {
+    fn from(error: XError) -> Self {
+        Self::Fail(error)
+    }
+}
+
+/// Hidden slot values supplied by a caller that cannot derive them from
+/// the closure (method wrappers and field initializers during class
+/// construction).
+#[derive(Debug, Default)]
+struct HiddenFill {
+    context: Option<Value>,
+    this: Option<Value>,
+    super_: Option<Value>,
+}
+
+/// One activation record.
+struct Frame {
+    closure: Rc<Closure>,
+    /// Index of the next instruction to run.
+    ip: usize,
+    /// Shared slot cells for this invocation.
+    slots: Vec<Rc<RefCell<Value>>>,
+    /// High-water mark of slots the frame has declared (raised by
+    /// `InitLocal`, reset by `CloseTo` and handler entry).
+    slot_top: u16,
+    /// Expression-stack depth at frame entry (handler entry truncates
+    /// back to it).
+    expr_base: usize,
+    /// Exception parked by a `ResourceClose`/`Finally` entry, re-raised
+    /// by `RethrowPending`.
+    pending: Option<Unwind>,
+    /// Arguments this call received (for `JumpIfArgPresent`).
+    argc: usize,
+    /// Set while a constructor frame runs: its `Return` yields the
+    /// instance being constructed instead of the body's value.
+    result_override: Option<Value>,
+}
+
+/// A running X program.
+pub struct Vm<'a> {
+    host: &'a mut dyn NativeHost,
+    /// Per-module bindings (starts empty; the reference's module
+    /// environment). Functions/classes/lets land here.
+    globals: HashMap<String, Value>,
+    /// Names declared `const` at module scope (assignment raises).
+    const_globals: HashSet<String>,
+    /// The builtin layer below `globals` (reads fall through; writes
+    /// mutate in place).
+    builtins: HashMap<String, Value>,
+    /// Shared expression stack across all frames.
+    stack: Vec<Value>,
+    frames: Vec<Frame>,
+    /// Source file name attached to every diagnostic location.
+    source_name: Option<String>,
+    /// `Op::AutoMain` has already invoked `main`.
+    main_called: bool,
+    /// Index of the instruction currently executing (fault site for
+    /// diagnostics).
+    op_ip: usize,
+    /// Classes whose constructor frame is on the stack (final-field
+    /// assignment window).
+    constructor_stack: Vec<Rc<ClassValue>>,
+}
+
+impl<'a> Vm<'a> {
+    /// A VM driving `host` for output/input/args.
+    pub fn new(host: &'a mut dyn NativeHost) -> Self {
+        Self {
+            host,
+            globals: HashMap::new(),
+            const_globals: HashSet::new(),
+            builtins: HashMap::new(),
+            stack: Vec::new(),
+            frames: Vec::new(),
+            source_name: None,
+            main_called: false,
+            op_ip: 0,
+            constructor_stack: Vec::new(),
+        }
+    }
+
+    /// Name recorded in runtime-error locations (`main.x`, …).
+    pub fn set_source_name(&mut self, source_name: impl Into<String>) {
+        self.source_name = Some(source_name.into());
+    }
+
+    /// Install the builtin layer (print, range, exceptions, Object, …).
+    pub fn install_builtins(&mut self) {
+        let args = self.host.program_args().to_vec();
+        crate::builtins::install(&mut self.builtins, &args);
+    }
+
+    /// Run `program` to completion; `Ok` carries the root frame's return
+    /// value (usually what `main` produced).
+    pub fn run(&mut self, program: &Program) -> Result<Option<Value>, Unwind> {
+        let closure = Rc::new(Closure {
+            proto: Rc::clone(&program.root),
+            upvalues: Vec::new(),
+            bound_this: None,
+            parent_class: None,
+        });
+        self.push_frame(closure, Vec::new(), HiddenFill::default())?;
+        self.run_until(0)?;
+        Ok(self.stack.pop())
+    }
+
+    /// Run instructions until the frame depth drops below `floor`,
+    /// unwinding faults to handlers within that range. An unwind that
+    /// would cross `floor` is handed back to the caller's opcode.
+    fn run_until(&mut self, floor: usize) -> Result<(), Unwind> {
+        while self.frames.len() > floor {
+            match self.step() {
+                Ok(()) => {}
+                Err(mut unwind) => {
+                    if let Unwind::Fail(error) = &mut unwind {
+                        if error.location.is_none() {
+                            error.annotate(self.location_at(self.op_ip));
+                        }
+                    }
+                    self.unwind_to_handler(unwind, floor)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ── the interpreter loop ────────────────────────────────────────────
+
+    /// Execute one instruction on the top frame.
+    fn step(&mut self) -> Result<(), Unwind> {
+        let frame_index = self.frames.len() - 1;
+        let ip = self.frames[frame_index].ip;
+        let proto = Rc::clone(&self.frames[frame_index].closure.proto);
+        if ip >= proto.code.len() {
+            // Defensive: a proto that falls off the end behaves like
+            // `Null; Return`.
+            self.op_ip = ip;
+            return self.do_return(Value::Null);
+        }
+        self.op_ip = ip;
+        self.frames[frame_index].ip = ip + 1;
+        let op = proto.code[ip].clone();
+        self.execute(op, &proto)
+    }
+
+    /// Run the body of one opcode. `proto` is the executing function.
+    fn execute(&mut self, op: Op, proto: &Rc<FunctionProto>) -> Result<(), Unwind> {
+        match op {
+            // ── literals ────────────────────────────────────────────────
+            Op::Constant(index) => {
+                let value = constant_value(&proto.constants[index as usize]);
+                self.stack.push(value);
+            }
+            Op::Null => self.stack.push(Value::Null),
+            Op::Undefined => self.stack.push(Value::Undefined),
+            Op::True => self.stack.push(Value::Bool(true)),
+            Op::False => self.stack.push(Value::Bool(false)),
+
+            // ── stack ───────────────────────────────────────────────────
+            Op::Pop => {
+                self.stack.pop();
+            }
+            Op::PopN(count) => {
+                let count = count as usize;
+                let len = self.stack.len().saturating_sub(count);
+                self.stack.truncate(len);
+            }
+            Op::CloseTo(base) => self.close_to(base),
+            Op::Dup => {
+                let value = self.stack.last().cloned().unwrap_or(Value::Undefined);
+                self.stack.push(value);
+            }
+
+            // ── variables ───────────────────────────────────────────────
+            Op::GetLocal(slot) => {
+                let value = self.read_slot(slot)?;
+                self.stack.push(value);
+            }
+            Op::GetLocalOr(slot, fallbacks) => {
+                let value = self.read_slot_or(slot, &fallbacks)?;
+                self.stack.push(value);
+            }
+            Op::SetLocal(slot) => self.write_slot(slot)?,
+            Op::GetUpvalue(slot) => {
+                let value = self.read_upvalue(slot)?;
+                self.stack.push(value);
+            }
+            Op::GetUpvalueOr(slot, fallbacks) => {
+                let value = self.read_upvalue_or(slot, &fallbacks)?;
+                self.stack.push(value);
+            }
+            Op::SetUpvalue(slot) => self.write_upvalue(slot)?,
+            Op::GetGlobal(index) => {
+                let name = &proto.names[index as usize];
+                let value = self.read_global(name)?;
+                self.stack.push(value);
+            }
+            Op::SetGlobal(index) => self.write_global(index)?,
+            Op::DefineGlobal(index, is_const) => self.define_global(index, is_const)?,
+            Op::InitLocal(slot) => self.init_local(slot)?,
+            Op::MergeOverload(index) => self.merge_overload(index)?,
+            Op::MergeOverloadLocal(slot) => self.merge_overload_local(slot)?,
+            Op::MergeMemberOverload(index) => self.merge_member_overload(index)?,
+            Op::DefineMember(index) => self.define_member(index)?,
+            Op::RebindGlobal(index) => {
+                let name = proto.names[index as usize].clone();
+                let value = self.pop()?;
+                self.globals.insert(name, value);
+            }
+
+            // ── aggregates ──────────────────────────────────────────────
+            Op::NewArray(count) => {
+                let count = count as usize;
+                let len = self.stack.len().saturating_sub(count);
+                let items: Vec<Value> = self.stack.drain(len..).collect();
+                self.stack.push(Value::array(items));
+            }
+            Op::NewObject(count) => {
+                let count = count as usize;
+                let mut map = ObjectMap::new();
+                for _ in 0..count {
+                    let value = self.pop()?;
+                    let key = self.pop()?;
+                    let key = ObjectKey::from_index(&key).ok_or_else(|| {
+                        self.fail(XError::typed(
+                            format!(
+                                "Cannot access key {}: object keys must be strings",
+                                stringify(&key)
+                            ),
+                            "IndexOutOfBoundsException",
+                        ))
+                    })?;
+                    map.set(key, value);
+                }
+                self.stack.push(Value::object(map));
+            }
+            Op::ArrayElement => {
+                let value = self.pop()?;
+                let array = self.pop()?;
+                match array {
+                    Value::Array(items) => {
+                        items.borrow_mut().push(value);
+                        self.stack.push(Value::Array(items));
+                    }
+                    other => {
+                        return Err(self.fail(type_error_for_array_element(&other)));
+                    }
+                }
+            }
+            Op::ArraySpreadElement => {
+                let spread = self.pop()?;
+                let array = self.pop()?;
+                let items = match array {
+                    Value::Array(items) => items,
+                    other => return Err(self.fail(type_error_for_array_element(&other))),
+                };
+                let values = spread_values(&spread)?;
+                items.borrow_mut().extend(values);
+                self.stack.push(Value::Array(items));
+            }
+            Op::ObjectEntry => {
+                let value = self.pop()?;
+                let key = self.pop()?;
+                let object = self.pop()?;
+                match object {
+                    Value::Object(map) => {
+                        let key = ObjectKey::from_index(&key).ok_or_else(|| {
+                            self.fail(XError::typed(
+                                format!(
+                                    "Cannot access key {}: object keys must be strings",
+                                    stringify(&key)
+                                ),
+                                "IndexOutOfBoundsException",
+                            ))
+                        })?;
+                        map.borrow_mut().set(key, value);
+                        self.stack.push(Value::Object(map));
+                    }
+                    other => {
+                        return Err(self.fail(XError::runtime(format!(
+                            "Cannot assign member: {} values do not support object entries",
+                            type_of(&other)
+                        ))));
+                    }
+                }
+            }
+            Op::ObjectSpreadEntry => {
+                let source = self.pop()?;
+                let object = self.pop()?;
+                match object {
+                    Value::Object(map) => {
+                        let entries: Vec<(ObjectKey, Value)> = match &source {
+                            Value::Object(source_map) => source_map
+                                .borrow()
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect(),
+                            Value::Instance(instance) => instance
+                                .fields
+                                .borrow()
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect(),
+                            other => {
+                                return Err(self.fail(XError::runtime(format!(
+                                    "Spread source must be an object, got {}",
+                                    type_of(other)
+                                ))));
+                            }
+                        };
+                        map.borrow_mut().extend(entries);
+                        self.stack.push(Value::Object(map));
+                    }
+                    other => {
+                        return Err(self.fail(XError::runtime(format!(
+                            "Cannot spread into {}",
+                            type_of(&other)
+                        ))));
+                    }
+                }
+            }
+
+            // ── members ─────────────────────────────────────────────────
+            Op::GetProperty(index) => {
+                let name = &proto.names[index as usize];
+                let target = self.pop()?;
+                let value = self.get_member(&target, name, None)?;
+                self.stack.push(value);
+            }
+            Op::GetPropertyCtx(index, context) => {
+                let name = &proto.names[index as usize];
+                let target = self.pop()?;
+                let access = self.context_class(context);
+                let value = self.get_member(&target, name, access.as_ref())?;
+                self.stack.push(value);
+            }
+            Op::SetProperty(index) => {
+                let name = proto.names[index as usize].clone();
+                let value = self.pop()?;
+                let target = self.pop()?;
+                self.set_member(&target, &name, value.clone(), None)?;
+                self.stack.push(value);
+            }
+            Op::SetPropertyCtx(index, context) => {
+                let name = proto.names[index as usize].clone();
+                let value = self.pop()?;
+                let target = self.pop()?;
+                let access = self.context_class(context);
+                self.set_member(&target, &name, value.clone(), access.as_ref())?;
+                self.stack.push(value);
+            }
+            Op::GetIndex => {
+                let index = self.pop()?;
+                let target = self.pop()?;
+                let value = self.read_index(&target, &index, false)?;
+                self.stack.push(value);
+            }
+            Op::GetIndexOpt => {
+                let index = self.pop()?;
+                let target = self.pop()?;
+                let value = self.read_index(&target, &index, true)?;
+                self.stack.push(value);
+            }
+            Op::GetOptionalMember(index, context) => {
+                let name = &proto.names[index as usize];
+                let target = self.pop()?;
+                let value = if target.is_nullish() {
+                    Value::Undefined
+                } else {
+                    let access = self.context_class(context);
+                    match self.get_member(&target, name, access.as_ref()) {
+                        Ok(value) => value,
+                        Err(_) if self.member_absent(&target, name) => Value::Undefined,
+                        Err(error) => return Err(Unwind::Fail(error)),
+                    }
+                };
+                self.stack.push(value);
+            }
+            Op::SetIndex => {
+                let value = self.pop()?;
+                let index = self.pop()?;
+                let target = self.pop()?;
+                self.write_index(&target, &index, value.clone())?;
+                self.stack.push(value);
+            }
+            Op::DeleteIndex => {
+                let index = self.pop()?;
+                let target = self.pop()?;
+                let removed = self.delete_index(&target, &index)?;
+                self.stack.push(Value::Bool(removed));
+            }
+            Op::DeleteMember(index, context) => {
+                let name = proto.names[index as usize].clone();
+                let target = self.pop()?;
+                let access = self.context_class(context);
+                self.delete_member(&target, &name, access.as_ref())?;
+                self.stack.push(Value::Bool(true));
+            }
+            Op::CloseResource(index, context) => {
+                let name = proto.names[index as usize].clone();
+                let resource = self.pop()?;
+                let access = self.context_class(context);
+                self.close_resource(&resource, &name, access.as_ref())?;
+            }
+
+            // ── arithmetic / comparison ─────────────────────────────────
+            Op::Add => self.binary_op(add)?,
+            Op::Sub => self.binary_op(sub)?,
+            Op::Mul => self.binary_op(mul)?,
+            Op::Div => self.binary_op(div)?,
+            Op::Mod => self.binary_op(rem)?,
+            Op::AddAssign => self.compound_op(add_compound)?,
+            Op::SubAssign => self.compound_op(sub_compound)?,
+            Op::MulAssign => self.compound_op(mul_compound)?,
+            Op::DivAssign => self.compound_op(div_compound)?,
+            Op::Update(delta) => {
+                let old = self.pop()?;
+                let updated = update_value(&old, delta).map_err(|error| self.fail(error))?;
+                self.stack.push(updated);
+            }
+            Op::Eq => {
+                let right = self.pop()?;
+                let left = self.pop()?;
+                self.stack.push(Value::Bool(loose_equal(&left, &right)));
+            }
+            Op::Ne => {
+                let right = self.pop()?;
+                let left = self.pop()?;
+                self.stack.push(Value::Bool(!loose_equal(&left, &right)));
+            }
+            Op::StrictEq => {
+                let right = self.pop()?;
+                let left = self.pop()?;
+                self.stack.push(Value::Bool(strict_equal(&left, &right)));
+            }
+            Op::StrictNe => {
+                let right = self.pop()?;
+                let left = self.pop()?;
+                self.stack.push(Value::Bool(!strict_equal(&left, &right)));
+            }
+            Op::Lt => self.compare_op("<")?,
+            Op::Le => self.compare_op("<=")?,
+            Op::Gt => self.compare_op(">")?,
+            Op::Ge => self.compare_op(">=")?,
+            Op::InOp => {
+                let right = self.pop()?;
+                let left = self.pop()?;
+                let result = contains(&left, &right).map_err(|error| self.fail(error))?;
+                self.stack.push(Value::Bool(result));
+            }
+            Op::Neg => {
+                let value = self.pop()?;
+                let result = negate(&value).map_err(|error| self.fail(error))?;
+                self.stack.push(result);
+            }
+            Op::Pos => {
+                let value = self.pop()?;
+                let result = plus(&value).map_err(|error| self.fail(error))?;
+                self.stack.push(result);
+            }
+            Op::Not => {
+                let value = self.pop()?;
+                let result = crate::runtime::logical_not(&value);
+                self.stack.push(result);
+            }
+            Op::Truthy => {
+                let value = self.pop()?;
+                self.stack.push(Value::Bool(is_truthy(&value)));
+            }
+
+            // ── control flow ────────────────────────────────────────────
+            Op::Jump(target) => self.jump(target),
+            Op::JumpIfFalse(target) => {
+                let value = self.pop()?;
+                if !is_truthy(&value) {
+                    self.jump(target);
+                }
+            }
+            Op::JumpIfTrue(target) => {
+                let value = self.pop()?;
+                if is_truthy(&value) {
+                    self.jump(target);
+                }
+            }
+            Op::JumpIfNotNullish(target) => {
+                let value = self.pop()?;
+                if !value.is_nullish() {
+                    self.jump(target);
+                }
+            }
+            Op::JumpIfNullish(target) => {
+                let value = self.pop()?;
+                if value.is_nullish() {
+                    self.jump(target);
+                }
+            }
+            Op::JumpIfArgPresent(param, target) => {
+                let argc = self.frames.last().map_or(0, |frame| frame.argc);
+                if (param as usize) < argc {
+                    self.jump(target);
+                }
+            }
+            Op::SwitchEq => {
+                let right = self.pop()?;
+                let left = self.pop()?;
+                self.stack.push(Value::Bool(values_equal(&left, &right)));
+            }
+
+            // ── functions ───────────────────────────────────────────────
+            Op::Closure(index) => {
+                let child = Rc::clone(&proto.protos[index as usize]);
+                let closure = self.make_closure(child);
+                self.stack.push(Value::Function(closure));
+            }
+            Op::Call(argc) => {
+                let argc = argc as usize;
+                let mut args = Vec::with_capacity(argc);
+                for _ in 0..argc {
+                    args.push(self.pop()?);
+                }
+                args.reverse();
+                let callee = self.pop()?;
+                self.call_value(callee, args)?;
+            }
+            Op::CallSpread => {
+                let spread = self.pop()?;
+                let args = spread_values(&spread)?;
+                let callee = self.pop()?;
+                self.call_value(callee, args)?;
+            }
+            Op::AssertFunction(index) => {
+                let name = &proto.names[index as usize];
+                let value = self.pop()?;
+                if !matches!(
+                    value,
+                    Value::Function(_) | Value::Overloaded(_) | Value::Native(_)
+                ) {
+                    return Err(self.fail(XError::runtime(format!(
+                        "Decorator for '{name}' must return a function"
+                    ))));
+                }
+                self.stack.push(value);
+            }
+            Op::AssertClass(index) => {
+                let name = &proto.names[index as usize];
+                let value = self.pop()?;
+                if !matches!(value, Value::Class(_)) {
+                    return Err(self.fail(XError::runtime(format!(
+                        "Decorator for class '{name}' must return a class"
+                    ))));
+                }
+                self.stack.push(value);
+            }
+            Op::Return => {
+                let value = self.pop().unwrap_or(Value::Null);
+                return self.do_return(value);
+            }
+
+            // ── classes ─────────────────────────────────────────────────
+            Op::Class(index) => self.build_class(index)?,
+            Op::Construct(argc, name_index) => {
+                let argc = argc as usize;
+                let mut args = Vec::with_capacity(argc);
+                for _ in 0..argc {
+                    args.push(self.pop()?);
+                }
+                args.reverse();
+                let callee = self.pop()?;
+                let raw_name = proto.names[name_index as usize].clone();
+                self.construct_value(callee, args, &raw_name)?;
+            }
+            Op::ConstructSpread(name_index) => {
+                let spread = self.pop()?;
+                let args = spread_values(&spread)?;
+                let callee = self.pop()?;
+                let raw_name = proto.names[name_index as usize].clone();
+                self.construct_value(callee, args, &raw_name)?;
+            }
+
+            // ── enums / namespaces ──────────────────────────────────────
+            Op::NewEnum(name_index, members) => {
+                let name = proto.names[name_index as usize].clone();
+                let mut values = Vec::with_capacity(members.len());
+                for (member_name_index, slot) in members {
+                    let member_name = proto.names[member_name_index as usize].clone();
+                    let value = self.read_slot(slot)?;
+                    values.push((Rc::from(member_name.into_boxed_str()), value));
+                }
+                self.stack.push(Value::Enum(Rc::new(EnumDef {
+                    name,
+                    members: values,
+                })));
+            }
+            Op::NewNamespace(label_index) => {
+                let label = proto.names[label_index as usize].clone();
+                self.stack
+                    .push(Value::Namespace(Rc::new(NamespaceValue::labeled(label))));
+            }
+            Op::NamespacePart(part_index, decl_index) => {
+                let part = proto.names[part_index as usize].clone();
+                let decl = proto.names[decl_index as usize].clone();
+                self.namespace_part(&part, &decl)?;
+            }
+
+            // ── iteration ───────────────────────────────────────────────
+            Op::MakeIterator(mode) => {
+                let value = self.pop()?;
+                let iterator = make_iterator(value, mode).map_err(|error| self.fail(error))?;
+                self.stack
+                    .push(Value::Iterator(Rc::new(RefCell::new(iterator))));
+            }
+            Op::IteratorHasNext => {
+                let value = self.pop()?;
+                let has_next = match &value {
+                    Value::Iterator(iterator) => iterator_has_next(iterator),
+                    other => {
+                        return Err(self.fail(XError::runtime(format!(
+                            "Value in for loop is not iterable: {}",
+                            type_of(other)
+                        ))));
+                    }
+                };
+                self.stack.push(Value::Bool(has_next));
+            }
+            Op::IteratorNext => {
+                let value = self.pop()?;
+                let next = match &value {
+                    Value::Iterator(iterator) => iterator_next(iterator)
+                        .ok_or_else(|| self.fail(XError::runtime("iterator exhausted")))?,
+                    other => {
+                        return Err(self.fail(XError::runtime(format!(
+                            "Value in for loop is not iterable: {}",
+                            type_of(other)
+                        ))));
+                    }
+                };
+                self.stack.push(next);
+            }
+
+            // ── program entry ───────────────────────────────────────────
+            Op::AutoMain => self.auto_main()?,
+
+            // ── exceptions ──────────────────────────────────────────────
+            Op::Throw => {
+                let value = self.pop()?;
+                let location = self.location_at(self.op_ip);
+                return Err(Unwind::Throw { value, location });
+            }
+
+            // ── patterns ────────────────────────────────────────────────
+            Op::MatchPattern(pattern_index, value_slot) => {
+                let value = self.read_slot(value_slot)?;
+                let pattern = &proto.patterns[pattern_index as usize];
+                let matched = self.match_pattern(pattern, &value)?;
+                self.stack.push(Value::Bool(matched));
+            }
+            Op::Destructure(pattern_index, value_slot) => {
+                let value = self.read_slot(value_slot)?;
+                let pattern = proto.patterns[pattern_index as usize].clone();
+                self.destructure(&pattern, &value)?;
+            }
+            Op::SafeIndex => {
+                let index = self.pop()?;
+                let target = self.pop()?;
+                let value = match self.read_index(&target, &index, true) {
+                    Ok(value) => value,
+                    Err(_) if self.index_absent(&target, &index) => Value::Null,
+                    Err(error) => return Err(Unwind::Fail(error)),
+                };
+                self.stack.push(value);
+            }
+            Op::ThrowError(name_index, message_index) => {
+                let name = proto.names[name_index as usize].clone();
+                let message = proto.names[message_index as usize].clone();
+                let mut error = XError::typed(message, name);
+                error.annotate(self.location_at(self.op_ip));
+                return Err(Unwind::Fail(error));
+            }
+            Op::RethrowPending => {
+                let pending = self
+                    .frames
+                    .last_mut()
+                    .expect("RethrowPending outside a frame")
+                    .pending
+                    .take()
+                    .expect("RethrowPending without a parked exception");
+                return Err(pending);
+            }
+        }
+        Ok(())
+    }
+
+    // ── slots, upvalues, globals ────────────────────────────────────────
+
+    fn slot_name(&self, slot: u16) -> String {
+        let frame = self.frames.last().expect("slot_name outside a frame");
+        frame
+            .closure
+            .proto
+            .slot_names
+            .get(slot as usize)
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("<slot {slot}>"))
+    }
+
+    fn read_slot(&self, slot: u16) -> Result<Value, Unwind> {
+        let frame = self.frames.last().expect("read_slot outside a frame");
+        let cell = frame
+            .slots
+            .get(slot as usize)
+            .ok_or_else(|| self.fail_raw(XError::runtime(format!("invalid slot {slot}"))))?;
+        let value = cell.borrow().clone();
+        if matches!(value, Value::Unbound) {
+            let name = self.slot_name(slot);
+            return Err(self.fail_raw(XError::runtime(format!("Name '{name}' is not defined"))));
+        }
+        Ok(value)
+    }
+
+    fn read_slot_or(&self, slot: u16, fallbacks: &[Fallback]) -> Result<Value, Unwind> {
+        let frame = self.frames.last().expect("read_slot_or outside a frame");
+        if let Some(cell) = frame.slots.get(slot as usize) {
+            let value = cell.borrow().clone();
+            if !matches!(value, Value::Unbound) {
+                return Ok(value);
+            }
+        }
+        self.walk_fallbacks(fallbacks)
+    }
+
+    fn walk_fallbacks(&self, fallbacks: &[Fallback]) -> Result<Value, Unwind> {
+        for step in fallbacks {
+            match step {
+                Fallback::Local(slot) => {
+                    let frame = self.frames.last().expect("fallback outside a frame");
+                    if let Some(cell) = frame.slots.get(*slot as usize) {
+                        let value = cell.borrow().clone();
+                        if !matches!(value, Value::Unbound) {
+                            return Ok(value);
+                        }
+                    }
+                }
+                Fallback::Upvalue(slot) => {
+                    let frame = self.frames.last().expect("fallback outside a frame");
+                    if let Some(cell) = frame.closure.upvalues.get(*slot as usize) {
+                        let value = cell.borrow().clone();
+                        if !matches!(value, Value::Unbound) {
+                            return Ok(value);
+                        }
+                    }
+                }
+                Fallback::Global(index) => {
+                    let frame = self.frames.last().expect("fallback outside a frame");
+                    let name = &frame.closure.proto.names[*index as usize];
+                    if let Some(value) = self.lookup_global(name) {
+                        return Ok(value);
+                    }
+                    return Err(
+                        self.fail_raw(XError::runtime(format!("Name '{name}' is not defined")))
+                    );
+                }
+            }
+        }
+        let name = self.slot_name(slot_from_first(fallbacks));
+        Err(self.fail_raw(XError::runtime(format!("Name '{name}' is not defined"))))
+    }
+
+    fn write_slot(&mut self, slot: u16) -> Result<(), Unwind> {
+        // Writes leave the value on the stack: assignment is an
+        // expression, and the compiler pairs every parking `SetLocal`
+        // with an explicit `Pop`.
+        let value = self.peek()?;
+        let named = {
+            let frame = self.frames.last().expect("write_slot outside a frame");
+            frame
+                .closure
+                .proto
+                .slot_names
+                .get(slot as usize)
+                .is_some_and(|name| !name.is_empty())
+        };
+        let frame = self.frames.last_mut().expect("write_slot outside a frame");
+        let cell = frame
+            .slots
+            .get(slot as usize)
+            .cloned()
+            .ok_or_else(|| self.fail_raw(XError::runtime(format!("invalid slot {slot}"))))?;
+        if named && matches!(*cell.borrow(), Value::Unbound) {
+            let name = self.slot_name(slot);
+            return Err(self.fail_raw(XError::runtime(format!("Name '{name}' is not defined"))));
+        }
+        *cell.borrow_mut() = value;
+        Ok(())
+    }
+
+    fn read_upvalue(&self, slot: u16) -> Result<Value, Unwind> {
+        let frame = self.frames.last().expect("read_upvalue outside a frame");
+        let cell = frame
+            .closure
+            .upvalues
+            .get(slot as usize)
+            .ok_or_else(|| self.fail_raw(XError::runtime(format!("invalid upvalue {slot}"))))?;
+        let value = cell.borrow().clone();
+        if matches!(value, Value::Unbound) {
+            let name = frame
+                .closure
+                .proto
+                .slot_names
+                .get(slot as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("<upvalue {slot}>"));
+            return Err(self.fail_raw(XError::runtime(format!("Name '{name}' is not defined"))));
+        }
+        Ok(value)
+    }
+
+    fn read_upvalue_or(&self, slot: u16, fallbacks: &[Fallback]) -> Result<Value, Unwind> {
+        let frame = self.frames.last().expect("read_upvalue_or outside a frame");
+        if let Some(cell) = frame.closure.upvalues.get(slot as usize) {
+            let value = cell.borrow().clone();
+            if !matches!(value, Value::Unbound) {
+                return Ok(value);
+            }
+        }
+        self.walk_fallbacks(fallbacks)
+    }
+
+    fn write_upvalue(&mut self, slot: u16) -> Result<(), Unwind> {
+        // Like `write_slot`: the value stays on the stack.
+        let value = self.peek()?;
+        let frame = self.frames.last().expect("write_upvalue outside a frame");
+        let is_const = frame
+            .closure
+            .proto
+            .upvalues
+            .get(slot as usize)
+            .map(|desc| desc.is_const())
+            .unwrap_or(false);
+        let name = frame
+            .closure
+            .proto
+            .upvalues
+            .get(slot as usize)
+            .map(|desc| desc.name())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("<upvalue {slot}>"));
+        let cell = frame
+            .closure
+            .upvalues
+            .get(slot as usize)
+            .cloned()
+            .ok_or_else(|| self.fail_raw(XError::runtime(format!("invalid upvalue {slot}"))))?;
+        if is_const {
+            return Err(self.fail_raw(XError::runtime(format!(
+                "Cannot reassign constant '{name}'"
+            ))));
+        }
+        *cell.borrow_mut() = value;
+        Ok(())
+    }
+
+    fn lookup_global(&self, name: &str) -> Option<Value> {
+        if let Some(value) = self.globals.get(name) {
+            return Some(value.clone());
+        }
+        self.builtins.get(name).cloned()
+    }
+
+    fn read_global(&self, name: &str) -> Result<Value, Unwind> {
+        self.lookup_global(name)
+            .ok_or_else(|| self.fail_raw(XError::runtime(format!("Name '{name}' is not defined"))))
+    }
+
+    fn write_global(&mut self, index: u32) -> Result<(), Unwind> {
+        let name = {
+            let frame = self.frames.last().expect("write_global outside a frame");
+            frame.closure.proto.names[index as usize].clone()
+        };
+        // Like `write_slot`: the value stays on the stack.
+        let value = self.peek()?;
+        if let Some(slot) = self.globals.get_key_value(&name) {
+            let key = slot.0.clone();
+            if self.const_globals.contains(&key) {
+                return Err(self.fail_raw(XError::runtime(format!(
+                    "Cannot reassign constant '{name}'"
+                ))));
+            }
+            self.globals.insert(key, value);
+            return Ok(());
+        }
+        if self.builtins.contains_key(&name) {
+            self.builtins.insert(name, value);
+            return Ok(());
+        }
+        Err(self.fail_raw(XError::runtime(format!(
+            "Cannot assign to undefined name '{name}'"
+        ))))
+    }
+
+    fn define_global(&mut self, index: u32, is_const: bool) -> Result<(), Unwind> {
+        let name = {
+            let frame = self.frames.last().expect("define_global outside a frame");
+            frame.closure.proto.names[index as usize].clone()
+        };
+        let value = self.pop()?;
+        if self.globals.contains_key(&name) {
+            return Err(self.fail_raw(XError::runtime(format!(
+                "'{name}' is already declared in this scope"
+            ))));
+        }
+        if is_const {
+            self.const_globals.insert(name.clone());
+        }
+        self.globals.insert(name, value);
+        Ok(())
+    }
+
+    fn init_local(&mut self, slot: u16) -> Result<(), Unwind> {
+        let value = self.pop()?;
+        let frame = self.frames.last_mut().expect("init_local outside a frame");
+        let cell = frame
+            .slots
+            .get(slot as usize)
+            .cloned()
+            .ok_or_else(|| self.fail_raw(XError::runtime(format!("invalid slot {slot}"))))?;
+        if !matches!(*cell.borrow(), Value::Unbound) {
+            let name = self.slot_name(slot);
+            return Err(self.fail_raw(XError::runtime(format!(
+                "'{name}' is already declared in this scope"
+            ))));
+        }
+        *cell.borrow_mut() = value;
+        let frame = self.frames.last_mut().expect("init_local outside a frame");
+        frame.slot_top = frame.slot_top.max(slot + 1);
+        Ok(())
+    }
+
+    fn close_to(&mut self, base: u16) {
+        let frame = self.frames.last_mut().expect("close_to outside a frame");
+        let top = frame.slot_top;
+        for slot in base..top {
+            if let Some(cell) = frame.slots.get(slot as usize) {
+                *cell.borrow_mut() = Value::Unbound;
+            }
+        }
+        frame.slot_top = base;
+    }
+
+    fn merge_overload(&mut self, index: u32) -> Result<(), Unwind> {
+        let name = {
+            let frame = self.frames.last().expect("merge_overload outside a frame");
+            frame.closure.proto.names[index as usize].clone()
+        };
+        let function = self.pop()?;
+        match self.globals.get(&name).cloned() {
+            None => {
+                let group = OverloadGroup::single(name.clone(), function);
+                self.globals.insert(name, Value::Overloaded(Rc::new(group)));
+            }
+            Some(Value::Overloaded(group)) => group.push(function),
+            Some(_) => {
+                return Err(self.fail_raw(XError::runtime(format!("'{name}' is already declared"))));
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_overload_local(&mut self, slot: u16) -> Result<(), Unwind> {
+        let function = self.pop()?;
+        let frame = self
+            .frames
+            .last()
+            .expect("merge_overload_local outside a frame");
+        let name = frame
+            .closure
+            .proto
+            .slot_names
+            .get(slot as usize)
+            .cloned()
+            .unwrap_or_default();
+        let cell = frame
+            .slots
+            .get(slot as usize)
+            .cloned()
+            .ok_or_else(|| self.fail_raw(XError::runtime(format!("invalid slot {slot}"))))?;
+        let existing = cell.borrow().clone();
+        match existing {
+            Value::Unbound => {
+                let group = OverloadGroup::single(name.clone(), function);
+                *cell.borrow_mut() = Value::Overloaded(Rc::new(group));
+            }
+            Value::Overloaded(group) => group.push(function),
+            _ => {
+                return Err(self.fail_raw(XError::runtime(format!("'{name}' is already declared"))));
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_member_overload(&mut self, index: u32) -> Result<(), Unwind> {
+        let name = {
+            let frame = self
+                .frames
+                .last()
+                .expect("merge_member_overload outside a frame");
+            frame.closure.proto.names[index as usize].clone()
+        };
+        let function = self.pop()?;
+        let namespace = self.pop()?;
+        let Value::Namespace(namespace) = namespace else {
+            return Err(self.fail_raw(XError::runtime(format!("'{name}' is already declared"))));
+        };
+        let existing = namespace
+            .entries
+            .borrow()
+            .get(&ObjectKey::Str(Rc::from(name.as_str())))
+            .cloned();
+        match existing {
+            None => {
+                let group = OverloadGroup::single(name.clone(), function);
+                namespace.entries.borrow_mut().set(
+                    ObjectKey::Str(Rc::from(name.into_boxed_str())),
+                    Value::Overloaded(Rc::new(group)),
+                );
+            }
+            Some(Value::Overloaded(group)) => group.push(function),
+            Some(_) => {
+                return Err(self.fail_raw(XError::runtime(format!("'{name}' is already declared"))));
+            }
+        }
+        self.stack.push(Value::Namespace(namespace));
+        Ok(())
+    }
+
+    fn define_member(&mut self, index: u32) -> Result<(), Unwind> {
+        let name = {
+            let frame = self.frames.last().expect("define_member outside a frame");
+            frame.closure.proto.names[index as usize].clone()
+        };
+        let value = self.pop()?;
+        let namespace = self.pop()?;
+        let Value::Namespace(namespace) = namespace else {
+            return Err(self.fail_raw(XError::runtime(format!("Cannot assign member '{name}'"))));
+        };
+        let key = ObjectKey::Str(Rc::from(name.as_str()));
+        if namespace.entries.borrow().contains(&key) {
+            return Err(self.fail_raw(XError::runtime(format!(
+                "'{name}' is already declared in this scope"
+            ))));
+        }
+        namespace.entries.borrow_mut().set(key, value);
+        self.stack.push(Value::Namespace(namespace));
+        Ok(())
+    }
+
+    // ── calls ───────────────────────────────────────────────────────────
+
+    fn call_value(&mut self, callee: Value, args: Vec<Value>) -> Result<(), Unwind> {
+        match callee {
+            Value::Function(closure) => self.call_closure(closure, args, HiddenFill::default()),
+            Value::Overloaded(group) => {
+                let selected = {
+                    let functions = group.functions();
+                    select_overload(&group.name, &functions, &args)
+                        .map_err(|error| self.fail_raw(error))?
+                };
+                self.call_value(selected, args)
+            }
+            Value::Native(native) => {
+                let result =
+                    (native.func)(self.host, args).map_err(|error| self.fail_raw(error))?;
+                self.stack.push(result);
+                Ok(())
+            }
+            Value::Class(class) => self.construct(class, args),
+            Value::Super(super_value) => self.call_super(super_value, args),
+            // The reference's message is fixed and never names the callee.
+            _ => Err(self.fail(XError::runtime("Value is not callable"))),
+        }
+    }
+
+    fn call_closure(
+        &mut self,
+        closure: Rc<Closure>,
+        args: Vec<Value>,
+        hidden: HiddenFill,
+    ) -> Result<(), Unwind> {
+        self.push_frame(closure, args, hidden)?;
+        Ok(())
+    }
+
+    /// Push an activation for `closure`, filling parameters, the rest
+    /// parameter, and hidden slots.
+    fn push_frame(
+        &mut self,
+        closure: Rc<Closure>,
+        args: Vec<Value>,
+        hidden: HiddenFill,
+    ) -> Result<(), Unwind> {
+        let proto = Rc::clone(&closure.proto);
+        let argc = args.len();
+        let required = proto.required_arity as usize;
+        let has_rest = proto.rest_param.is_some();
+        if argc < required || (!has_rest && argc > proto.arity as usize) {
+            let expected = format!("{required}{}", if has_rest { " or more" } else { "" });
+            let name = proto.name.clone();
+            return Err(self.fail(XError::runtime(format!(
+                "'{name}' expects {expected} argument(s), got {argc}"
+            ))));
+        }
+        if self.frames.len() >= FRAME_LIMIT {
+            return Err(self.fail(XError::runtime(
+                "Maximum recursion depth exceeded; the program nests too deeply",
+            )));
+        }
+
+        let max_slots = proto.max_slots as usize;
+        let mut slots = Vec::with_capacity(max_slots);
+        for _ in 0..max_slots {
+            slots.push(Rc::new(RefCell::new(Value::Unbound)));
+        }
+        // Parameters: present arguments bind; the rest parameter always
+        // binds (possibly empty); absent parameters stay unbound for the
+        // default-argument prologue.
+        for index in 0..proto.arity as usize {
+            if Some(index as u16) == proto.rest_param {
+                let start = index.min(argc);
+                slots[index] = Rc::new(RefCell::new(Value::array(args[start..].to_vec())));
+            } else if index < argc {
+                slots[index] = Rc::new(RefCell::new(args[index].clone()));
+            }
+        }
+        // Hidden slots.
+        if let Some(slot) = proto.context_slot {
+            let context = hidden.context.clone().or_else(|| {
+                closure
+                    .parent_class
+                    .as_ref()
+                    .map(|class| Value::Class(Rc::clone(class)))
+            });
+            if let Some(context) = context {
+                slots[slot as usize] = Rc::new(RefCell::new(context));
+            }
+        }
+        if let Some(slot) = proto.this_slot {
+            let this = hidden.this.clone().or_else(|| closure.bound_this.clone());
+            if let Some(this) = this {
+                slots[slot as usize] = Rc::new(RefCell::new(this));
+            }
+        }
+        if let Some(slot) = proto.super_slot {
+            let super_value = hidden.super_.clone().or_else(|| {
+                let this = hidden.this.as_ref().or(closure.bound_this.as_ref())?;
+                let owner = closure.parent_class.as_ref()?;
+                let parent = Rc::clone(owner.parent.as_ref()?);
+                Some(Value::Super(Rc::new(SuperValue {
+                    instance: this.clone(),
+                    parent_class: parent,
+                })))
+            });
+            if let Some(super_value) = super_value {
+                slots[slot as usize] = Rc::new(RefCell::new(super_value));
+            }
+        }
+
+        // Track constructor frames for the final-field assignment window.
+        if is_constructor_closure(&closure) {
+            if let Some(owner) = &closure.parent_class {
+                self.constructor_stack.push(Rc::clone(owner));
+            }
+        }
+
+        let expr_base = self.stack.len();
+        self.frames.push(Frame {
+            closure,
+            ip: 0,
+            slots,
+            slot_top: 0,
+            expr_base,
+            pending: None,
+            argc,
+            result_override: None,
+        });
+        Ok(())
+    }
+
+    /// Pop the current frame and hand `value` to the caller (or finish
+    /// the program when it was the root frame).
+    fn do_return(&mut self, value: Value) -> Result<(), Unwind> {
+        let frame = self.frames.pop().expect("do_return outside a frame");
+        if is_constructor_closure(&frame.closure) {
+            self.constructor_stack.pop();
+        }
+        let value = frame.result_override.unwrap_or(value);
+        self.stack.truncate(frame.expr_base);
+        if self.frames.is_empty() {
+            self.stack.push(value);
+        } else {
+            self.stack.push(value);
+        }
+        Ok(())
+    }
+
+    /// Call `closure` to completion and return its result (used where an
+    /// opcode needs the value immediately: method wrappers, field
+    /// initializers, `AutoMain`).
+    fn call_and_wait(
+        &mut self,
+        closure: Rc<Closure>,
+        args: Vec<Value>,
+        hidden: HiddenFill,
+    ) -> Result<Value, Unwind> {
+        let depth = self.frames.len();
+        self.push_frame(closure, args, hidden)?;
+        self.run_until(depth)?;
+        Ok(self.stack.pop().unwrap_or(Value::Null))
+    }
+
+    fn call_super(&mut self, super_value: Rc<SuperValue>, args: Vec<Value>) -> Result<(), Unwind> {
+        let parent = &super_value.parent_class;
+        if parent.is_exception_base {
+            self.initialize_exception_instance(&super_value.instance, &args)?;
+            self.stack.push(Value::Null);
+            return Ok(());
+        }
+        let constructors = parent.constructors();
+        if !constructors.is_empty() {
+            let selected = {
+                let functions: Vec<Value> = constructors
+                    .iter()
+                    .map(|binding| Value::Function(Rc::clone(&binding.closure)))
+                    .collect();
+                select_overload(&parent.name, &functions, &args)
+                    .map_err(|error| self.fail_raw(error))?
+            };
+            let Value::Function(template) = selected else {
+                return Err(self.fail(XError::runtime("Value is not callable")));
+            };
+            let bound = Rc::new(Closure {
+                proto: Rc::clone(&template.proto),
+                upvalues: template.upvalues.clone(),
+                bound_this: Some(super_value.instance.clone()),
+                parent_class: Some(Rc::clone(parent)),
+            });
+            let hidden = HiddenFill::default();
+            return self.call_closure(bound, args, hidden);
+        }
+        if !args.is_empty() {
+            return Err(self.fail(XError::runtime(format!(
+                "Parent class '{}' has no matching constructor",
+                parent.name
+            ))));
+        }
+        self.stack.push(Value::Null);
+        Ok(())
+    }
+
+    fn construct_value(
+        &mut self,
+        callee: Value,
+        args: Vec<Value>,
+        raw_name: &str,
+    ) -> Result<(), Unwind> {
+        match callee {
+            Value::Class(class) => self.construct(class, args),
+            Value::Native(native) => {
+                let result =
+                    (native.func)(self.host, args).map_err(|error| self.fail_raw(error))?;
+                self.stack.push(result);
+                Ok(())
+            }
+            Value::Object(map) if map.borrow().contains(&ObjectKey::Str(Rc::from("create"))) => {
+                // Collections (`new HashMap()`) arrive later; fall through
+                // to the not-constructible error until then.
+                Err(self.fail(XError::runtime(format!(
+                    "'{raw_name}' is not a constructible class"
+                ))))
+            }
+            _ => Err(self.fail(XError::runtime(format!(
+                "'{raw_name}' is not a constructible class"
+            )))),
+        }
+    }
+
+    fn construct(&mut self, class: Rc<ClassValue>, args: Vec<Value>) -> Result<(), Unwind> {
+        let instance = Value::Instance(Rc::new(InstanceValue {
+            class: Rc::clone(&class),
+            fields: RefCell::new(ObjectMap::new()),
+        }));
+        self.initialize_fields(&instance, &class)?;
+
+        if class.is_exception_base {
+            self.initialize_exception_instance(&instance, &args)?;
+            self.stack.push(instance);
+            return Ok(());
+        }
+        let constructors = class.constructors();
+        if !constructors.is_empty() {
+            let selected = {
+                let functions: Vec<Value> = constructors
+                    .iter()
+                    .map(|binding| Value::Function(Rc::clone(&binding.closure)))
+                    .collect();
+                select_overload(&class.name, &functions, &args)
+                    .map_err(|error| self.fail_raw(error))?
+            };
+            let Value::Function(template) = selected else {
+                return Err(self.fail(XError::runtime("Value is not callable")));
+            };
+            let bound = Rc::new(Closure {
+                proto: Rc::clone(&template.proto),
+                upvalues: template.upvalues.clone(),
+                bound_this: Some(instance.clone()),
+                parent_class: Some(Rc::clone(&class)),
+            });
+            let depth = self.frames.len();
+            self.push_frame(bound, args, HiddenFill::default())?;
+            // The constructor's Return yields the instance, not the
+            // body's value.
+            if let Some(frame) = self.frames.last_mut() {
+                frame.result_override = Some(instance.clone());
+            }
+            self.run_until(depth)?;
+            self.stack.pop();
+            self.stack.push(instance);
+            return Ok(());
+        }
+        if let Some(parent) = &class.parent {
+            if parent.is_exception_base {
+                self.initialize_exception_instance(&instance, &args)?;
+                self.stack.push(instance);
+                return Ok(());
+            }
+        }
+        if !args.is_empty() {
+            return Err(self.fail(XError::runtime(format!(
+                "'{}' has no constructor accepting {} argument(s)",
+                class.name,
+                args.len()
+            ))));
+        }
+        self.stack.push(instance);
+        Ok(())
+    }
+
+    /// Parent-first field initialization (the reference's
+    /// `_initialize_fields`).
+    fn initialize_fields(
+        &mut self,
+        instance: &Value,
+        class: &Rc<ClassValue>,
+    ) -> Result<(), Unwind> {
+        if let Some(parent) = &class.parent {
+            self.initialize_fields(instance, parent)?;
+        }
+        if class.is_exception_base {
+            if let Value::Instance(target) = instance {
+                let mut fields = target.fields.borrow_mut();
+                for (key, value) in [
+                    ("message", Value::string("")),
+                    ("name", Value::string(class.name.clone())),
+                    ("cause", Value::Null),
+                    ("stack", Value::string("")),
+                ] {
+                    let key = ObjectKey::Str(Rc::from(key));
+                    if !fields.contains(&key) {
+                        fields.set(key, value);
+                    }
+                }
+            }
+        }
+        let fields: Vec<Rc<FieldBinding>> = class.fields.borrow().iter().cloned().collect();
+        for field in fields {
+            if field.is_static {
+                continue;
+            }
+            let value = match &field.init {
+                Some(init) => {
+                    let hidden = HiddenFill {
+                        context: Some(Value::Class(Rc::clone(class))),
+                        this: None,
+                        super_: None,
+                    };
+                    self.call_and_wait(Rc::clone(init), Vec::new(), hidden)?
+                }
+                None => Value::Null,
+            };
+            if let Value::Instance(target) = instance {
+                // Initializers run without an access context: the owner is
+                // in the instance's chain, so visibility cannot deny them.
+                target
+                    .fields
+                    .borrow_mut()
+                    .set(ObjectKey::Str(Rc::clone(&field.name)), value);
+            }
+        }
+        Ok(())
+    }
+
+    /// Exception-base construction: 0–2 arguments become
+    /// message/name/cause/stack.
+    fn initialize_exception_instance(
+        &mut self,
+        instance: &Value,
+        args: &[Value],
+    ) -> Result<(), Unwind> {
+        if !(0..=2).contains(&args.len()) {
+            let name = match instance {
+                Value::Instance(target) => target.class.name.clone(),
+                _ => "Exception".to_string(),
+            };
+            return Err(self.fail(XError::runtime(format!(
+                "{name} expects a message and optional cause"
+            ))));
+        }
+        let Value::Instance(target) = instance else {
+            return Ok(());
+        };
+        let mut fields = target.fields.borrow_mut();
+        if let Some(message) = args.first() {
+            fields.set(
+                ObjectKey::Str(Rc::from("message")),
+                Value::string(stringify(message)),
+            );
+        }
+        fields.set(
+            ObjectKey::Str(Rc::from("name")),
+            Value::string(target.class.name.clone()),
+        );
+        if let Some(cause) = args.get(1) {
+            fields.set(ObjectKey::Str(Rc::from("cause")), cause.clone());
+        } else if !fields.contains(&ObjectKey::Str(Rc::from("cause"))) {
+            fields.set(ObjectKey::Str(Rc::from("cause")), Value::Null);
+        }
+        if !fields.contains(&ObjectKey::Str(Rc::from("stack"))) {
+            fields.set(ObjectKey::Str(Rc::from("stack")), Value::string(""));
+        }
+        Ok(())
+    }
+
+    // ── class construction (Op::Class) ──────────────────────────────────
+
+    fn build_class(&mut self, class_index: u32) -> Result<(), Unwind> {
+        let proto = {
+            let frame = self.frames.last().expect("build_class outside a frame");
+            Rc::clone(&frame.closure.proto)
+        };
+        let class_proto = Rc::clone(&proto.classes[class_index as usize]);
+
+        // Parent resolution.
+        let parent = match &class_proto.parent {
+            Some(ClassParent::Local(slot)) => {
+                let value = self.read_slot(*slot)?;
+                match value {
+                    Value::Class(class) => Some(class),
+                    other => {
+                        let raw = class_proto
+                            .parent_name
+                            .clone()
+                            .unwrap_or_else(|| type_of(&other));
+                        return Err(self.fail(XError::runtime(format!(
+                            "Parent type '{raw}' is not a class"
+                        ))));
+                    }
+                }
+            }
+            Some(ClassParent::Upvalue(slot)) => {
+                let value = self.read_upvalue(*slot)?;
+                match value {
+                    Value::Class(class) => Some(class),
+                    other => {
+                        let raw = class_proto
+                            .parent_name
+                            .clone()
+                            .unwrap_or_else(|| type_of(&other));
+                        return Err(self.fail(XError::runtime(format!(
+                            "Parent type '{raw}' is not a class"
+                        ))));
+                    }
+                }
+            }
+            Some(ClassParent::Global(name)) => {
+                let value = self.read_global(name)?;
+                match value {
+                    Value::Class(class) => Some(class),
+                    _ => {
+                        let raw = class_proto
+                            .parent_name
+                            .clone()
+                            .unwrap_or_else(|| name.clone());
+                        return Err(self.fail(XError::runtime(format!(
+                            "Parent type '{raw}' is not a class"
+                        ))));
+                    }
+                }
+            }
+            None => None,
+        };
+        if let Some(parent) = &parent {
+            if parent.is_final {
+                return Err(self.fail(XError::runtime(format!(
+                    "Cannot extend final class '{}'",
+                    parent.name
+                ))));
+            }
+        }
+
+        let class = Rc::new(ClassValue {
+            name: class_proto.name.clone(),
+            parent: parent.clone(),
+            is_final: class_proto.is_final,
+            is_exception_base: false,
+            methods: RefCell::new(Vec::new()),
+            fields: RefCell::new(Vec::new()),
+            static_fields: RefCell::new(ObjectMap::new()),
+            nested: RefCell::new(ObjectMap::new()),
+        });
+
+        // Final-override rejection before any member runs.
+        if let Some(parent) = &parent {
+            self.reject_final_overrides(&class_proto, parent)?;
+        }
+
+        // Method wrappers run now: each creates the method closure (and
+        // applies decorators) and hands it back.
+        let methods: Vec<MethodProto> = class_proto.methods.clone();
+        for method in &methods {
+            let wrapper_proto = Rc::clone(&proto.protos[method.proto as usize]);
+            let wrapper = self.make_closure(wrapper_proto);
+            let hidden = HiddenFill {
+                context: Some(Value::Class(Rc::clone(&class))),
+                this: None,
+                super_: None,
+            };
+            let produced = self.call_and_wait(wrapper, Vec::new(), hidden)?;
+            let Value::Function(closure) = produced else {
+                return Err(self.fail(XError::runtime(format!(
+                    "Decorator for '{}' must return a function",
+                    method.name
+                ))));
+            };
+            let binding = Rc::new(MethodBinding {
+                closure,
+                visibility: method.visibility.clone(),
+                is_static: method.is_static,
+                is_constructor: method.is_constructor,
+                is_final: method.is_final,
+                signature: method.signature.clone(),
+                owner: RefCell::new(Some(Rc::clone(&class))),
+            });
+            class.methods.borrow_mut().push(binding);
+        }
+
+        // Field initializers become closures captured over the class body.
+        for field in &class_proto.fields {
+            let init = field.init.map(|index| {
+                let init_proto = Rc::clone(&proto.protos[index as usize]);
+                self.make_closure(init_proto)
+            });
+            let binding = Rc::new(FieldBinding {
+                name: Rc::from(field.name.clone().into_boxed_str()),
+                init,
+                visibility: field.visibility.clone(),
+                is_static: field.is_static,
+                is_final: field.is_final,
+                type_name: field.type_name.clone(),
+                owner: RefCell::new(Some(Rc::clone(&class))),
+            });
+            class.fields.borrow_mut().push(binding);
+        }
+
+        // Static field initializers run at class-definition time.
+        // (Python evaluates static VariableDeclarations during class
+        // definition; our compiler only emits initializer protos for
+        // instance fields, so statics without initializers stay null.)
+
+        self.stack.push(Value::Class(class));
+        Ok(())
+    }
+
+    fn reject_final_overrides(
+        &mut self,
+        class_proto: &Rc<ClassProto>,
+        parent: &Rc<ClassValue>,
+    ) -> Result<(), Unwind> {
+        for method in &class_proto.methods {
+            if method.is_constructor || method.name == class_proto.name {
+                continue;
+            }
+            let mut cursor = Some(Rc::clone(parent));
+            while let Some(ancestor) = cursor {
+                let found = ancestor.methods.borrow().iter().any(|inherited| {
+                    !inherited.is_constructor
+                        && inherited.is_final
+                        && inherited.closure.proto.name == method.name
+                });
+                if found {
+                    return Err(self.fail(XError::runtime(format!(
+                        "Cannot override final method '{}.{}'",
+                        ancestor.name, method.name
+                    ))));
+                }
+                cursor = ancestor.parent.clone();
+            }
+        }
+        Ok(())
+    }
+
+    // ── exception handling ──────────────────────────────────────────────
+
+    /// Search the current frame for a handler covering `fault_ip` and
+    /// dispatch it; returns `true` when the unwind was claimed.
+    fn dispatch_handler(&mut self, fault_ip: u32, unwind: Unwind) -> bool {
+        let proto = {
+            let frame = self.frames.last().expect("dispatch outside a frame");
+            Rc::clone(&frame.closure.proto)
+        };
+        for index in 0..proto.handlers.len() {
+            let handler = proto.handlers[index].clone();
+            if !(handler.start <= fault_ip && fault_ip < handler.end) {
+                continue;
+            }
+            match &handler.kind {
+                HandlerKind::ResourceClose { target } => {
+                    let target = *target as usize;
+                    self.enter_handler(&handler);
+                    let frame = self.frames.last_mut().expect("resource handler");
+                    frame.pending = Some(unwind);
+                    frame.ip = target;
+                    return true;
+                }
+                HandlerKind::Suppress => {
+                    self.enter_handler(&handler);
+                    let frame = self.frames.last_mut().expect("suppress handler");
+                    frame.ip = handler.end as usize;
+                    return true;
+                }
+                HandlerKind::Try { clauses } => {
+                    // Conversion happens at handler entry; a non-matching
+                    // try hands the original unwind to a wider handler.
+                    let converted = convert_at_try(unwind.clone());
+                    let value = match &converted {
+                        Unwind::Throw { value, .. } => value.clone(),
+                        Unwind::Fail(error) => exception_from_error(error),
+                    };
+                    for clause in clauses {
+                        if exception_matches(&value, clause.types.as_deref()) {
+                            let bind_slot = clause.bind_slot;
+                            let start = clause.start as usize;
+                            self.enter_handler(&handler);
+                            let frame = self.frames.last_mut().expect("try handler");
+                            let cell = Rc::clone(&frame.slots[bind_slot as usize]);
+                            *cell.borrow_mut() = value;
+                            frame.slot_top = frame.slot_top.max(bind_slot + 1);
+                            frame.ip = start;
+                            return true;
+                        }
+                    }
+                    // No clause matched: keep scanning (the wider
+                    // `Finally` range still contains this instruction).
+                }
+                HandlerKind::Finally { target } => {
+                    let target = *target as usize;
+                    let unwind = convert_at_try(unwind);
+                    self.enter_handler(&handler);
+                    let frame = self.frames.last_mut().expect("finally handler");
+                    frame.pending = Some(unwind);
+                    frame.ip = target;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Freshen the guarded scopes and truncate the expression stack.
+    fn enter_handler(&mut self, handler: &Handler) {
+        let frame = self
+            .frames
+            .last_mut()
+            .expect("enter_handler outside a frame");
+        let top = frame.slot_top;
+        for slot in handler.slot_base..top {
+            if let Some(cell) = frame.slots.get(slot as usize) {
+                *cell.borrow_mut() = Value::Unbound;
+            }
+        }
+        frame.slot_top = handler.slot_base;
+        let target = frame.expr_base + handler.stack_depth as usize;
+        let stack = &mut self.stack;
+        if stack.len() > target {
+            stack.truncate(target);
+        }
+    }
+
+    /// Unwind from the current fault through every frame until a handler
+    /// claims it or the depth reaches `floor` (then the unwind is handed
+    /// back to the caller's opcode).
+    fn unwind_to_handler(&mut self, mut unwind: Unwind, floor: usize) -> Result<(), Unwind> {
+        loop {
+            if self.frames.len() <= floor {
+                return Err(unwind);
+            }
+            let fault_ip = self.op_ip;
+            // A fault raised by an instruction in this frame: op_ip is
+            // that instruction. A fault that crossed a call boundary was
+            // annotated inside the callee; when we pop to the caller the
+            // fault site is the Call that is now on top — op_ip still
+            // points at the callee's last instruction, so recompute from
+            // the frame we are leaving.
+            if self.dispatch_handler(fault_ip as u32, unwind.clone()) {
+                return Ok(());
+            }
+            // No handler here: pop the frame and continue in the caller.
+            let frame = self.frames.pop().expect("unwind pop");
+            if is_constructor_closure(&frame.closure) {
+                self.constructor_stack.pop();
+            }
+            self.stack.truncate(frame.expr_base);
+            if self.frames.len() <= floor {
+                // Recover the caller's fault site: the Call instruction
+                // that pushed this frame sits just before its ip.
+                let caller_ip = self.frames.last().map(|frame| frame.ip).unwrap_or(0);
+                if caller_ip > 0 {
+                    self.op_ip = caller_ip - 1;
+                }
+                return Err(unwind);
+            }
+            // The caller's faulting instruction is the Call that is now
+            // the last executed one — its ip was already advanced.
+            let caller_ip = self.frames[self.frames.len() - 1].ip;
+            self.op_ip = caller_ip.saturating_sub(1);
+            // Re-wrap so a later conversion records the caller's
+            // location only if the error never had one (annotate is
+            // first-wins, so this is a no-op for annotated errors).
+            if let Unwind::Fail(error) = &mut unwind {
+                if error.location.is_none() {
+                    error.annotate(self.location_at(self.op_ip));
+                }
+            }
+        }
+    }
+
+    fn fail(&mut self, mut error: XError) -> Unwind {
+        error.annotate(self.location_at(self.op_ip));
+        Unwind::Fail(error)
+    }
+
+    fn fail_raw(&self, mut error: XError) -> Unwind {
+        error.annotate(self.location_at(self.op_ip));
+        Unwind::Fail(error)
+    }
+
+    fn location_at(&self, ip: usize) -> Location {
+        let frame = self.frames.last().expect("location outside a frame");
+        let proto = &frame.closure.proto;
+        Location {
+            source_name: self.source_name.clone(),
+            line: proto.lines.get(ip).copied().unwrap_or(0),
+            column: proto.columns.get(ip).copied().unwrap_or(0),
+            end_line: proto.end_lines.get(ip).copied(),
+            end_column: proto.end_columns.get(ip).copied(),
+        }
+    }
+
+    /// Continue the top frame at `target`.
+    fn jump(&mut self, target: u32) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.ip = target as usize;
+        }
+    }
+
+    // ── member access ───────────────────────────────────────────────────
+
+    fn context_class(&self, slot: u16) -> Option<Rc<ClassValue>> {
+        if slot == NO_CONTEXT {
+            return None;
+        }
+        let frame = self.frames.last()?;
+        let cell = frame.slots.get(slot as usize)?;
+        match &*cell.borrow() {
+            Value::Class(class) => Some(Rc::clone(class)),
+            _ => None,
+        }
+    }
+
+    fn get_member(
+        &mut self,
+        target: &Value,
+        name: &str,
+        access: Option<&Rc<ClassValue>>,
+    ) -> Result<Value, XError> {
+        match target {
+            Value::Exception(exception) => match name {
+                "message" => Ok(Value::string(exception.message.clone())),
+                "name" => Ok(Value::string(exception.name.clone())),
+                "cause" => Ok(exception.cause.clone().unwrap_or(Value::Null)),
+                "stack" => Ok(exception
+                    .stack
+                    .clone()
+                    .map(Value::string)
+                    .unwrap_or(Value::Null)),
+                _ => Err(XError::runtime(format!(
+                    "{} has no property '{name}'",
+                    exception.name
+                ))),
+            },
+            Value::Instance(instance) => {
+                // Fields first (with visibility via the declaring owner).
+                let fields = instance.fields.borrow();
+                if let Some(value) = fields.get(&ObjectKey::Str(Rc::from(name))) {
+                    let value = value.clone();
+                    drop(fields);
+                    if let Some((owner, binding)) = find_field_owner(&instance.class, name, false) {
+                        if !owner.allows(binding.visibility, access) {
+                            return Err(XError::runtime(format!(
+                                "Cannot access {} '{}.{name}'",
+                                member_noun(binding.visibility, binding.is_static),
+                                owner.name
+                            )));
+                        }
+                    }
+                    return Ok(value);
+                }
+                drop(fields);
+                // Instance methods (bound, possibly overloaded).
+                let bindings = ClassValue::find_methods(&instance.class, name);
+                if !bindings.is_empty() {
+                    let mut visible = Vec::new();
+                    let mut denied: Option<Visibility> = None;
+                    for binding in bindings {
+                        let owner = binding.owner.borrow().clone();
+                        let requester_owner = owner.clone();
+                        let allowed = owner
+                            .as_ref()
+                            .is_some_and(|owner| owner.allows(binding.visibility, access));
+                        if !allowed {
+                            denied = Some(binding.visibility.clone());
+                            let _ = requester_owner;
+                            continue;
+                        }
+                        let owner = owner.unwrap_or_else(|| Rc::clone(&instance.class));
+                        visible.push(Value::Function(Rc::new(Closure {
+                            proto: Rc::clone(&binding.closure.proto),
+                            upvalues: binding.closure.upvalues.clone(),
+                            bound_this: Some(target.clone()),
+                            parent_class: Some(owner),
+                        })));
+                    }
+                    if visible.is_empty() {
+                        if let Some(visibility) = denied {
+                            return Err(XError::runtime(format!(
+                                "Cannot access {} method '{}.{name}'",
+                                visibility_noun(&visibility),
+                                instance.class.name
+                            )));
+                        }
+                    } else if visible.len() == 1 {
+                        return Ok(visible.pop().expect("visible method"));
+                    } else {
+                        return Ok(Value::Overloaded(Rc::new(OverloadGroup::single(
+                            name,
+                            Value::Overloaded(Rc::new(OverloadGroup {
+                                name: Rc::from(name),
+                                functions: RefCell::new(visible),
+                            })),
+                        ))));
+                    }
+                }
+                // Static fallback (deprecated on instances; v1 returns
+                // the value without warning).
+                if let Some(value) = self.static_member(&instance.class, name, access)? {
+                    return Ok(value);
+                }
+                Err(XError::runtime(format!(
+                    "'{}' has no member '{name}'",
+                    instance.class.name
+                )))
+            }
+            Value::Super(super_value) => {
+                let bindings = ClassValue::find_methods(&super_value.parent_class, name);
+                if bindings.is_empty() {
+                    return Err(XError::runtime(format!(
+                        "Parent class has no method '{name}'"
+                    )));
+                }
+                let mut visible = Vec::new();
+                let mut denied: Option<Visibility> = None;
+                for binding in bindings {
+                    let owner = binding.owner.borrow().clone();
+                    let allowed = owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.allows(binding.visibility, access));
+                    if !allowed {
+                        denied = Some(binding.visibility.clone());
+                        continue;
+                    }
+                    let owner = owner.unwrap_or_else(|| Rc::clone(&super_value.parent_class));
+                    visible.push(Value::Function(Rc::new(Closure {
+                        proto: Rc::clone(&binding.closure.proto),
+                        upvalues: binding.closure.upvalues.clone(),
+                        bound_this: Some(super_value.instance.clone()),
+                        parent_class: Some(owner),
+                    })));
+                }
+                if visible.is_empty() {
+                    if let Some(visibility) = denied {
+                        return Err(XError::runtime(format!(
+                            "Cannot access {} method '{}.{name}'",
+                            visibility_noun(&visibility),
+                            super_value.parent_class.name
+                        )));
+                    }
+                    return Err(XError::runtime(format!(
+                        "Parent class has no method '{name}'"
+                    )));
+                }
+                if visible.len() == 1 {
+                    return Ok(visible.pop().expect("visible method"));
+                }
+                Ok(wrap_overloads(name, visible))
+            }
+            Value::Namespace(namespace) => {
+                let key = ObjectKey::Str(Rc::from(name));
+                let entries = namespace.entries.borrow();
+                match entries.get(&key) {
+                    Some(value) => Ok(value.clone()),
+                    None => Err(XError::runtime(format!("Name '{name}' is not defined"))),
+                }
+            }
+            Value::Enum(definition) => {
+                let key = ObjectKey::Str(Rc::from(name));
+                // Enums store members in an ObjectMap-shaped list.
+                let member = definition
+                    .members
+                    .iter()
+                    .find(|(member, _)| member.as_ref() == name)
+                    .map(|(_, value)| value.clone());
+                let _ = key;
+                match member {
+                    Some(value) => Ok(value),
+                    None => Err(XError::runtime(format!("Name '{name}' is not defined"))),
+                }
+            }
+            Value::EnumMember(member) => match name {
+                "name" => Ok(Value::string(member.name())),
+                "value" => Ok(member.value().clone()),
+                _ => Err(XError::runtime(format!("Value has no member '{name}'"))),
+            },
+            Value::Array(items) => match name {
+                "length" => Ok(Value::Int(items.borrow().len() as i64)),
+                "add" => Ok(bound_array_add(items)),
+                _ => Err(XError::runtime(format!("Value has no member '{name}'"))),
+            },
+            Value::Str(text) => match name {
+                "length" => Ok(Value::Int(text.chars().count() as i64)),
+                "toString" => Ok(make_native("toString", |_, args| {
+                    let text = args.first().map(stringify).unwrap_or_default();
+                    let _ = text;
+                    Ok(Value::Null)
+                })),
+                _ => Err(XError::runtime(format!("Value has no member '{name}'"))),
+            },
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) => match name {
+                "toString" => Ok(make_native("toString", |_, args| {
+                    let value = args.first().cloned().unwrap_or(Value::Null);
+                    Ok(Value::string(stringify(&value)))
+                })),
+                _ => Err(XError::runtime(format!("Value has no member '{name}'"))),
+            },
+            Value::Class(class) => {
+                if let Some(value) = self.static_member(class, name, access)? {
+                    return Ok(value);
+                }
+                Err(XError::runtime(format!(
+                    "'{}' has no member '{name}'",
+                    class.name
+                )))
+            }
+            Value::Object(map) => {
+                let key = ObjectKey::Str(Rc::from(name));
+                let borrowed = map.borrow();
+                match borrowed.get(&key) {
+                    Some(value) => Ok(value.clone()),
+                    None => Err(XError::runtime(format!("Object has no field '{name}'"))),
+                }
+            }
+            Value::Undefined => Err(XError::runtime(format!(
+                "Cannot access member '{name}' on undefined"
+            ))),
+            Value::Null => Err(XError::runtime(format!(
+                "Cannot access member '{name}' on null"
+            ))),
+            other => Err(XError::runtime(format!(
+                "Value has no member '{name}' ({})",
+                type_of(other)
+            ))),
+        }
+    }
+
+    /// Static field/method lookup walking the class hierarchy.
+    fn static_member(
+        &mut self,
+        class: &Rc<ClassValue>,
+        name: &str,
+        access: Option<&Rc<ClassValue>>,
+    ) -> Result<Option<Value>, XError> {
+        let mut cursor = Some(Rc::clone(class));
+        while let Some(current) = cursor {
+            // Static field.
+            let key = ObjectKey::Str(Rc::from(name));
+            let is_static_field = current.static_fields.borrow().contains(&key);
+            if is_static_field {
+                if let Some((owner, binding)) = find_field_owner(&current, name, true) {
+                    if !owner.allows(binding.visibility, access) {
+                        return Err(XError::runtime(format!(
+                            "Cannot access {} '{}.{name}'",
+                            member_noun(binding.visibility, true),
+                            owner.name
+                        )));
+                    }
+                }
+                let value = current.static_fields.borrow().get(&key).cloned();
+                return Ok(value);
+            }
+            // Static method (first in hierarchy wins, like the
+            // reference's `_class_hierarchy` walk).
+            let found = current
+                .methods
+                .borrow()
+                .iter()
+                .find(|method| {
+                    method.is_static && !method.is_constructor && method.closure.proto.name == name
+                })
+                .cloned();
+            if let Some(method) = found {
+                let owner = method
+                    .owner
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| Rc::clone(&current));
+                if !owner.allows(method.visibility, access) {
+                    return Err(XError::runtime(format!(
+                        "Cannot access {} method '{}.{name}'",
+                        visibility_noun(&method.visibility),
+                        owner.name
+                    )));
+                }
+                return Ok(Some(Value::Function(Rc::new(Closure {
+                    proto: Rc::clone(&method.closure.proto),
+                    upvalues: method.closure.upvalues.clone(),
+                    bound_this: None,
+                    parent_class: Some(owner),
+                }))));
+            }
+            cursor = current.parent.clone();
+        }
+        Ok(None)
+    }
+
+    fn set_member(
+        &mut self,
+        target: &Value,
+        name: &str,
+        value: Value,
+        access: Option<&Rc<ClassValue>>,
+    ) -> Result<(), XError> {
+        match target {
+            Value::Instance(instance) => {
+                if let Some((owner, binding)) = find_field_owner(&instance.class, name, false) {
+                    if !owner.allows(binding.visibility, access) {
+                        return Err(XError::runtime(format!(
+                            "Cannot modify {} '{}.{name}'",
+                            member_noun(binding.visibility, binding.is_static),
+                            owner.name
+                        )));
+                    }
+                    if binding.is_final && !self.inside_defining_constructor(&owner) {
+                        return Err(XError::runtime(format!(
+                            "Cannot assign to final {} '{}.{name}'",
+                            member_noun(binding.visibility, binding.is_static),
+                            owner.name
+                        )));
+                    }
+                }
+                instance
+                    .fields
+                    .borrow_mut()
+                    .set(ObjectKey::Str(Rc::from(name)), value);
+                Ok(())
+            }
+            Value::Class(class) => {
+                let Some((owner, binding)) = find_field_owner(class, name, true) else {
+                    return Err(XError::runtime(format!(
+                        "'{}' has no static field '{name}'",
+                        class.name
+                    )));
+                };
+                if !owner.allows(binding.visibility, access) {
+                    return Err(XError::runtime(format!(
+                        "Cannot modify {} '{}.{name}'",
+                        member_noun(binding.visibility, true),
+                        owner.name
+                    )));
+                }
+                if binding.is_final {
+                    return Err(XError::runtime(format!(
+                        "Cannot assign to final static field '{}.{name}'",
+                        owner.name
+                    )));
+                }
+                owner
+                    .static_fields
+                    .borrow_mut()
+                    .set(ObjectKey::Str(Rc::from(name)), value);
+                Ok(())
+            }
+            Value::Object(map) => {
+                map.borrow_mut().set(ObjectKey::Str(Rc::from(name)), value);
+                Ok(())
+            }
+            Value::Namespace(_) => Err(XError::runtime(format!("Cannot assign member '{name}'"))),
+            _ => Err(XError::runtime(format!("Cannot assign member '{name}'"))),
+        }
+    }
+
+    fn inside_defining_constructor(&self, owner: &Rc<ClassValue>) -> bool {
+        self.constructor_stack.iter().any(|cls| {
+            let mut cursor = Some(Rc::clone(cls));
+            while let Some(current) = cursor {
+                if Rc::ptr_eq(&current, owner) {
+                    return true;
+                }
+                cursor = current.parent.clone();
+            }
+            false
+        })
+    }
+
+    fn member_absent(&self, target: &Value, name: &str) -> bool {
+        match target {
+            Value::Instance(instance) => {
+                !instance
+                    .fields
+                    .borrow()
+                    .contains(&ObjectKey::Str(Rc::from(name)))
+                    && ClassValue::find_methods(&instance.class, name).is_empty()
+            }
+            Value::Object(map) => !map.borrow().contains(&ObjectKey::Str(Rc::from(name))),
+            Value::Namespace(namespace) => !namespace
+                .entries
+                .borrow()
+                .contains(&ObjectKey::Str(Rc::from(name))),
+            _ => false,
+        }
+    }
+
+    // ── indexing ────────────────────────────────────────────────────────
+
+    fn read_index(
+        &mut self,
+        target: &Value,
+        index: &Value,
+        optional: bool,
+    ) -> Result<Value, XError> {
+        match target {
+            Value::Str(text) => {
+                let offset = index_offset(index, text.chars().count())?;
+                let character = text.chars().nth(offset).unwrap_or('\0');
+                Ok(Value::string(character.to_string()))
+            }
+            Value::Array(items) => {
+                let offset = index_offset(index, items.borrow().len())?;
+                let value = items.borrow().get(offset).cloned().unwrap_or(Value::Null);
+                Ok(value)
+            }
+            Value::Object(map) => {
+                let key = ObjectKey::from_index(index).ok_or_else(|| {
+                    XError::typed(
+                        format!(
+                            "Cannot access key {}: object keys must be strings",
+                            stringify(index)
+                        ),
+                        "IndexOutOfBoundsException",
+                    )
+                })?;
+                let borrowed = map.borrow();
+                match borrowed.get(&key) {
+                    Some(value) => Ok(value.clone()),
+                    None if optional => Ok(Value::Undefined),
+                    None => Err(XError::typed(
+                        format!(
+                            "Cannot access key {}: object has no such key",
+                            stringify(index)
+                        ),
+                        "IndexOutOfBoundsException",
+                    )),
+                }
+            }
+            other => Err(XError::typed(
+                format!(
+                    "Cannot access index {}: {} values are not indexable",
+                    stringify(index),
+                    type_of(other)
+                ),
+                "IndexOutOfBoundsException",
+            )),
+        }
+    }
+
+    fn write_index(&mut self, target: &Value, index: &Value, value: Value) -> Result<(), XError> {
+        match target {
+            Value::Str(_) => Err(XError::typed(
+                format!(
+                    "Cannot assign to index {}: strings are immutable",
+                    stringify(index)
+                ),
+                "TypeException",
+            )),
+            Value::Array(items) => {
+                let offset = index_offset(index, items.borrow().len())?;
+                items.borrow_mut()[offset] = value;
+                Ok(())
+            }
+            Value::Object(map) => {
+                let key = ObjectKey::from_index(index).ok_or_else(|| {
+                    XError::typed(
+                        format!(
+                            "Cannot assign to key {}: object keys must be strings",
+                            stringify(index)
+                        ),
+                        "IndexOutOfBoundsException",
+                    )
+                })?;
+                map.borrow_mut().set(key, value);
+                Ok(())
+            }
+            other => Err(XError::typed(
+                format!(
+                    "Cannot assign to index {}: {} values do not support index assignment",
+                    stringify(index),
+                    type_of(other)
+                ),
+                "TypeException",
+            )),
+        }
+    }
+
+    fn delete_index(&mut self, target: &Value, index: &Value) -> Result<bool, XError> {
+        match target {
+            Value::Array(items) => {
+                let offset = index_offset(index, items.borrow().len())?;
+                items.borrow_mut().remove(offset);
+                Ok(true)
+            }
+            Value::Object(map) => {
+                let key = ObjectKey::from_index(index).ok_or_else(|| {
+                    XError::typed(
+                        format!(
+                            "Cannot access key {}: object keys must be strings",
+                            stringify(index)
+                        ),
+                        "IndexOutOfBoundsException",
+                    )
+                })?;
+                let removed = map.borrow_mut().remove(&key);
+                if !removed {
+                    return Err(XError::typed(
+                        format!(
+                            "Cannot access key {}: object has no such key",
+                            stringify(index)
+                        ),
+                        "IndexOutOfBoundsException",
+                    ));
+                }
+                Ok(true)
+            }
+            other => Err(XError::typed(
+                format!(
+                    "Cannot delete index {}: {} values are not indexable",
+                    stringify(index),
+                    type_of(other)
+                ),
+                "IndexOutOfBoundsException",
+            )),
+        }
+    }
+
+    fn index_absent(&self, target: &Value, index: &Value) -> bool {
+        match target {
+            Value::Object(map) => {
+                ObjectKey::from_index(index).is_some_and(|key| !map.borrow().contains(&key))
+            }
+            Value::Array(items) => index
+                .as_numeric()
+                .and_then(|numeric| numeric.as_int())
+                .is_some_and(|offset| {
+                    let offset = if offset < 0 {
+                        items.borrow().len() as i64 + offset
+                    } else {
+                        offset
+                    };
+                    offset < 0 || offset as usize >= items.borrow().len()
+                }),
+            _ => false,
+        }
+    }
+
+    fn delete_member(
+        &mut self,
+        target: &Value,
+        name: &str,
+        access: Option<&Rc<ClassValue>>,
+    ) -> Result<(), XError> {
+        match target {
+            Value::Object(map) => {
+                let key = ObjectKey::Str(Rc::from(name));
+                let removed = map.borrow_mut().remove(&key);
+                if !removed {
+                    return Err(XError::typed(
+                        format!("Cannot delete key {name}: object has no such key"),
+                        "IndexOutOfBoundsException",
+                    ));
+                }
+                Ok(())
+            }
+            Value::Namespace(_) => Err(XError::runtime(format!(
+                "Cannot delete '{name}' from a namespace: imports declare their own members"
+            ))),
+            Value::Instance(instance) => {
+                if let Some((owner, binding)) = find_field_owner(&instance.class, name, false) {
+                    if !owner.allows(binding.visibility, access) {
+                        return Err(XError::runtime(format!(
+                            "Cannot delete {} '{}.{name}'",
+                            member_noun(binding.visibility, binding.is_static),
+                            owner.name
+                        )));
+                    }
+                }
+                let is_method = ClassValue::find_methods(&instance.class, name)
+                    .iter()
+                    .any(|method| !method.is_static);
+                if is_method {
+                    return Err(XError::runtime(format!(
+                        "Cannot delete method '{}.{name}': methods are declared on the class",
+                        instance.class.name
+                    )));
+                }
+                let (is_static_field, _) = find_field_owner(&instance.class, name, true)
+                    .map(|(owner, _)| (true, owner))
+                    .unwrap_or((false, Rc::clone(&instance.class)));
+                if is_static_field {
+                    return Err(XError::runtime(format!(
+                        "Cannot delete static field '{}.{name}': class members are shared by every instance",
+                        instance.class.name
+                    )));
+                }
+                let key = ObjectKey::Str(Rc::from(name));
+                if !instance.fields.borrow_mut().remove(&key) {
+                    return Err(XError::runtime(format!(
+                        "'{}' has no member '{name}'",
+                        instance.class.name
+                    )));
+                }
+                Ok(())
+            }
+            Value::Str(_) => Err(XError::runtime(format!(
+                "Cannot delete property '{name}' from a string: strings are immutable"
+            ))),
+            Value::Class(class) => Err(XError::runtime(format!(
+                "Cannot delete '{name}' from class '{}': class members are shared by every instance",
+                class.name
+            ))),
+            Value::Native(_) | Value::Function(_) | Value::Overloaded(_) => Err(XError::typed(
+                format!(
+                    "Cannot delete '{name}': builtins are declared in the standard library and cannot be removed"
+                ),
+                "TypeException",
+            )),
+            other => Err(XError::runtime(format!(
+                "Cannot delete property '{name}': {} values do not support property deletion",
+                type_of(other)
+            ))),
+        }
+    }
+
+    fn close_resource(
+        &mut self,
+        resource: &Value,
+        name: &str,
+        access: Option<&Rc<ClassValue>>,
+    ) -> Result<(), Unwind> {
+        if matches!(resource, Value::Null) {
+            return Ok(());
+        }
+        let closer = match self.get_member(resource, "close", access) {
+            Ok(closer) => closer,
+            Err(error) => {
+                return Err(self.fail(XError::runtime(format!(
+                    "Resource '{name}' has no close() method: {}",
+                    error.message
+                ))));
+            }
+        };
+        self.call_value(closer, Vec::new())
+    }
+
+    // ── namespaces ──────────────────────────────────────────────────────
+
+    fn namespace_part(&mut self, part: &str, decl: &str) -> Result<(), Unwind> {
+        let parent = self.pop()?;
+        let key = ObjectKey::Str(Rc::from(part));
+        let existing = match &parent {
+            Value::Null => self.globals.get(part).cloned(),
+            Value::Namespace(namespace) => namespace.entries.borrow().get(&key).cloned(),
+            other => {
+                return Err(self.fail(XError::runtime(format!(
+                    "Cannot declare namespace '{decl}': {} is not a namespace",
+                    type_of(other)
+                ))));
+            }
+        };
+        match existing {
+            Some(Value::Namespace(namespace)) => {
+                self.stack.push(Value::Namespace(namespace));
+                Ok(())
+            }
+            Some(_) => Err(self.fail(XError::runtime(format!(
+                "Cannot declare namespace '{decl}': '{part}' is not a namespace"
+            )))),
+            None => {
+                let namespace = Rc::new(NamespaceValue::labeled(format!("namespace {part}")));
+                match &parent {
+                    Value::Null => {
+                        self.globals
+                            .insert(part.to_string(), Value::Namespace(Rc::clone(&namespace)));
+                    }
+                    Value::Namespace(parent_ns) => {
+                        parent_ns
+                            .entries
+                            .borrow_mut()
+                            .set(key, Value::Namespace(Rc::clone(&namespace)));
+                    }
+                    _ => unreachable!("checked above"),
+                }
+                self.stack.push(Value::Namespace(namespace));
+                Ok(())
+            }
+        }
+    }
+
+    // ── patterns ────────────────────────────────────────────────────────
+
+    fn match_pattern(&mut self, pattern: &PatternProto, value: &Value) -> Result<bool, Unwind> {
+        match pattern {
+            PatternProto::Wildcard => Ok(true),
+            PatternProto::Binding(slot) => {
+                let frame = self.frames.last().expect("match outside a frame");
+                let cell = Rc::clone(&frame.slots[*slot as usize]);
+                *cell.borrow_mut() = value.clone();
+                let frame = self.frames.last_mut().expect("match outside a frame");
+                frame.slot_top = frame.slot_top.max(*slot + 1);
+                Ok(true)
+            }
+            PatternProto::Literal(index) => {
+                let expected = {
+                    let frame = self.frames.last().expect("match outside a frame");
+                    constant_value(&frame.closure.proto.constants[*index as usize])
+                };
+                Ok(strict_equal(value, &expected))
+            }
+            PatternProto::Undefined => Ok(matches!(value, Value::Undefined)),
+            PatternProto::Enum {
+                source,
+                member_name,
+            } => {
+                let Some(source) = source else {
+                    return Ok(false);
+                };
+                let Some(definition) = self.resolve_enum(source)? else {
+                    return Ok(false);
+                };
+                let Some((_, expected)) = definition.member(member_name) else {
+                    return Ok(false);
+                };
+                Ok(strict_equal(value, expected))
+            }
+            PatternProto::Array { items, rest } => {
+                let sequence: Vec<Value> = match value {
+                    Value::Array(array) => array.borrow().clone(),
+                    Value::Str(text) => text
+                        .chars()
+                        .map(|character| Value::string(character.to_string()))
+                        .collect(),
+                    _ => return Ok(false),
+                };
+                if sequence.len() < items.len() {
+                    return Ok(false);
+                }
+                if rest.is_none() && sequence.len() != items.len() {
+                    return Ok(false);
+                }
+                for (index, child_index) in items.iter().enumerate() {
+                    let child = self.pattern_at(*child_index)?;
+                    let child_value = sequence[index].clone();
+                    if !self.match_pattern(&child, &child_value)? {
+                        return Ok(false);
+                    }
+                }
+                if let Some(rest_slot) = rest {
+                    let rest_value = Value::array(sequence[items.len()..].to_vec());
+                    let frame = self.frames.last().expect("match outside a frame");
+                    let cell = Rc::clone(&frame.slots[*rest_slot as usize]);
+                    *cell.borrow_mut() = rest_value;
+                    let frame = self.frames.last_mut().expect("match outside a frame");
+                    frame.slot_top = frame.slot_top.max(*rest_slot + 1);
+                }
+                Ok(true)
+            }
+            PatternProto::Object { fields, rest } => {
+                let source: ObjectMap = match value {
+                    Value::Object(map) => map.borrow().clone(),
+                    Value::Instance(instance) => instance.fields.borrow().clone(),
+                    _ => return Ok(false),
+                };
+                let mut excluded: Vec<ObjectKey> = Vec::new();
+                for (name, child_index) in fields {
+                    excluded.push(ObjectKey::Str(Rc::from(name.as_str())));
+                    if let Some(numeric) = numeric_pattern_key(name) {
+                        excluded.push(numeric);
+                    }
+                    let Some(child_value) = object_pattern_value(&source, name) else {
+                        return Ok(false);
+                    };
+                    let child = self.pattern_at(*child_index)?;
+                    if !self.match_pattern(&child, &child_value)? {
+                        return Ok(false);
+                    }
+                }
+                if let Some(rest_slot) = rest {
+                    let mut remaining = ObjectMap::new();
+                    for (key, entry_value) in source.iter() {
+                        if !excluded
+                            .iter()
+                            .any(|excluded_key| keys_match(excluded_key, key))
+                        {
+                            remaining.set(key.clone(), entry_value.clone());
+                        }
+                    }
+                    let frame = self.frames.last().expect("match outside a frame");
+                    let cell = Rc::clone(&frame.slots[*rest_slot as usize]);
+                    *cell.borrow_mut() = Value::object(remaining);
+                    let frame = self.frames.last_mut().expect("match outside a frame");
+                    frame.slot_top = frame.slot_top.max(*rest_slot + 1);
+                }
+                Ok(true)
+            }
+            PatternProto::Or(alternatives) => {
+                for index in alternatives {
+                    let child = self.pattern_at(*index)?;
+                    if self.match_pattern(&child, value)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            // Defaults never match in a match arm (the reference's
+            // `_match_pattern` has no default branch).
+            PatternProto::Default { .. } => Ok(false),
+        }
+    }
+
+    fn destructure(&mut self, pattern: &PatternProto, value: &Value) -> Result<(), Unwind> {
+        match pattern {
+            PatternProto::Default {
+                pattern,
+                default_proto,
+            } => {
+                let selected = if matches!(value, Value::Null) {
+                    let frame = self.frames.last().expect("destructure outside a frame");
+                    let proto = Rc::clone(&frame.closure.proto.protos[*default_proto as usize]);
+                    let closure = self.make_closure(proto);
+                    self.call_and_wait(closure, Vec::new(), HiddenFill::default())?
+                } else {
+                    value.clone()
+                };
+                let child = self.pattern_at(*pattern)?;
+                self.destructure(&child, &selected)
+            }
+            PatternProto::Binding(slot) => {
+                let frame = self.frames.last().expect("destructure outside a frame");
+                let cell = frame.slots.get(*slot as usize).cloned().ok_or_else(|| {
+                    self.fail_raw(XError::runtime(format!("invalid slot {slot}")))
+                })?;
+                let named = frame
+                    .closure
+                    .proto
+                    .slot_names
+                    .get(*slot as usize)
+                    .is_some_and(|name| !name.is_empty());
+                if named && !matches!(*cell.borrow(), Value::Unbound) {
+                    let name = self.slot_name(*slot);
+                    return Err(self.fail_raw(XError::runtime(format!(
+                        "'{name}' is already declared in this scope"
+                    ))));
+                }
+                *cell.borrow_mut() = value.clone();
+                let frame = self.frames.last_mut().expect("destructure outside a frame");
+                frame.slot_top = frame.slot_top.max(*slot + 1);
+                Ok(())
+            }
+            PatternProto::Array { items, rest } => {
+                let sequence: Vec<Value> = match value {
+                    Value::Array(array) => array.borrow().clone(),
+                    Value::Str(text) => text
+                        .chars()
+                        .map(|character| Value::string(character.to_string()))
+                        .collect(),
+                    _ => {
+                        return Err(self.fail(XError::runtime(
+                            "Array destructuring requires an array-like value",
+                        )));
+                    }
+                };
+                for (index, child_index) in items.iter().enumerate() {
+                    let child_value = sequence.get(index).cloned().unwrap_or(Value::Null);
+                    let child = self.pattern_at(*child_index)?;
+                    self.destructure(&child, &child_value)?;
+                }
+                if let Some(rest_slot) = rest {
+                    let rest_value = Value::array(sequence[items.len()..].to_vec());
+                    self.bind_destructure_slot(*rest_slot, rest_value)?;
+                }
+                Ok(())
+            }
+            PatternProto::Object { fields, rest } => {
+                let source: ObjectMap = match value {
+                    Value::Object(map) => map.borrow().clone(),
+                    Value::Instance(instance) => instance.fields.borrow().clone(),
+                    _ => {
+                        return Err(self.fail(XError::runtime(
+                            "Object destructuring requires an object value",
+                        )));
+                    }
+                };
+                let mut excluded: Vec<ObjectKey> = Vec::new();
+                for (name, child_index) in fields {
+                    excluded.push(ObjectKey::Str(Rc::from(name.as_str())));
+                    if let Some(numeric) = numeric_pattern_key(name) {
+                        excluded.push(numeric);
+                    }
+                    let child_value = object_pattern_value(&source, name).unwrap_or(Value::Null);
+                    let child = self.pattern_at(*child_index)?;
+                    self.destructure(&child, &child_value)?;
+                }
+                if let Some(rest_slot) = rest {
+                    let mut remaining = ObjectMap::new();
+                    for (key, entry_value) in source.iter() {
+                        if !excluded
+                            .iter()
+                            .any(|excluded_key| keys_match(excluded_key, key))
+                        {
+                            remaining.set(key.clone(), entry_value.clone());
+                        }
+                    }
+                    self.bind_destructure_slot(*rest_slot, Value::object(remaining))?;
+                }
+                Ok(())
+            }
+            PatternProto::Wildcard
+            | PatternProto::Literal(_)
+            | PatternProto::Undefined
+            | PatternProto::Enum { .. }
+            | PatternProto::Or(_) => {
+                Err(self.fail(XError::runtime("Unsupported destructuring pattern")))
+            }
+        }
+    }
+
+    fn bind_destructure_slot(&mut self, slot: u16, value: Value) -> Result<(), Unwind> {
+        let frame = self.frames.last().expect("destructure outside a frame");
+        let cell = frame
+            .slots
+            .get(slot as usize)
+            .cloned()
+            .ok_or_else(|| self.fail_raw(XError::runtime(format!("invalid slot {slot}"))))?;
+        let named = frame
+            .closure
+            .proto
+            .slot_names
+            .get(slot as usize)
+            .is_some_and(|name| !name.is_empty());
+        if named && !matches!(*cell.borrow(), Value::Unbound) {
+            let name = self.slot_name(slot);
+            return Err(self.fail_raw(XError::runtime(format!(
+                "'{name}' is already declared in this scope"
+            ))));
+        }
+        *cell.borrow_mut() = value;
+        let frame = self.frames.last_mut().expect("destructure outside a frame");
+        frame.slot_top = frame.slot_top.max(slot + 1);
+        Ok(())
+    }
+
+    fn pattern_at(&self, index: u32) -> Result<PatternProto, Unwind> {
+        let frame = self.frames.last().expect("pattern outside a frame");
+        frame
+            .closure
+            .proto
+            .patterns
+            .get(index as usize)
+            .cloned()
+            .ok_or_else(|| self.fail_raw(XError::runtime("invalid pattern index")))
+    }
+
+    fn resolve_enum(&mut self, source: &PatternSource) -> Result<Option<Rc<EnumDef>>, Unwind> {
+        let value = match source {
+            PatternSource::Global(index) => {
+                let frame = self.frames.last().expect("resolve outside a frame");
+                let name = frame.closure.proto.names[*index as usize].clone();
+                match self.lookup_global(&name) {
+                    Some(value) => value,
+                    None => return Ok(None),
+                }
+            }
+            PatternSource::Path(steps) => {
+                let names: Vec<String> = {
+                    let frame = self.frames.last().expect("resolve outside a frame");
+                    steps
+                        .iter()
+                        .map(|step| frame.closure.proto.names[*step as usize].clone())
+                        .collect()
+                };
+                let mut current = match self.lookup_global(&names[0]) {
+                    Some(value) => value,
+                    None => return Ok(None),
+                };
+                for name in &names[1..] {
+                    current = match self.get_member(&current, name, None) {
+                        Ok(value) => value,
+                        Err(_) => return Ok(None),
+                    };
+                }
+                current
+            }
+            PatternSource::Local(slot, fallbacks) => match self.read_slot_or(*slot, fallbacks) {
+                Ok(value) => value,
+                Err(_) => return Ok(None),
+            },
+            PatternSource::Upvalue(slot, fallbacks) => match self.read_upvalue_or(*slot, fallbacks)
+            {
+                Ok(value) => value,
+                Err(_) => return Ok(None),
+            },
+        };
+        Ok(match value {
+            Value::Enum(definition) => Some(definition),
+            _ => None,
+        })
+    }
+
+    // ── helpers ─────────────────────────────────────────────────────────
+
+    fn pop(&mut self) -> Result<Value, Unwind> {
+        self.stack
+            .pop()
+            .ok_or_else(|| self.fail_raw(XError::runtime("stack underflow")))
+    }
+
+    /// Copy the stack top without consuming it (the write ops leave the
+    /// value in place so assignment works as an expression).
+    fn peek(&self) -> Result<Value, Unwind> {
+        self.stack
+            .last()
+            .cloned()
+            .ok_or_else(|| self.fail_raw(XError::runtime("stack underflow")))
+    }
+
+    fn binary_op(&mut self, op: fn(&Value, &Value) -> Result<Value, XError>) -> Result<(), Unwind> {
+        let right = self.pop()?;
+        let left = self.pop()?;
+        let result = op(&left, &right).map_err(|error| self.fail(error))?;
+        self.stack.push(result);
+        Ok(())
+    }
+
+    fn compound_op(
+        &mut self,
+        op: fn(&Value, &Value) -> Result<Value, XError>,
+    ) -> Result<(), Unwind> {
+        // Stack: [value, old] → [new].
+        let old = self.pop()?;
+        let value = self.pop()?;
+        let result = op(&old, &value).map_err(|error| self.fail(error))?;
+        self.stack.push(result);
+        Ok(())
+    }
+
+    fn compare_op(&mut self, operator: &str) -> Result<(), Unwind> {
+        let right = self.pop()?;
+        let left = self.pop()?;
+        let result = compare(operator, &left, &right).map_err(|error| self.fail(error))?;
+        self.stack.push(Value::Bool(result));
+        Ok(())
+    }
+
+    fn make_closure(&self, proto: Rc<FunctionProto>) -> Rc<Closure> {
+        let frame = self.frames.last().expect("make_closure outside a frame");
+        let mut upvalues = Vec::with_capacity(proto.upvalues.len());
+        for desc in &proto.upvalues {
+            let cell = match desc {
+                crate::bytecode::UpvalueDesc::Local { index, .. } => {
+                    Rc::clone(&frame.slots[*index as usize])
+                }
+                crate::bytecode::UpvalueDesc::Upvalue { index, .. } => {
+                    Rc::clone(&frame.closure.upvalues[*index as usize])
+                }
+            };
+            upvalues.push(cell);
+        }
+        Rc::new(Closure {
+            proto,
+            upvalues,
+            bound_this: frame.closure.bound_this.clone(),
+            parent_class: frame.closure.parent_class.clone(),
+        })
+    }
+
+    // ── AutoMain ────────────────────────────────────────────────────────
+
+    fn auto_main(&mut self) -> Result<(), Unwind> {
+        if self.main_called {
+            self.stack.push(Value::Null);
+            return Ok(());
+        }
+        let main = match self.globals.get("main").cloned() {
+            Some(main) => main,
+            None => {
+                self.stack.push(Value::Null);
+                return Ok(());
+            }
+        };
+        let candidates: Vec<Value> = match main {
+            Value::Function(closure) => vec![Value::Function(closure)],
+            Value::Overloaded(group) => group.functions().clone(),
+            _ => Vec::new(),
+        };
+        let valid: Vec<Value> = candidates
+            .into_iter()
+            .filter(|candidate| match candidate {
+                Value::Function(closure) => {
+                    let params = closure.proto.params.len();
+                    params == 0 || params == 1
+                }
+                _ => false,
+            })
+            .collect();
+        if valid.is_empty() {
+            return Err(self.fail(XError::runtime(
+                "main may accept zero parameters or one string[] parameter",
+            )));
+        }
+        if valid.len() > 1 {
+            return Err(self.fail(XError::runtime("Program declares multiple main functions")));
+        }
+        let selected = valid.into_iter().next().expect("one valid main");
+        let Value::Function(closure) = selected else {
+            return Err(self.fail(XError::runtime(
+                "main may accept zero parameters or one string[] parameter",
+            )));
+        };
+        self.main_called = true;
+        let args = if closure.proto.params.len() == 1 {
+            let args = self.read_global("args")?;
+            vec![args]
+        } else {
+            Vec::new()
+        };
+        let result = self.call_and_wait(closure, args, HiddenFill::default())?;
+        self.stack.push(result);
+        Ok(())
+    }
+}
+
+// ── free helpers ───────────────────────────────────────────────────────
+
+/// Whether a bound closure is a constructor invocation (proto name equals
+/// the owning class name).
+fn is_constructor_closure(closure: &Closure) -> bool {
+    match &closure.parent_class {
+        Some(class) => class.name == closure.proto.name,
+        None => false,
+    }
+}
+
+fn constant_value(constant: &Constant) -> Value {
+    match constant {
+        Constant::Int(number) => Value::Int(*number),
+        Constant::Float(number) => Value::Float(*number),
+        Constant::Str(text) => Value::string(text.clone()),
+        Constant::Bool(flag) => Value::Bool(*flag),
+    }
+}
+
+fn slot_from_first(fallbacks: &[Fallback]) -> u16 {
+    match fallbacks.first() {
+        Some(Fallback::Local(slot)) => *slot,
+        Some(Fallback::Upvalue(slot)) => *slot,
+        _ => 0,
+    }
+}
+
+/// Wrap several same-name functions into one overload value.
+fn wrap_overloads(name: &str, functions: Vec<Value>) -> Value {
+    Value::Overloaded(Rc::new(OverloadGroup {
+        name: Rc::from(name),
+        functions: RefCell::new(functions),
+    }))
+}
+
+/// Count-based overload selection (v1: no type scoring — more than one
+/// count match is ambiguous, exactly like unannotated Python overloads).
+fn select_overload(name: &str, functions: &[Value], args: &[Value]) -> Result<Value, XError> {
+    let accepts = |function: &Value| -> Option<(bool, usize)> {
+        match function {
+            Value::Function(closure) => {
+                let proto = &closure.proto;
+                let has_rest = proto.rest_param.is_some();
+                let required = proto.required_arity as usize;
+                let params = proto.params.len();
+                let argc = args.len();
+                if has_rest {
+                    Some((argc >= required, params))
+                } else {
+                    Some((required <= argc && argc <= params, params))
+                }
+            }
+            _ => None,
+        }
+    };
+    let mut matches = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    for function in functions {
+        if let Some((ok, params)) = accepts(function) {
+            if !counts.contains(&params) {
+                counts.push(params);
+            }
+            if ok {
+                matches.push(function.clone());
+            }
+        }
+    }
+    if matches.is_empty() {
+        counts.sort_unstable();
+        let expected = counts
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(XError::runtime(format!(
+            "No overload of '{name}' accepts {} argument(s); available argument counts: {expected}",
+            args.len()
+        )));
+    }
+    if matches.len() > 1 {
+        return Err(XError::runtime(format!(
+            "Call to overloaded '{name}' is ambiguous for the supplied argument types"
+        )));
+    }
+    Ok(matches.into_iter().next().expect("one overload match"))
+}
+
+/// Convert aFail into a thrown exception value at a try/finally boundary
+/// (the reference wraps `RuntimeErrorX` when a `try` statement sees it).
+fn convert_at_try(unwind: Unwind) -> Unwind {
+    match unwind {
+        Unwind::Fail(error) => {
+            let location = error.location.clone().unwrap_or(Location {
+                source_name: None,
+                line: 0,
+                column: 0,
+                end_line: None,
+                end_column: None,
+            });
+            let value = exception_from_error(&error);
+            Unwind::Throw { value, location }
+        }
+        Unwind::Throw { .. } => unwind,
+    }
+}
+
+fn exception_from_error(error: &XError) -> Value {
+    let mut exception = ExceptionValue::new(error.exception_name.clone(), error.message.clone());
+    exception.stack = error
+        .location
+        .as_ref()
+        .map(|location| location.source_stack());
+    Value::Exception(Rc::new(exception))
+}
+
+/// `catch`-clause matching (the reference's `_exception_matches`).
+fn exception_matches(value: &Value, types: Option<&str>) -> bool {
+    let Some(types) = types else {
+        return true;
+    };
+    let requested: Vec<&str> = types
+        .split('|')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| part.rsplit('.').next().unwrap_or(part))
+        .collect();
+    if requested.is_empty() {
+        return true;
+    }
+    match value {
+        Value::Exception(exception) => {
+            let mut current = Some(exception.name.as_str());
+            while let Some(name) = current {
+                if requested.iter().any(|wanted| *wanted == name) {
+                    return true;
+                }
+                current = EXCEPTION_PARENTS
+                    .iter()
+                    .find(|(child, _)| *child == name)
+                    .map(|(_, parent)| *parent);
+            }
+            false
+        }
+        _ => {
+            if requested.iter().any(|wanted| *wanted == "Throwable") {
+                return true;
+            }
+            if let Value::Instance(instance) = value {
+                let mut current = Some(Rc::clone(&instance.class));
+                while let Some(class) = current {
+                    if requested.iter().any(|wanted| *wanted == class.name) {
+                        return true;
+                    }
+                    current = class.parent.clone();
+                }
+            }
+            false
+        }
+    }
+}
+
+fn member_noun(visibility: Visibility, is_static: bool) -> &'static str {
+    match visibility {
+        Visibility::Private => "private field",
+        Visibility::Protected => "protected field",
+        Visibility::Public if is_static => "static field",
+        Visibility::Public => "property",
+    }
+}
+
+fn visibility_noun(visibility: &Visibility) -> &'static str {
+    match visibility {
+        Visibility::Private => "private",
+        Visibility::Protected => "protected",
+        Visibility::Public => "public",
+    }
+}
+
+fn find_field_owner(
+    class: &Rc<ClassValue>,
+    name: &str,
+    is_static: bool,
+) -> Option<(Rc<ClassValue>, Rc<FieldBinding>)> {
+    let mut cursor = Some(Rc::clone(class));
+    while let Some(current) = cursor {
+        let found = current
+            .fields
+            .borrow()
+            .iter()
+            .find(|field| field.name.as_ref() == name && field.is_static == is_static)
+            .cloned();
+        if let Some(field) = found {
+            return Some((current, field));
+        }
+        cursor = current.parent.clone();
+    }
+    None
+}
+
+fn type_error_for_array_element(value: &Value) -> XError {
+    // Defensive: array literals only ever build on an array base.
+    XError::typed(
+        format!(
+            "Cannot append to {}: array operations require an array",
+            type_of(value)
+        ),
+        "TypeException",
+    )
+}
+
+fn index_offset(index: &Value, length: usize) -> Result<usize, XError> {
+    let Value::Int(offset) = index else {
+        return Err(XError::typed(
+            format!(
+                "Cannot access index {}: index must be an integer",
+                stringify(index)
+            ),
+            "IndexOutOfBoundsException",
+        ));
+    };
+    let normalized = if *offset < 0 {
+        length as i64 + offset
+    } else {
+        *offset
+    };
+    if normalized < 0 || normalized as usize >= length {
+        return Err(XError::typed(
+            format!("Cannot access index {offset}: out of range for array of length {length}"),
+            "IndexOutOfBoundsException",
+        ));
+    }
+    Ok(normalized as usize)
+}
+
+fn update_value(old: &Value, delta: i8) -> Result<Value, XError> {
+    let label = if delta >= 0 { "++" } else { "--" };
+    let step = if delta >= 0 { 1i64 } else { -1i64 };
+    match old {
+        Value::Int(number) => number.checked_add(step).map(Value::Int).ok_or_else(|| {
+            XError::typed(format!("Invalid operands for '{label}'"), "TypeException")
+        }),
+        Value::Float(number) => Ok(Value::Float(*number + step as f64)),
+        Value::Bool(flag) => Ok(Value::Int(i64::from(*flag) + step)),
+        _ => Err(XError::typed(
+            format!("Invalid operands for '{label}'"),
+            "TypeException",
+        )),
+    }
+}
+
+fn make_iterator(value: Value, mode: u8) -> Result<IteratorState, XError> {
+    match (mode, value) {
+        (0, Value::Array(items)) => Ok(IteratorState::Array { items, index: 0 }),
+        (0, Value::Str(text)) => Ok(IteratorState::Sequence {
+            values: text
+                .chars()
+                .map(|character| Value::string(character.to_string()))
+                .collect(),
+            index: 0,
+        }),
+        (0, Value::Range(current, stop, step)) => Ok(IteratorState::Range {
+            current,
+            stop,
+            step,
+        }),
+        (0, Value::Object(map)) => Ok(IteratorState::Sequence {
+            values: map
+                .borrow()
+                .keys()
+                .map(|key| match key {
+                    ObjectKey::Str(text) => Value::Str(Rc::clone(text)),
+                    ObjectKey::Int(number) => Value::Int(*number),
+                    ObjectKey::Float(number) => Value::Float(*number),
+                    ObjectKey::Bool(flag) => Value::Bool(*flag),
+                })
+                .collect(),
+            index: 0,
+        }),
+        (1, Value::Object(map)) => Ok(IteratorState::Sequence {
+            values: map
+                .borrow()
+                .keys()
+                .map(|key| match key {
+                    ObjectKey::Str(text) => Value::Str(Rc::clone(text)),
+                    ObjectKey::Int(number) => Value::Int(*number),
+                    ObjectKey::Float(number) => Value::Float(*number),
+                    ObjectKey::Bool(flag) => Value::Bool(*flag),
+                })
+                .collect(),
+            index: 0,
+        }),
+        (1, Value::Instance(instance)) => Ok(IteratorState::Sequence {
+            values: instance
+                .fields
+                .borrow()
+                .keys()
+                .map(|key| match key {
+                    ObjectKey::Str(text) => Value::Str(Rc::clone(text)),
+                    ObjectKey::Int(number) => Value::Int(*number),
+                    ObjectKey::Float(number) => Value::Float(*number),
+                    ObjectKey::Bool(flag) => Value::Bool(*flag),
+                })
+                .collect(),
+            index: 0,
+        }),
+        (1, Value::Array(items)) => Ok(IteratorState::Array { items, index: 0 }),
+        (1, Value::Str(text)) => Ok(IteratorState::Sequence {
+            values: text
+                .chars()
+                .map(|character| Value::string(character.to_string()))
+                .collect(),
+            index: 0,
+        }),
+        (1, Value::Range(current, stop, step)) => Ok(IteratorState::Range {
+            current,
+            stop,
+            step,
+        }),
+        (0, other) => Err(XError::typed(
+            format!("Value in for loop is not iterable: {}", type_of(&other)),
+            "TypeException",
+        )),
+        (_, other) => Err(XError::runtime(format!(
+            "for-in requires an object or iterable value, got {}",
+            type_of(&other)
+        ))),
+    }
+}
+
+fn iterator_has_next(iterator: &Rc<RefCell<IteratorState>>) -> bool {
+    let state = iterator.borrow();
+    match &*state {
+        IteratorState::Array { items, index } => *index < items.borrow().len(),
+        IteratorState::Sequence { values, index } => *index < values.len(),
+        IteratorState::Range {
+            current,
+            stop,
+            step,
+        } => {
+            if *step > 0 {
+                current < stop
+            } else if *step < 0 {
+                current > stop
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn iterator_next(iterator: &Rc<RefCell<IteratorState>>) -> Option<Value> {
+    let mut state = iterator.borrow_mut();
+    match &mut *state {
+        IteratorState::Array { items, index } => {
+            let len = items.borrow().len();
+            if *index >= len {
+                return None;
+            }
+            let value = items.borrow().get(*index).cloned()?;
+            *index += 1;
+            Some(value)
+        }
+        IteratorState::Sequence { values, index } => {
+            if *index >= values.len() {
+                return None;
+            }
+            let value = values[*index].clone();
+            *index += 1;
+            Some(value)
+        }
+        IteratorState::Range {
+            current,
+            stop,
+            step,
+        } => {
+            let in_range = if *step > 0 {
+                current < stop
+            } else if *step < 0 {
+                current > stop
+            } else {
+                false
+            };
+            if !in_range {
+                return None;
+            }
+            let value = Value::Int(*current);
+            *current += *step;
+            Some(value)
+        }
+    }
+}
+
+/// Decimal/float pattern names also match numeric object keys.
+fn numeric_pattern_key(name: &str) -> Option<ObjectKey> {
+    if !name.is_ascii() {
+        return None;
+    }
+    if name.is_empty() {
+        return None;
+    }
+    if name.chars().all(|c| c.is_ascii_digit()) {
+        return name.parse::<i64>().ok().map(ObjectKey::Int);
+    }
+    let parts: Vec<&str> = name.split('.').collect();
+    if parts.len() == 2
+        && !parts[0].is_empty()
+        && !parts[1].is_empty()
+        && parts
+            .iter()
+            .all(|part| part.chars().all(|c| c.is_ascii_digit()))
+    {
+        return name.parse::<f64>().ok().map(ObjectKey::Float);
+    }
+    None
+}
+
+fn object_pattern_value(source: &ObjectMap, name: &str) -> Option<Value> {
+    let key = ObjectKey::Str(Rc::from(name));
+    if let Some(value) = source.get(&key) {
+        return Some(value.clone());
+    }
+    let numeric = numeric_pattern_key(name)?;
+    source.get(&numeric).cloned()
+}
+
+fn keys_match(left: &ObjectKey, right: &ObjectKey) -> bool {
+    match (left, right) {
+        (ObjectKey::Str(a), ObjectKey::Str(b)) => a == b,
+        (ObjectKey::Int(a), ObjectKey::Int(b)) => a == b,
+        (ObjectKey::Float(a), ObjectKey::Float(b)) => a == b,
+        (ObjectKey::Bool(a), ObjectKey::Bool(b)) => a == b,
+        (ObjectKey::Int(a), ObjectKey::Float(b)) | (ObjectKey::Float(b), ObjectKey::Int(a)) => {
+            (*a as f64) == *b
+        }
+        _ => false,
+    }
+}
+
+fn bound_array_add(items: &Rc<RefCell<Vec<Value>>>) -> Value {
+    let items = Rc::clone(items);
+    make_native("add", move |_, args| {
+        for value in args {
+            items.borrow_mut().push(value);
+        }
+        Ok(Value::Null)
+    })
+}
+
+fn make_native(
+    name: &str,
+    func: impl Fn(&mut dyn NativeHost, Vec<Value>) -> Result<Value, XError> + 'static,
+) -> Value {
+    Value::Native(Rc::new(Native::new(name, func)))
+}
+
+// ── diagnostics bridge ─────────────────────────────────────────────────
+
+/// Render an [`Unwind`] as the reference's CLI does (used by `main`).
+pub fn describe_unwind(unwind: &Unwind, source: &str) -> Option<Diagnostic> {
+    match unwind {
+        Unwind::Fail(error) => {
+            let display = if error.exception_name != "RuntimeException" {
+                if error.exception_name == "ArithmeticException"
+                    && error.message.contains("Division by zero")
+                {
+                    "Cannot divide by zero"
+                } else {
+                    error.exception_name.as_str()
+                }
+            } else {
+                // Plain RuntimeException: message only, no prefix.
+                return error
+                    .location
+                    .as_ref()
+                    .map(|location| diagnostic_for(&error.message, location, source))
+                    .or_else(|| Some(Diagnostic::error(error.message.clone(), Span::at(0, 0))));
+            };
+            let message = format!("{display}: {}", error.message);
+            Some(match &error.location {
+                Some(location) => diagnostic_for(&message, location, source),
+                None => Diagnostic::error(message, Span::at(0, 0)),
+            })
+        }
+        Unwind::Throw { value, location } => {
+            let message = describe_throw(value);
+            Some(diagnostic_for(&message, location, source))
+        }
+    }
+}
+
+fn describe_throw(value: &Value) -> String {
+    match value {
+        Value::Exception(exception) => {
+            let display = if exception.name == "ArithmeticException"
+                && exception.message.contains("Division by zero")
+            {
+                "Cannot divide by zero".to_string()
+            } else {
+                format!("Uncaught {}", exception.name)
+            };
+            format!("{display}: {}", exception.message)
+        }
+        Value::Instance(instance) if is_throwable_instance(&instance.class) => {
+            let message = instance
+                .fields
+                .borrow()
+                .get(&ObjectKey::Str(Rc::from("message")))
+                .cloned()
+                .unwrap_or(Value::Null);
+            format!("Uncaught {}: {}", instance.class.name, stringify(&message))
+        }
+        other => format!("Uncaught exception: {}", stringify(other)),
+    }
+}
+
+fn is_throwable_instance(class: &Rc<ClassValue>) -> bool {
+    let mut cursor = Some(Rc::clone(class));
+    while let Some(current) = cursor {
+        if current.is_exception_base {
+            return true;
+        }
+        cursor = current.parent.clone();
+    }
+    false
+}
+
+fn diagnostic_for(message: &str, location: &Location, _source: &str) -> Diagnostic {
+    let start = Position::new(location.line, location.column);
+    let end = Position::new(
+        location.end_line.unwrap_or(location.line),
+        location.end_column.unwrap_or(location.column),
+    );
+    let mut diagnostic = Diagnostic::error(message.to_string(), Span::new(start, end));
+    if let Some(name) = &location.source_name {
+        diagnostic = diagnostic.with_source_name(name.clone());
+    }
+    diagnostic
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overload_selection_rejects_ambiguous_counts() {
+        let make = |params: usize| {
+            let mut proto = FunctionProto::new("f");
+            proto.params = (0..params).map(|i| format!("p{i}")).collect();
+            proto.arity = params as u8;
+            proto.required_arity = params as u8;
+            Value::Function(Rc::new(Closure {
+                proto: Rc::new(proto),
+                upvalues: vec![],
+                bound_this: None,
+                parent_class: None,
+            }))
+        };
+        let functions = vec![make(1), make(1)];
+        let args = vec![Value::Int(1)];
+        let error = select_overload("f", &functions, &args).unwrap_err();
+        assert_eq!(
+            error.message,
+            "Call to overloaded 'f' is ambiguous for the supplied argument types"
+        );
+        let error = select_overload("f", &functions, &[]).unwrap_err();
+        assert_eq!(
+            error.message,
+            "No overload of 'f' accepts 0 argument(s); available argument counts: 1"
+        );
+    }
+
+    #[test]
+    fn catch_matching_walks_the_exception_hierarchy() {
+        let value = Value::Exception(Rc::new(ExceptionValue::new("IOException", "boom")));
+        assert!(exception_matches(&value, Some("IOException")));
+        assert!(exception_matches(&value, Some("Exception")));
+        assert!(exception_matches(&value, Some("Throwable")));
+        assert!(!exception_matches(&value, Some("TypeException")));
+        assert!(exception_matches(&value, Some("TypeException|IOException")));
+        assert!(exception_matches(&Value::Int(1), Some("Throwable")));
+        assert!(!exception_matches(&Value::Int(1), Some("Exception")));
+        assert!(exception_matches(&Value::Int(1), None));
+    }
+}

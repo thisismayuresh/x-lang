@@ -18,7 +18,8 @@ no dependencies.
 | `styles.css` | All styling, light and dark themes, responsive layout. |
 | `about/` | Extra pages like this one (how-it-works, project-ideas, changelog), each a plain markdown file. |
 | `playground.html` | The interactive playground (editor + output). Separate shell from the docs pages. |
-| `playground/` | Playground assets: Web Worker, Monaco runtime (`monaco/`), X completions, examples, Pyodide, and the interpreter wheel built by `build.py`. |
+| `playground/` | Playground assets: Web Worker (`worker.js`), Monaco runtime (`monaco/`), X completions, and examples. |
+| `xrs.wasm` | The Rust `x-lang` crate (lexer → parser → compiler → VM) compiled to WebAssembly; the worker instantiates it and calls its C-ABI exports. Rebuild with `cargo build --release --target wasm32-unknown-unknown --lib`, then copy `target/wasm32-unknown-unknown/release/x_lang.wasm` here. |
 
 ## From README.md to the page
 
@@ -90,7 +91,7 @@ python3 -m http.server 8080
 Then open the docs at `http://127.0.0.1:8080/docs-site/` and the playground at
 `http://127.0.0.1:8080/docs-site/playground.html`. Any static file server
 works; nothing has to be built first. The playground in particular needs a real
-HTTP origin (its module worker and Pyodide/wheel `fetch` calls do not work from
+HTTP origin (its module worker and `xrs.wasm` `fetch` do not work from
 `file://`).
 
 ## Publishing
@@ -106,47 +107,47 @@ Pages from running Jekyll over the vendored assets.
 
 `playground.html` is the interactive editor linked from the top bar and the
 docs intro. It is still dependency-free HTML/CSS/JS, with **vendored**
-Monaco + Pyodide (no CDN at runtime):
+Monaco (no CDN at runtime):
 
 1. The page spawns an **ES-module** Web Worker (`playground/worker.js` with
    `{ type: "module" }`) so a runaway program can be terminated without
-   freezing the tab. Pyodide ≥ 314 refuses classic workers
-   (`importScripts`), so the worker never uses them.
-2. The worker `import()`s **Pyodide** — CPython compiled to WebAssembly — from
-   `playground/pyodide/` (checked into the site so no CDN is required at
-   runtime). If those files are absent it falls back to jsDelivr.
-3. It then installs the local `x-language` wheel with `micropip`. That
-   wheel is a pure-Python build of `xlang/` (the same interpreter the
-   `x` CLI uses) — **Pyodide is the WASM build**; there is no separate
-   C→WASM compile of the language. After changing anything under `xlang/`:
+   freezing the tab.
+2. The worker `fetch`es **`xrs.wasm`** — this repository's Rust
+   lexer/parser/compiler/VM (`src/`) built as a WebAssembly library — and
+   instantiates it with `WebAssembly.instantiate`. It verifies the C-ABI
+   exports (`xrs_alloc`, `xrs_execute`, `xrs_format`, …) before reporting
+   ready. After changing anything under `src/`:
 
    ```sh
-   x playground            # one-shot rebuild of the wheel
-   x playground-watch      # rebuild automatically on every xlang/ edit
-   x playground-check      # CI-friendly staleness check
+   cargo build --release --target wasm32-unknown-unknown --lib
+   cp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm
    ```
 
-   Equivalent: `.venv/bin/python docs-site/playground/build.py [--watch|--check]`.
-   The script fingerprints `xlang/**` + `pyproject.toml`, skips work when
-   unchanged, writes `wheels/x_language-*.whl` + `wheels/manifest.json`,
-   and copies (or downloads) Pyodide into `playground/pyodide/` once.
-   The worker appends `?v=<fingerprint>` to the wheel URL so a browser
-   reload after rebuild always fetches the new interpreter.
-4. **Run** (or Ctrl+Enter) posts the editor’s files to the worker, which
-   calls `xlang.playground.run_files` and returns JSON: printed lines,
-   typed errors with line/file/column, `notes`/`helps` follow-ups and the
-   caret’s end span (`endLine`/`endColumn`), and wall-clock duration.
+   The worker fetches the binary with `cache: "no-store"`, so a reload
+   after a rebuild always runs the new interpreter.
+3. **Run** (or Ctrl+Enter) posts the editor’s files to the worker, which
+   stages them through `xrs_add_file`/`xrs_set_entry` and calls
+   `xrs_execute`. The result is JSON from `x_lang::api::run_files`
+   (`src/api.rs`): printed lines, typed errors with line/file/column,
+   `notes`/`helps` follow-ups and the caret’s end span
+   (`endLine`/`endColumn`), and a duration measured in the worker.
    `playground.js` renders each error exactly like the CLI
-   (`xlang/diagnostics.py`): a rustc-style block with the `-->` location,
+   (`src/diagnostics.rs`): a rustc-style block with the `-->` location,
    the offending source line, a `^^^` caret, and `= note:` / `= help:`
-   lines. It runs with
-   the interpreter’s default feature set — features come from `x.toml` for
-   the CLI, never from a browser control. A 15s
+   lines. It runs with the crate’s default feature set — features come
+   from `x.toml` for the CLI, never from a browser control. A 15s
    timeout restarts the worker if the program hangs. **Format** (Ctrl+S)
-   calls `xlang.playground.format_file` (same pipeline as `x format`).
-   Fatal infrastructure failures (WASM boot, worker crash) render in the
+   calls `xrs_format`, which runs the Rust formatter
+   (`src/formatter.rs` — a faithful port of the reference token-stream
+   printer) and returns the canonical source; on a lex or parse error it
+   returns the original source plus a `line, column` message instead.
+   Up to five files are supported; the entry
+   file runs in full and the others contribute their declarations to the
+   same program (see the README’s playground section for the exact
+   merge rules). Fatal infrastructure failures (WASM boot, worker
+   crash) render in the
    **fatal bar** under the output pane; program errors stay in `#errors`.
-5. The editor is **Monaco** (VS Code’s editor core), vendored under
+4. The editor is **Monaco** (VS Code’s editor core), vendored under
    `playground/monaco/` with the AMD loader — no CDN. An X Monarch
    tokenizer + language configuration provide highlighting and auto-close.
    Completions (Ctrl+Space / after `.`) use `playground/completions.js`
@@ -172,7 +173,8 @@ See the main README section
 [Browser playground (WebAssembly)](../README.md) for the full technology
 stack and how interpreter edits are republished to WASM.
 
-Sandbox notes: there is no network or OS-thread support inside Pyodide, so
+Sandbox notes: there is no network or OS-thread support inside the
+WebAssembly build, so
 `System.io.Network` and thread demos will not run in the browser.
 
 ## Editing rules

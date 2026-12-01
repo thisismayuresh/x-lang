@@ -1,145 +1,151 @@
-/* ES-module Web Worker: load Pyodide (CPython → WebAssembly), install the X
-   wheel, run playground programs off the main thread.
+/* ES-module Web Worker: run X programs with the Rust WASM runtime.
 
-   Pyodide ≥ recent releases reject classic workers (importScripts). This
-   file must be loaded with `new Worker(..., { type: "module" })`. */
+   playground.js posts `boot` once at spawn, then `run` / `format`
+   messages; every message replies with an `{ id, type }` envelope:
+   `progress` first, then `result` or `error`. The worker owns
+   `xrs.wasm` (the cdylib build of the `x-lang` crate) and stages each
+   project through its C-ABI exports. */
 
-var LOCAL_INDEX = "pyodide/";
-var CDN_INDEXES = [
-  "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/",
-  "https://cdn.jsdelivr.net/pyodide/v0.29.5/full/"
-];
+"use strict";
 
-var ready = null;
-var bridge = null;
-
-function baseDir() {
-  return self.location.href.replace(/[^/]*$/, "");
-}
+var encoder = new TextEncoder();
+var decoder = new TextDecoder();
+var wasm = null;
 
 function post(id, payload) {
   self.postMessage(Object.assign({ id: id }, payload));
 }
 
-async function probeIndex(indexUrl) {
-  var response = await fetch(indexUrl + "pyodide.mjs", { method: "GET" });
+function errorMessage(error) {
+  return String((error && error.message) || error);
+}
+
+/* ---- xrs.wasm loading ---- */
+
+function requiredExports() {
+  return [
+    "memory",
+    "xrs_alloc",
+    "xrs_dealloc",
+    "xrs_reset",
+    "xrs_set_entry",
+    "xrs_add_file",
+    "xrs_execute",
+    "xrs_format",
+    "xrs_result_len"
+  ];
+}
+
+async function loadWasm() {
+  /* xrs.wasm sits at the site root (docs-site/xrs.wasm), one level above
+     this worker (docs-site/playground/worker.js). */
+  var url = new URL("../xrs.wasm", self.location.href).href;
+  var response;
+  try {
+    response = await fetch(url, { cache: "no-store" });
+  } catch (fetchError) {
+    throw new Error(
+      "Could not fetch " + url + " (" + errorMessage(fetchError) + "). " +
+      "Serve the repo over HTTP: python3 -m http.server 8080, then open " +
+      "http://127.0.0.1:8080/docs-site/playground.html"
+    );
+  }
   if (!response.ok) {
-    throw new Error("HTTP " + response.status + " for " + indexUrl + "pyodide.mjs");
-  }
-  return indexUrl;
-}
-
-async function resolveIndexUrl() {
-  var localUrl = baseDir() + LOCAL_INDEX;
-  try {
-    return await probeIndex(localUrl);
-  } catch (localError) {
-    var lastError = localError;
-    for (var i = 0; i < CDN_INDEXES.length; i++) {
-      try {
-        return await probeIndex(CDN_INDEXES[i]);
-      } catch (cdnError) {
-        lastError = cdnError;
-      }
-    }
     throw new Error(
-      "Could not load Pyodide from " + localUrl + " or the CDN. " +
-      "(" + (lastError && lastError.message ? lastError.message : lastError) + ") " +
-      "The vendored runtime lives in docs-site/playground/pyodide/ — " +
-      "re-run .venv/bin/python docs-site/playground/build.py and reload over HTTP."
+      "HTTP " + response.status + " for " + url + ". Rebuild it with: " +
+      "cargo build --release --target wasm32-unknown-unknown --lib && " +
+      "cp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm"
     );
   }
-}
-
-async function importLoadPyodide(indexUrl) {
-  var mod = await import(/* @vite-ignore */ indexUrl + "pyodide.mjs");
-  return mod.loadPyodide;
-}
-
-async function loadInterpreterWheel(pyodide) {
-  var manifestUrl = baseDir() + "wheels/manifest.json";
-  // The wheel filename is stable across rebuilds, so a cached manifest
-  // would keep pointing at a stale `?v=` fingerprint after a redeploy.
-  // Always fetch the manifest fresh; the wheel URL stays busted by the
-  // fingerprint itself.
-  var manifestResponse = await fetch(manifestUrl, { cache: "no-store" });
-  if (!manifestResponse.ok) {
-    throw new Error(
-      "Could not fetch " + manifestUrl + " (" + manifestResponse.status + "). " +
-      "Run .venv/bin/python docs-site/playground/build.py and reload."
-    );
-  }
-  var manifest = await manifestResponse.json();
-  if (!manifest.wheel) {
-    throw new Error("wheels/manifest.json is missing a wheel entry.");
-  }
-
-  var micropip = pyodide.pyimport("micropip");
-  var cacheKey = manifest.sourceFingerprint || manifest.builtAt || String(Date.now());
-  var wheelUrl = baseDir() + "wheels/" + manifest.wheel + "?v=" + encodeURIComponent(cacheKey);
-
+  var bytes = await response.arrayBuffer();
+  var instance;
   try {
-    await micropip.install(wheelUrl);
-  } catch (localInstallError) {
-    try {
-      await micropip.install(wheelUrl, { deps: false });
-    } catch (retryError) {
-      throw new Error(
-        "Could not install the X interpreter wheel (" + wheelUrl + "): " +
-        (retryError && retryError.message ? retryError.message : retryError)
-      );
-    }
+    instance = (await WebAssembly.instantiate(bytes, {})).instance;
+  } catch (instantiateError) {
+    throw new Error("xrs.wasm failed to instantiate: " + errorMessage(instantiateError));
   }
-  return manifest;
+  requiredExports().forEach(function (name) {
+    var present = name === "memory"
+      ? instance.exports.memory instanceof WebAssembly.Memory
+      : typeof instance.exports[name] === "function";
+    if (!present) {
+      throw new Error("xrs.wasm is missing the export '" + name + "'");
+    }
+  });
+  wasm = instance.exports;
 }
 
 function boot() {
-  if (ready) {
-    return ready;
-  }
-  ready = (async function () {
-    var indexUrl = await resolveIndexUrl();
-    var loadPyodide = await importLoadPyodide(indexUrl);
-    var pyodide = await loadPyodide({ indexURL: indexUrl });
-    await pyodide.loadPackage("micropip");
-    await loadInterpreterWheel(pyodide);
-
-    bridge = pyodide.runPython(
-      "import json\n" +
-      "from xlang.playground import run_files, run_source, format_file\n" +
-      "def _run(payload):\n" +
-      "    data = json.loads(payload)\n" +
-      "    files = data.get('files') or []\n" +
-      "    if files:\n" +
-      "        return json.dumps(run_files(files, entry=data.get('entry')))\n" +
-      "    return json.dumps(run_source(data.get('source') or ''))\n" +
-      "def _format(payload):\n" +
-      "    data = json.loads(payload)\n" +
-      "    return json.dumps(format_file(data.get('source') or '', data.get('name') or 'main.x'))\n" +
-      "{ 'run': _run, 'format': _format }\n"
-    );
-    return pyodide;
-  })();
-  ready.catch(function () {
-    ready = null;
-  });
-  return ready;
+  return wasm ? Promise.resolve() : loadWasm();
 }
+
+/* ---- C-ABI helpers ---- */
+
+function allocString(text) {
+  var bytes = encoder.encode(text);
+  var pointer = wasm.xrs_alloc(bytes.length);
+  if (bytes.length) {
+    new Uint8Array(wasm.memory.buffer, pointer, bytes.length).set(bytes);
+  }
+  return { pointer: pointer, length: bytes.length };
+}
+
+function free(buffer) {
+  wasm.xrs_dealloc(buffer.pointer, buffer.length);
+}
+
+function takeResult(pointer) {
+  var length = wasm.xrs_result_len();
+  return decoder.decode(new Uint8Array(wasm.memory.buffer, pointer, length));
+}
+
+/* ---- program execution ---- */
+
+function runProgram(files, entry) {
+  wasm.xrs_reset();
+  var staged = [];
+  (files || []).forEach(function (file) {
+    var name = allocString(String((file && file.name) || ""));
+    var content = allocString(String((file && file.content) || ""));
+    wasm.xrs_add_file(name.pointer, name.length, content.pointer, content.length);
+    staged.push(name, content);
+  });
+  var entryBuffer = allocString(entry || "main.x");
+  wasm.xrs_set_entry(entryBuffer.pointer, entryBuffer.length);
+  staged.push(entryBuffer);
+
+  var started = performance.now();
+  var pointer = wasm.xrs_execute();
+  var json = takeResult(pointer);
+  staged.forEach(free);
+
+  var result = JSON.parse(json);
+  result.durationMs = Math.round((performance.now() - started) * 1000) / 1000;
+  return result;
+}
+
+function formatSource(source, name) {
+  var buffer = allocString(String(source || ""));
+  var pointer = wasm.xrs_format(buffer.pointer, buffer.length);
+  var json = takeResult(pointer);
+  free(buffer);
+  return JSON.parse(json);
+}
+
+/* ---- message protocol ---- */
 
 self.addEventListener("message", async function (event) {
   var data = event.data || {};
 
   if (data.type === "boot") {
-    boot()
-      .then(function () {
+    boot().then(
+      function () {
         post("boot", { type: "ready" });
-      })
-      .catch(function (error) {
-        post("boot", {
-          type: "error",
-          message: (error && error.message) ? error.message : String(error)
-        });
-      });
+      },
+      function (error) {
+        post("boot", { type: "error", message: errorMessage(error) });
+      }
+    );
     return;
   }
 
@@ -151,26 +157,16 @@ self.addEventListener("message", async function (event) {
   try {
     await boot();
     post(id, { type: "progress", stage: data.type });
-
-    var payload = JSON.stringify({
-      source: data.source,
-      files: data.files,
-      entry: data.entry,
-      name: data.name
-    });
-
-    var json;
     if (data.type === "format") {
-      json = bridge.get("format")(payload);
+      post(id, { type: "result", result: formatSource(data.source, data.name) });
     } else {
-      json = bridge.get("run")(payload);
+      post(id, { type: "result", result: runProgram(data.files, data.entry) });
     }
-    post(id, { type: "result", result: JSON.parse(json) });
   } catch (error) {
     post(id, {
       type: "error",
-      message: (error && error.message) ? error.message : String(error),
-      stack: (error && error.stack) ? String(error.stack) : ""
+      message: errorMessage(error),
+      stack: String((error && error.stack) || "")
     });
   }
 });
