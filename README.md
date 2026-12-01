@@ -9,8 +9,8 @@ Python 3.10 installs the small `tomli` compatibility dependency.
 The documentation site is published at
 <https://thisismayuresh.github.io/x-lang/>, including the
 **[browser playground](https://thisismayuresh.github.io/x-lang/playground.html)**
-— it runs this interpreter compiled to WebAssembly through Pyodide, so you can
-try X without installing anything.
+— it runs this repository's Rust compiler and VM compiled to WebAssembly, so
+you can try X without installing anything.
 
 ## Setup
 
@@ -73,7 +73,8 @@ x help
   `[compile]` table in `x.toml` (see below). Missing output directories are
   created automatically.
 - `format` rewrites the source file in place with canonical formatting
-  (implemented by `xlang/formatter.py`): two-space indentation, normalized
+  (implemented by `src/formatter.rs`, a port of the reference formatter):
+  two-space indentation, normalized
   spacing around operators and commas, `if`/`else` and `try`/`catch` kept on
   one line, one statement per line, comments and string literals preserved
   verbatim, and at most one blank line between statements. Object literals
@@ -2960,10 +2961,11 @@ facilities, not a static concurrency or memory-safety model.
 ## Documentation site and browser playground
 
 `docs-site/` is a static website (no build step) whose playground runs the
-**real** interpreter compiled to WebAssembly through Pyodide. Because the
-playground `fetch`es the Pyodide runtime and the interpreter wheel and loads a
-module Web Worker, it must be served over **HTTP** — opening the files with
-`file://` will not work. Serve the repository root with any static server:
+**real** Rust lexer/parser/compiler/VM (`src/`) compiled to WebAssembly
+(`docs-site/xrs.wasm`). Because the playground `fetch`es that wasm binary
+and loads a module Web Worker, it must be served over **HTTP** — opening
+the files with `file://` will not work. Serve the repository root with any
+static server:
 
 ```sh
 python3 -m http.server 8080
@@ -2972,23 +2974,22 @@ python3 -m http.server 8080
 Then open the docs at `http://127.0.0.1:8080/docs-site/` and the playground at
 `http://127.0.0.1:8080/docs-site/playground.html`. The docs shell is plain
 HTML/CSS/JS (no build step); the playground uses a **vendored** Monaco editor
-and the same WebAssembly runtime. Release notes live at
+and the committed wasm binary. Release notes live at
 `http://127.0.0.1:8080/docs-site/?page=about/changelog.md` (source:
-`docs-site/about/changelog.md`). The interpreter itself does need a rebuild
-after changing anything under `xlang/`: rebuild
-the wheel the playground loads with
+`docs-site/about/changelog.md`). The wasm binary does need a rebuild after
+changing anything under `src/`:
 
 ```sh
-x playground           # rebuild the wheel once
-x playground-watch     # rebuild automatically on every xlang/ edit
-x playground-check     # exit 1 if the wheel is stale (CI)
+cargo build --release --target wasm32-unknown-unknown --lib
+cp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm
 ```
 
-The build fingerprints `xlang/**` + `pyproject.toml`, writes the wheel and the
-fingerprint into `docs-site/playground/wheels/manifest.json`, and the worker
-requests the wheel with `?v=<fingerprint>` — so the next page reload always
-fetches the new interpreter. Skipping the rebuild (or a stale
-`playground-check`) means the browser silently runs the old Python code.
+The worker fetches `xrs.wasm` with `cache: "no-store"`, so the next page
+reload always fetches the new interpreter. Skipping the rebuild means the
+browser silently runs the old code; CI's **playground WASM freshness** job
+`cmp`s a fresh build against the committed file and fails when they differ
+(release builds are byte-reproducible for the toolchain pinned in
+`rust-toolchain.toml`).
 See `docs-site/README.md` for the full pipeline.
 
 The site is published to GitHub Pages by
@@ -3002,96 +3003,30 @@ folder and its WebAssembly playground. Enable it once under **Settings → Pages
 
 ## Tests
 
-Everything lives under `tests/`: the interpreter tests plus the generated
-regression corpus, so one command runs the whole suite.
-
-### Running the interpreter tests
-
-From the project root (with the virtual environment activated, or prefix the
-commands with `.venv/bin/`):
+The test suite lives in two places: unit tests sit beside the modules they
+cover (`#[cfg(test)]` under `src/`), and `tests/` holds the integration
+suites — `tests/api.rs` exercises the embedding API end to end (run files,
+diagnostics, multi-file merge, JSON encoding) and `tests/examples.rs`
+golden-parses every program under `examples/`. One command runs everything:
 
 ```sh
-python -m pytest tests/ -q
+cargo test --release
 ```
-
-The equivalent standard-library command is:
-
-```sh
-python -m unittest discover -s tests -v
-```
-
-The tests cover parsing and execution of core syntax, functions, classes,
-access control, final classes, decorators, nested types, namespaces,
-exceptions, all loop forms, pattern matching, destructuring, ASI, equality,
-objects, project configuration and feature flags, source diagnostics and
-type diagnostics, string indexing, grouped project imports, filesystem
-operations, rest/spread, async/await, and OS threads.
-
-### Running the regression corpus
-
-[`tests/corpus_data.py`](./tests/corpus_data.py) is a generated module
-holding 1403 regression rows (run, check, error, and format). Each row is one
-source program plus its expected stdout, error, or formatted output, and
-[`tests/test_corpus.py`](./tests/test_corpus.py) executes every row as a
-subtest through the real pipeline:
-
-```sh
-python -m pytest tests/test_corpus.py -q
-```
-
-The runner also works without pytest:
-
-```sh
-python tests/test_corpus.py
-```
-
-Keep a subset of rows with `X_CORPUS_FILTER`, which matches against the row
-id, kind, category, or name:
-
-```sh
-X_CORPUS_FILTER=switch python tests/test_corpus.py
-```
-
-Rows are generated, not hand-written. Regenerating rewrites the module and
-aborts if any authored expectation disagrees with what the interpreter
-actually produces:
-
-```sh
-python tests/generate_corpus.py            # regenerate and verify
-python tests/generate_corpus.py --sample 5 # print sample rows per kind
-python tests/generate_corpus.py --no-verify # write without verifying
-```
-
-Regeneration is deterministic: running the generator twice produces a
-byte-identical module, so a diff after regeneration means the corpus builders
-or the interpreter changed. The corpus lives in the suite's own directory, so
-`python -m pytest tests/ -q` alone runs everything CI runs.
 
 ### Continuous integration
 
 `.github/workflows/tests.yml` runs on every push and pull request to
 `development` and `main` with three jobs:
 
-- **pytest** on Python **3.10** and **3.14**: installs the package with the
-  dev extra (`python -m pip install -e ".[dev]"` — pytest plus the
-  `pygls`/`lsprotocol` dependencies the LSP tests need), installs `tsc` for
-  the TypeScript-compile tests, then runs `python -m pytest tests/ -q`, which
-  covers the interpreter tests and the regression corpus in one command. No
-  `--deselect` list: the Milestone 1 fixes cleared the typeOf and
-  strict-showcase failures it used to mask, so every test must pass.
-- **playground wheel freshness**: `python docs-site/playground/build.py --check`
-  fails when anything under `xlang/` changed but the wheel in
-  `docs-site/playground/wheels/` was not rebuilt, so the browser playground
-  can never silently run an old interpreter.
+- **cargo test**: the full suite above.
+- **playground WASM freshness**: rebuilds the wasm library with
+  `cargo build --release --target wasm32-unknown-unknown --lib` and `cmp`s
+  it against the committed `docs-site/xrs.wasm`, then verifies the
+  committed binary exposes the worker's C-ABI exports
+  (`xrs_execute`, `xrs_format`, …). A stale committed wasm fails the check,
+  so the browser playground can never silently run an old interpreter.
 - **docs-site JS syntax**: `node --check` over every authored `.js` file,
-  skipping the vendored `monaco/` and `pyodide/` trees.
-
-The dev extra (defined in `pyproject.toml`) installs pytest and the LSP
-test dependencies:
-
-```sh
-python -m pip install -e ".[dev]"
-```
+  skipping the vendored `monaco/` tree.
 
 Docs are deployed separately by `.github/workflows/deploy-docs.yml`.
 
@@ -3379,6 +3314,13 @@ behavior is narrower than that draft, this README describes what can currently
 be relied upon.
 
 ## Editor support (VS Code)
+
+> **Migration status:** the language implementation (`src/` — lexer, parser,
+> compiler, VM, formatter) is Rust, and the browser playground runs it via
+> WebAssembly. The VS Code extension's language server is **still the Python
+> script** `vscode-xlang/server/server.py`; a Rust port has been assessed
+> (see the changelog's Editor / LSP entry) but not started. TextMate
+> syntax highlighting in the extension is grammar-only and unaffected.
 
 A bundled extension in [`vscode-xlang/`](./vscode-xlang/) provides syntax
 highlighting, real-time type checking, completions, hover, go-to-definition and

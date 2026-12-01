@@ -1,9 +1,9 @@
 name: Tests
 
-# Runs the full Python test suite (unit tests + regression corpus), verifies
-# the docs-site playground wheel is not stale, and syntax-checks the
-# docs-site JavaScript. Runs on every push and pull request to the main
-# branches so a red check means a new regression.
+# Runs the Rust test suite, verifies the docs-site playground WASM
+# (docs-site/xrs.wasm) matches src/, and syntax-checks the docs-site
+# JavaScript. Runs on every push and pull request to the main branches so
+# a red check means a new regression.
 
 on:
   push:
@@ -21,50 +21,57 @@ concurrency:
 
 jobs:
   tests:
-    name: pytest (py${{ matrix.python-version }})
+    name: cargo test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the version and the wasm32 target.
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run test suite
+        run: cargo test --release
+
+  playground-wasm:
+    name: playground WASM freshness
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.14"]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: pyproject.toml
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install package with dev extras
-        run: python -m pip install -e ".[dev]"
+      # The release wasm build is byte-reproducible for a pinned toolchain
+      # (no source paths are embedded), so a plain cmp catches a committed
+      # xrs.wasm that was not rebuilt after a src/ change.
+      - name: Rebuild wasm and compare with docs-site/xrs.wasm
+        run: |
+          cargo build --release --target wasm32-unknown-unknown --lib
+          cmp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm
 
-      - name: Install TypeScript (tsc compile tests)
-        run: npm install --global typescript
-
-      # One command covers the interpreter tests and the generated corpus
-      # (tests/corpus_data.py); no --deselect list: every test must pass.
-      - name: Run test suite
-        run: python -m pytest tests/ -q
-
-  playground-wheel:
-    name: playground wheel freshness
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
-
-      - name: Check wheel matches xlang/
-        run: python docs-site/playground/build.py --check
+      - name: Verify committed wasm exposes the worker ABI
+        run: |
+          node -e '
+          const fs = require("fs");
+          const need = ["memory", "xrs_alloc", "xrs_dealloc", "xrs_reset",
+                        "xrs_set_entry", "xrs_add_file", "xrs_execute",
+                        "xrs_format", "xrs_result_len"];
+          WebAssembly.instantiate(fs.readFileSync("docs-site/xrs.wasm"), {})
+            .then(({ instance }) => {
+              const missing = need.filter((n) => !(n in instance.exports));
+              if (missing.length) {
+                console.error("missing exports:", missing.join(", "));
+                process.exit(1);
+              }
+              console.log("worker ABI exports ok");
+            })
+            .catch((e) => { console.error(e); process.exit(1); });
+          '
 
   js-syntax:
     name: docs-site JS syntax
@@ -79,10 +86,9 @@ jobs:
         with:
           node-version: "22"
 
-      - name: node --check authored JS (skip vendored Monaco/Pyodide)
+      - name: node --check authored JS (skip vendored Monaco)
         run: |
           find docs-site -name '*.js' \
             -not -path '*monaco*' \
-            -not -path '*pyodide*' \
             -not -path '*node_modules*' \
             | xargs -r -n1 node --check

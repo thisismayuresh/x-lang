@@ -1,5 +1,15 @@
 # X Language VS Code Extension
 
+> **Migration status:** the language implementation has moved to Rust
+> (`src/` in the repository root, including the formatter). This extension's
+> language server is **still Python** (`server/server.py`, `pygls`) and
+> imports the Python `xlang` package for type checking — a package that
+> lives outside this repository now that `xlang/` has been deleted. A Rust
+> port of the server has been assessed (lex/parse diagnostics and formatting
+> map onto `x_lang`; type-check diagnostics would require porting the
+> type checker + module loader) but not started. TextMate highlighting is
+> grammar-only and unaffected by the implementation language.
+
 VS Code extension for the X programming language providing:
 - Syntax highlighting
 - Real-time type checking (diagnostics), import-aware (cross-file `implements`/`extends`)

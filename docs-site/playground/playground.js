@@ -1,4 +1,4 @@
-/* X playground UI: multi-file editor (Monaco), formatter, Pyodide worker host. */
+/* X playground UI: multi-file editor (Monaco), formatter, Rust WASM worker host. */
 
 /* global require, monaco, X_PLAYGROUND_EXAMPLES */
 
@@ -538,8 +538,9 @@
             "\n\nServe the repo over HTTP from the project root:\n" +
             "  python3 -m http.server 8080\n" +
             "then open http://localhost:8080/docs-site/playground.html\n\n" +
-            "If playground/pyodide/ is missing, rebuild with:\n" +
-            "  .venv/bin/python docs-site/playground/build.py"
+            "If docs-site/xrs.wasm is missing or stale, rebuild it with:\n" +
+            "  cargo build --release --target wasm32-unknown-unknown --lib\n" +
+            "  cp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm"
           );
         }
         return;

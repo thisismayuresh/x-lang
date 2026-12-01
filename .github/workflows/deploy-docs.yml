@@ -36,9 +36,6 @@ jobs:
       - name: Configure Pages
         uses: actions/configure-pages@v5
 
-      - name: Strip Python build cruft
-        run: find docs-site -name __pycache__ -type d -prune -exec rm -rf {} +
-
       - name: Upload docs-site as the Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:

@@ -16,62 +16,56 @@ in the top bar under **Changelog**.
 
 Want to try a snippet without leaving the browser? Open the
 [playground](playground.html) — a Monaco editor with X syntax highlighting
-and code suggestions on the left, live output on the right. The same
-interpreter you run with `x run` executes in WebAssembly inside a Web
-Worker, so nothing is sent to a server.
+and code suggestions on the left, live output on the right. The same Rust
+lexer/parser/compiler/VM that live in `src/` execute in WebAssembly inside
+a Web Worker, so nothing is sent to a server.
 
 ## Browser playground (WebAssembly)
 
-The [playground](playground.html) runs the **real** X interpreter in your
-browser. There is no second implementation — the browser executes X through
-the same interpreter the CLI uses (via Pyodide), not through a transpiled
-JavaScript build. (The separate `x compile --target typescript` command emits
-TypeScript on disk; the playground does not use it.)
+The [playground](playground.html) runs the **real** X implementation in
+your browser. There is no second implementation — the browser executes X
+through the same Rust pipeline this repository ships (`src/`), compiled to
+a WebAssembly library (`xrs.wasm`), not through a transpiled JavaScript
+build.
 
 ### Technologies
 
 | Piece | Role |
 | --- | --- |
-| **Pyodide** | CPython (the same language family as the `xlang` interpreter) compiled to **WebAssembly**. Vendored under `docs-site/playground/pyodide/`. |
-| **Pure-Python wheel** | `docs-site/playground/wheels/x_language-*.whl` — a packaging of the `xlang/` package. Installed into Pyodide with **micropip**. |
-| **ES-module Web Worker** | `docs-site/playground/worker.js` loads Pyodide off the main thread so an infinite loop can be terminated without freezing the tab. It must be spawned as a **module** worker (`{ type: "module" }`) — Pyodide ≥ 314 rejects classic workers that use `importScripts`. |
+| **`xrs.wasm`** | The `x-lang` crate (lexer → parser → compiler → VM) compiled to **WebAssembly** with `cargo build --release --target wasm32-unknown-unknown --lib`. Checked in at `docs-site/xrs.wasm`; exports the C-ABI (`xrs_alloc`, `xrs_execute`, `xrs_format`, …) that the worker calls. |
+| **ES-module Web Worker** | `docs-site/playground/worker.js` fetches and instantiates `xrs.wasm` off the main thread so an infinite loop can be terminated without freezing the tab. It is spawned as a **module** worker (`{ type: "module" }`). |
 | **Monaco editor** | Microsoft’s VS Code editor core, **vendored** under `docs-site/playground/monaco/` (no CDN). Light/dark (`vs` / `vs-dark`), X Monarch highlighting, auto-close brackets/quotes, completions. |
 | **Completions** | **Ctrl+Space** (or as you type): keywords, types, builtins, snippets **plus names declared across all open playground files** (variables, parameters, functions, classes/interfaces/enums, imports). After `.` the member list is picked from the receiver’s inferred type: catalog members (`let s = "hi"` → string methods, `let xs = [1]` → list methods), **user-declared enum members and class/interface fields** (`Gender.`, `IParticipantValue.` — including types imported from another file), and **object-literal keys** for `object`-inferred variables. Inside `import` the path completes: other open file names after `import `, that file’s exported declarations plus `*` after `import util.`, and exported-namespace members after `import util.Ns.`. Outside imports, `Ns.` offers a namespace’s declared members — including through a dotted `import util.Ns` binding, an `as` alias (`Shapes as S` → `S.`), and nested `A.B.` chains. Plain and type-position suggestions (after `: `, `extends`, `implements`, bare `let x = `, parameter annotations) scan **every open file**, so a type, function, import, or variable declared in another tab appears here too. Static catalog: `playground/completions.js`; declared-name/member scan and `importCompletions` in `playground.js`. |
-| **`xlang.playground`** | Thin API (`run_files`, `run_source`, `format_file`) that the worker calls via `pyodide.runPython`. It always runs with the interpreter’s default feature set — language features are configured through `x.toml` for the CLI, not toggled in the browser. |
+| **`x_lang::api`** | Thin Rust API (`run_files`, `format_source`, JSON encoding) in `src/api.rs`, exposed to the worker through the C-ABI in `src/wasm_api.rs`. It runs with the same default feature set as the crate — language features are configured through `x.toml` for the CLI, not toggled in the browser. |
 
 ### How interpreter changes reach WASM
 
-Pyodide’s `.wasm` binary is **CPython** — it does not change when you edit
-`xlang/`. The language implementation is plain Python shipped as a wheel:
-
-```
-xlang/**/*.py  ──build.py──▶  wheels/x_language-*.whl  ──micropip──▶  Pyodide (WASM)
-```
-
-After changing anything under `xlang/`:
+The playground ships a prebuilt `docs-site/xrs.wasm`. After changing
+anything under `src/`:
 
 ```sh
-x playground           # rebuild the wheel once
-x playground-watch     # rebuild automatically on every xlang/ edit
-x playground-check     # exit 1 if the wheel is stale (CI)
+cargo build --release --target wasm32-unknown-unknown --lib
+cp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm
 ```
 
-Or: `.venv/bin/python docs-site/playground/build.py [--watch|--check]`.
-
-The build fingerprints `xlang/**` + `pyproject.toml`, writes the fingerprint
-into `wheels/manifest.json`, and the worker loads the wheel with
-`?v=<fingerprint>` so a browser reload always fetches the new interpreter.
-The manifest itself is fetched with `cache: "no-store"` — the wheel
-filename is stable across rebuilds, so a cached manifest would keep
-pointing at a stale `?v=` after a redeploy.
+The worker fetches `xrs.wasm` with `cache: "no-store"`, so a reload after
+a rebuild always runs the new interpreter.
 
 ### Multi-file projects, format, layout
 
 - Up to **5 files** under the `playground/` virtual folder (entry is
-  `main.x`). `import util.greet` in `main.x` loads `util.x`, same as the CLI.
-  Each file is a separate Monaco **model**.
-- **Format** (or **Ctrl+S**) runs `x format` / `xlang.formatter.format_source`
-  on the active file inside the worker.
+  `main.x`). The entry file runs in full; the other files contribute
+  their declarations (and top-level `let`s) to the same program so
+  cross-file references resolve. `import` linking is not implemented in
+  this VM yet, so a helper file's own top-level statements do **not**
+  run. Each file is a separate Monaco **model**.
+- **Format** (or **Ctrl+S**) runs the Rust formatter
+  (`x_lang::formatter`, a port of the reference token-stream printer) and
+  replaces the buffer with the canonical form: two-space indentation, 80-column
+  Prettier-style object expansion, match-arm patterns never broken, comments
+  and string contents preserved verbatim, and idempotent. If the file has a
+  lex or parse error, the buffer is left unchanged and the error is shown in
+  the output pane.
 - Drag the vertical splitter between the editor and the output pane.
 - Every launch starts clean on the **Hello, world** example — the playground
   no longer restores a previous session from `localStorage`. **Reset** at any
@@ -84,14 +78,14 @@ pointing at a stale `?v=` after a redeploy.
   `-->` location, the offending source line, a `^^^` caret, and any
   `= note:` / `= help:` follow-ups the checker produced.
 
-Network and OS threads are not available inside the sandbox, so
-`System.io.Network` and thread demos will not run in the browser.
+Network and OS threads are not available inside the WebAssembly sandbox,
+so `System.io.Network` and thread demos will not run in the browser.
 
 ### Serving the playground locally
 
 The playground is plain static files, but it **must be served over HTTP**: the
-worker `fetch`es the Pyodide runtime and the interpreter wheel and is loaded as
-an ES module, neither of which works from a `file://` URL. Serve the repository
+worker `fetch`es `xrs.wasm` and is loaded as an ES module, neither of which
+works from a `file://` URL. Serve the repository
 root with any static server:
 
 ```sh
@@ -100,8 +94,8 @@ python3 -m http.server 8080
 
 Then open the docs at `http://127.0.0.1:8080/docs-site/` and the playground at
 `http://127.0.0.1:8080/docs-site/playground.html`. The site itself needs no
-build; only the interpreter wheel has to be rebuilt with `x playground` after
-`xlang/` changes.
+build; after `src/` changes rebuild `xrs.wasm` with the cargo commands
+above.
 
 ### Publishing to GitHub Pages
 
@@ -118,10 +112,10 @@ setting only offers `/ (root)` or `/docs`, which is why a folder named
    manually. It uploads `docs-site/` as the Pages artifact and deploys it, so
    the whole playground ships too.
 
-Because the playground loads Pyodide, the interpreter wheel, and a module
+Because the playground loads `xrs.wasm` and a module
 worker, it needs a real HTTP(S) origin — GitHub Pages qualifies. The committed
 `docs-site/.nojekyll` keeps Pages from running Jekyll, so the vendored
-Monaco/Pyodide assets are served verbatim.
+Monaco assets are served verbatim.
 
 The published URL is `https://<user>.github.io/<repo>/` for a project site, or
 `https://<user>.github.io/` for a `<user>.github.io` repository. If you would
@@ -189,7 +183,8 @@ x help
   `[compile]` table in `x.toml` (see below). Missing output directories are
   created automatically.
 - `format` rewrites the source file in place with canonical formatting
-  (implemented by `xlang/formatter.py`): two-space indentation, normalized
+  (implemented by `src/formatter.rs`, a port of the reference formatter):
+  two-space indentation, normalized
   spacing around operators and commas, `if`/`else` and `try`/`catch` kept on
   one line, one statement per line, comments and string literals preserved
   verbatim, and at most one blank line between statements. Object literals
