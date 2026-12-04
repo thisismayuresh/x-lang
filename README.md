@@ -3450,22 +3450,25 @@ is Rust, and the browser playground runs it via WebAssembly. The VS Code
 extension's language server is **also Rust now**: the `xlsp` binary built
 from this repository (`cargo build --release --bin xlsp`, sources under
 `src/lsp/`, entry `src/bin/xlsp.rs`) speaks LSP over stdio. The old Python
-server (`vscode-xlang/server/server.py`, pygls) is legacy and no longer
-used. TextMate syntax highlighting in the extension is grammar-only and
-unaffected.
+server (`vscode-xlang/server/server.py`, pygls) has been removed. TextMate
+syntax highlighting in the extension is grammar-only and unaffected.
 
 A bundled extension in [`vscode-xlang/`](./vscode-xlang/) provides syntax
 highlighting, real-time diagnostics, completions, hover, go-to-definition,
-Find All References and formatting for `.x` files. Install it as
-`xlang.xlang` and it activates automatically when you open any `.x` file —
-no manual step, and nothing to re-do after a reboot.
+Find All References, import quick fixes and formatting for `.x` files.
+Install it as `xlang.xlang` and it activates automatically when you open any
+`.x` file — no manual step, and nothing to re-do after a reboot. The
+[VS Code extension architecture](docs-site/about/vscode-extension.md) page
+compares the removed Python/pygls server with the current Rust `xlsp`:
+process diagrams, request flow, feature parity, and the migration map.
 
 Editor diagnostics come from the same `Lexer` → `Parser` → `compiler::compile`
 pipeline behind `x check`, with error recovery so one bad line does not hide
 the rest of the file; the strict type checker
 (`strict_typing::check`) joins in when `xlang.enableTypeChecking` and
-`xlang.strictTyping` are both enabled. Analysis is single-file: imports are
-not chased across buffers.
+`xlang.strictTyping` are both enabled. Diagnostics and references are
+single-file; go-to-definition and member completion follow direct imports,
+and exported names from sibling modules are offered with auto-import edits.
 
 Completions cover keywords, built-ins and snippets (the static catalog
 shared with the playground), every declaration in the current document, and
@@ -3489,8 +3492,8 @@ cd vscode-xlang
 npm run bundle-server          # copies target/release/xlsp -> server/xlsp
 npm run compile
 npx --yes @vscode/vsce package --allow-missing-repository --skip-license \
-    -o /tmp/opencode/xlang-0.1.5.vsix
-code --install-extension /tmp/opencode/xlang-0.1.5.vsix --force
+    -o /tmp/opencode/xlang-0.1.6.vsix
+code --install-extension /tmp/opencode/xlang-0.1.6.vsix --force
 ```
 
 The packaged `.vsix` embeds the platform-specific `xlsp`, so a fresh install

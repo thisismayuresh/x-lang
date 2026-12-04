@@ -17,9 +17,48 @@ on its own (`vscode-xlang/package.json`).
 - **`x-lang` crate — `0.2.0`** (`Cargo.toml`; the Python `x` CLI package
   and `pyproject.toml` are gone — the Rust `xrs` binary now implements
   `run` / `check` / `format` / `version` / `help`)
-- **VS Code extension — `0.1.3`** (`vscode-xlang/package.json`; still
-  spawns the Python language server)
+- **VS Code extension — `0.1.6`** (`vscode-xlang/package.json`; bundles
+  the Rust `xlsp` language server; the Python server is gone)
 - In progress lands under **Unreleased** below.
+
+## VS Code extension 0.1.6 — Rust-only language server (2026-12-04)
+
+### Editor support
+
+- **VS Code extension `0.1.6` is Rust-only and bundles `xlsp`.** The
+  extension now spawns the native `server/xlsp` binary over stdio instead of a
+  Python/pygls process. `vscode-xlang/server/server.py`,
+  `server/pyproject.toml`, and `server/README.md` were removed; there is no
+  Python interpreter lookup, `PYTHONPATH` injection, or `pygls` import check.
+  Server resolution is `xlang.serverPath` → bundled `server/xlsp` → workspace
+  `target/{release,debug}` → `vscode-xlang/server/xlsp` → PATH.
+- **Rust LSP reaches feature parity with the old Python server and gains
+  extras.** `xlsp` adds import quick fixes, auto-import completions (exported
+  names from sibling modules), nested local-module/export import completion,
+  cross-file go-to-definition, cross-file member completion, and builtin hover
+  docs. Formatting and document symbols are available too, alongside hover,
+  definition, references, and the full-sync lifecycle. Measured startup
+  ~1.35 ms; completion p95 ~0.41 ms; dot-completion p95 ~0.11 ms.
+- **Startup is roughly 13–17× faster before any language work happens.**
+  The old extension had to start Python and import `pygls`/`xlang` before the
+  first LSP response. On this machine a bare `python3 -c pass` measured p50
+  **17.4 ms** and `python3 -c "import xlang"` p50 **23.6 ms**; the Rust
+  `initialize` round-trip is **1.35 ms**. Requests stay fast after startup:
+  completion p95 **0.41 ms**, dot-completion p95 **0.11 ms**. The old server's
+  per-request latency was not recorded, but it also ran the module loader and
+  type checker inside the Python handler.
+- **Some Python-era behaviour did not carry over.** The Python module loader
+  gave the checker imported declarations (including unsaved buffers); Rust
+  diagnostics analyze the open buffer only. `x.toml` is no longer discovered
+  by the server — the two `xlang.*` VS Code settings are the source of
+  type-check flags. Definition and member completion still follow one direct
+  `import`, not transitive imports.
+- **New architecture documentation.** Added
+  [VS Code extension architecture](?page=about/vscode-extension.md), a
+  side-by-side walkthrough of the Python-era and Rust servers: process
+  diagrams, activation and server lookup, lifecycle, analysis/completion
+  pipelines, feature matrix, migration map, packaging, and troubleshooting.
+
 
 ## Unreleased
 

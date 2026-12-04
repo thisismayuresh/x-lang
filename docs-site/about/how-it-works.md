@@ -16,7 +16,7 @@ no dependencies.
 | `markdown.js` | Fetches the markdown, parses it to HTML (code spans follow CommonMark backtick-run rules), builds the sidebar navigation. |
 | `script.js` | Everything the page does after render: theme, mobile menu, table of contents, scroll spy, syntax highlighting, copy buttons. |
 | `styles.css` | All styling, light and dark themes, responsive layout. |
-| `about/` | Extra pages like this one (how-it-works, project-ideas, changelog), each a plain markdown file. |
+| `about/` | Extra pages like this one (how-it-works, vscode-extension, project-ideas, changelog), each a plain markdown file. |
 | `playground.html` | The interactive playground (editor + output). Separate shell from the docs pages. |
 | `playground/` | Playground assets: Web Worker (`worker.js`), Monaco runtime (`monaco/`), X completions, and examples. |
 | `xrs.wasm` | The Rust `x-lang` crate (lexer → parser → compiler → VM) compiled to WebAssembly; the worker instantiates it and calls its C-ABI exports. Rebuild with `cargo build --release --target wasm32-unknown-unknown --lib`, then copy `target/wasm32-unknown-unknown/release/x_lang.wasm` here. |
@@ -247,6 +247,7 @@ parameter:
 | --- | --- |
 | `/docs-site/` | `docs-site/README.md` |
 | `/docs-site/?page=about/how-it-works.md` | `docs-site/about/how-it-works.md` |
+| `/docs-site/?page=about/vscode-extension.md` | `docs-site/about/vscode-extension.md` |
 | `/docs-site/?page=about/project-ideas.md` | `docs-site/about/project-ideas.md` |
 | `/docs-site/?page=about/changelog.md` | `docs-site/about/changelog.md` |
 

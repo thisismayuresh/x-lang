@@ -5023,19 +5023,24 @@ be relied upon.
 ## Editor support (VS Code)
 
 A bundled extension in [`vscode-xlang/`](./vscode-xlang/) provides syntax
-highlighting, diagnostics, completions, hover, go-to-definition and Find All
-References for `.x` files. It is installed as `xlang.xlang@0.1.5` and
+highlighting, diagnostics, completions (including auto-import edits), hover,
+go-to-definition, Find All References, and import quick fixes for `.x` files. It is installed as `xlang.xlang@0.1.6` and
 activates automatically when you open any `.x` file — no manual step, and
 nothing to re-do after a reboot. Reload the VS Code window after upgrading so
-the bundled `xlsp` binary is restarted.
+the bundled `xlsp` binary is restarted. For the full architecture — the
+historical Python/pygls server, the current Rust `xlsp` request pipeline,
+feature parity, and the migration map — see
+[VS Code extension architecture](?page=about/vscode-extension.md).
 
 Editor diagnostics come from the Rust `xlsp` server (`src/lsp/`): lexer and
 parser errors always show, compiler errors show on a clean parse, and the
 `strict_typing` walk runs when both `xlang.enableTypeChecking` and
 `xlang.strictTyping` are on. The conservative `src/type_checker.rs` pass is
-currently wired into `xrs run`/the playground, not the LSP. The server loads
-the document through the module loader, so classes and interfaces brought in
-through `import` are visible to completion and diagnostics.
+currently wired into `xrs run`/the playground, not the LSP. Completion offers
+exported names from sibling modules, and accepting one (or a quick fix that
+adds an import) can insert the `import` statement automatically. Diagnostics
+remain single-file; only definition and member completion follow direct
+imports.
 
 Go-to-definition (Ctrl+Click / F12) resolves functions, methods,
 constructors, parameters, fields, variables and enum members inside the
@@ -5046,6 +5051,6 @@ clicked name in the current document.
 
 See **[`vscode-xlang/README.md`](./vscode-xlang/README.md)** for the full
 report: architecture, every defect that was fixed, what was installed where,
-how to rebuild it, and the current limitations (go-to-definition resolves
-direct imports but does no scope analysis; Find All References is
+how to rebuild it, and the current limitations (definition/member completion
+follow one direct import but do no scope analysis; Find All References is
 single-file and word-based).
