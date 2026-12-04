@@ -4873,9 +4873,23 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
             })))
         }),
         "lastIndexOf" => method("lastIndexOf", |text, args| {
+            if args.len() > 2 {
+                return Err(XError::runtime(
+                    "String.lastIndexOf expects 1 or 2 arguments",
+                ));
+            }
             let part = string_arg("lastIndexOf", &args, 0)?;
-            Ok(Value::Int(text.rfind(part).map_or(-1, |i| {
-                text[..i].chars().count() as i64
+            let haystack = if args.len() == 2 {
+                let from = int_arg("lastIndexOf", &args, 1)?;
+                let chars: Vec<char> = text.chars().collect();
+                let limit = from.saturating_add(1).clamp(0, chars.len() as i64);
+                #[allow(clippy::cast_sign_loss)]
+                chars[..limit as usize].iter().collect::<String>()
+            } else {
+                text.to_string()
+            };
+            Ok(Value::Int(haystack.rfind(part).map_or(-1, |i| {
+                haystack[..i].chars().count() as i64
             })))
         }),
         "replace" => method("replace", |text, args| {
@@ -4946,23 +4960,22 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
             Ok(Value::string(chars[lo..hi].iter().collect::<String>()))
         }),
         "slice" => method("slice", |text, args| {
+            if args.len() > 2 {
+                return Err(XError::runtime(
+                    "String.slice accepts a start and an end index",
+                ));
+            }
             let chars: Vec<char> = text.chars().collect();
             let len = chars.len() as i64;
-            let start = if args.is_empty() {
-                0
-            } else {
-                int_arg("slice", &args, 0)?
-            };
-            let end = if args.len() < 2 {
-                len
-            } else {
-                int_arg("slice", &args, 1)?
-            };
+            let start = int_or_default("slice", &args, 0, 0)?;
+            let end = int_or_default("slice", &args, 1, len)?;
             let start = if start < 0 { (len + start).max(0) } else { start.min(len) };
             let end = if end < 0 { (len + end).max(0) } else { end.min(len) };
-            let (lo, hi) = if start > end { (end, start) } else { (start, end) };
+            if start >= end {
+                return Ok(Value::string(""));
+            }
             Ok(Value::string(
-                chars[lo as usize..hi as usize].iter().collect::<String>(),
+                chars[start as usize..end as usize].iter().collect::<String>(),
             ))
         }),
         "repeat" => method("repeat", |text, args| {
@@ -5053,6 +5066,25 @@ fn string_arg<'a>(method: &str, args: &'a [Value], index: usize) -> Result<&'a s
         None => Err(XError::runtime(format!(
             "String.{method} expects an argument at position {index}"
         ))),
+    }
+}
+
+fn int_or_default(
+    method: &str,
+    args: &[Value],
+    index: usize,
+    default: i64,
+) -> Result<i64, XError> {
+    match args.get(index) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Int(value)) => Ok(*value),
+        Some(other) => Err(XError::typed(
+            format!(
+                "String.{method} index must be an integer, got '{}'",
+                crate::runtime::type_of(other)
+            ),
+            "TypeException",
+        )),
     }
 }
 
