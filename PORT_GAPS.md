@@ -23,7 +23,10 @@ on a present value) were fixed; parity is green again.
 
 ### Not ported at all (Python feature present, Rust missing)
 - [ ] **Lint** — `x lint` undeclared-variables rule. Not ported. (Python: 15 tests.)
-- [ ] **REPL** — `x repl`. Not ported in Rust. (Python: 17 tests; todo #27.)
+- [x] **REPL** — `x repl` is ported with persistent declarations,
+  multiline input, trailing-expression echo, dot commands, session-aware
+  type checking, and terminal history/Tab completion. Covered by
+  `tests/cli_repl.rs`.
 - [ ] **TypeScript compile target** — `x compile file.x --target typescript`
   via `xlang/codegen`. Not ported. (Python: 136 tests.)
 - [ ] **Regression corpus** — `tests/corpus_data.py` generated corpus
@@ -48,9 +51,11 @@ on a present value) were fixed; parity is green again.
   diagnostic catalog. `xrs check file.x` remains “Lex and parse only”.
 - [ ] **Real HTTP** — `System.io.Network.http.fetch` is a stub (“not
   available in this build yet”). (Python: 31 tests, real HTTP.)
-- [ ] **Async / threads / locks** — Async namespace exists; no thread spawn /
-  lock primitives found. AsyncPromise (23) + Locks (11) Python tests not
-  ported.
+- [x] **Async / threads / locks** — `Async.delay`/`Async.all`,
+  `Thread.start`/`join`/`isAlive`, and re-entrant `Lock` are ported.
+  Because the VM is single-threaded and its values are not `Send`, workers
+  run eagerly and `isAlive()` is `false`; this preserves observable results
+  rather than OS parallelism (`tests/async_threads.rs`).
 - [ ] **Security posture** — no-escape-hatch, import resolution, resource
   limits, equality rules. Port pending. (Python: 28 tests.)
 - [ ] **Diagnostics extras** — caret spans and locations are ported
@@ -61,8 +66,9 @@ on a present value) were fixed; parity is green again.
 
 ### Out of scope by decision (user)
 
-- [ ] **VS Code language server** — Python LSP stays; only the type-suggestion
-  behaviour is in scope, then stop.
+- [x] **VS Code language server** — ported in Rust (`src/lsp/`, `xlsp`),
+  bundled in extension `0.1.7`, with direct-import navigation/completion and
+  nearest-`x.toml` settings discovery.
 
 ## Items that block a literal “100% of the Python project” claim
 

@@ -182,7 +182,8 @@ Monaco (no CDN at runtime):
    background that carries plain output.
 4. The editor is **Monaco** (VS Code’s editor core), vendored under
    `playground/monaco/` with the AMD loader — no CDN. An X Monarch
-   tokenizer + language configuration provide highlighting and auto-close.
+   tokenizer + language configuration provide highlighting, colourised
+   matching bracket pairs, and auto-close.
    Completions (Ctrl+Space / after `.`) use `playground/completions.js`
    plus simple type inference (`inferVarType`) and declared-name/member
    scan (`collectDeclarations`) in `playground.js` — enum members,

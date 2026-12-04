@@ -150,17 +150,30 @@ impl Parser {
         }
         if self.match_keyword(Keyword::For) {
             self.require_feature("loops", self.previous())?;
+            let is_await = if self.match_keyword(Keyword::Await) {
+                let await_token = self.previous().clone();
+                self.require_feature("async", &await_token)?;
+                if !self.in_async_function {
+                    return Err(self.error_at(
+                        &await_token,
+                        "'await' is only valid inside an async function",
+                    ));
+                }
+                true
+            } else {
+                false
+            };
             self.consume(TokenKind::Punct(Punct::LParen), "Expected '(' after 'for'")?;
             if self.check_punct(Punct::Semicolon) {
                 return self.classic_for_statement(None);
             }
             if self.check_keyword(Keyword::Let) || self.check_keyword(Keyword::Const) {
                 let initializer = self.variable_declaration(false, true, None)?;
-                return self.parse_for_tail(initializer);
+                return self.parse_for_tail(initializer, is_await);
             }
             if self.looks_like_typed_for_initializer() {
                 let initializer = self.typed_for_initializer()?;
-                return self.parse_for_tail(initializer);
+                return self.parse_for_tail(initializer, is_await);
             }
             let expression = self.expression()?;
             if self.match_punct(Punct::Semicolon) {
@@ -185,6 +198,7 @@ impl Parser {
                     body,
                     constant: false,
                     mode: ForMode::Of,
+                    is_await,
                     binding_pattern: None,
                 }));
             }
@@ -428,7 +442,11 @@ impl Parser {
 
     /// The tail of a `for` loop whose initializer already parsed: either a
     /// classic three-clause loop or an `in` / `of` loop.
-    fn parse_for_tail(&mut self, initializer: VarDecl) -> Result<StmtKind, ParseError> {
+    fn parse_for_tail(
+        &mut self,
+        initializer: VarDecl,
+        is_await: bool,
+    ) -> Result<StmtKind, ParseError> {
         if self.match_punct(Punct::Semicolon) {
             return self.classic_for_statement(Some(ClassicForInit::Variable(initializer)));
         }
@@ -458,6 +476,7 @@ impl Parser {
             body,
             constant: initializer.constant,
             mode,
+            is_await,
             binding_pattern: initializer.pattern,
         }))
     }

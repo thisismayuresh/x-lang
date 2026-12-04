@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    AssignmentTarget, ClassicForInit, ClassMemberKind, Decl, DeclKind, Expr, ExprKind,
+    AssignmentTarget, ClassMemberKind, ClassicForInit, Decl, DeclKind, Expr, ExprKind,
     FunctionDecl, Modifiers, Parameter, Pattern, Program, Stmt, StmtKind, VarDecl,
 };
 use crate::compiler;
@@ -63,9 +63,7 @@ impl LineMap {
     /// The text of `line0` (0-based, clamped).
     #[must_use]
     pub fn line(&self, line0: u32) -> &str {
-        self.lines
-            .get(line0 as usize)
-            .map_or("", String::as_str)
+        self.lines.get(line0 as usize).map_or("", String::as_str)
     }
 
     /// 1-based scalar position → LSP `(line, character)` in UTF-16 units.
@@ -128,7 +126,10 @@ impl LineMap {
     #[must_use]
     pub fn full_range(&self) -> ((u32, u32), (u32, u32)) {
         let last = (self.lines.len() - 1) as u32;
-        let end = self.lines.last().map_or(0, |line| line.encode_utf16().count());
+        let end = self
+            .lines
+            .last()
+            .map_or(0, |line| line.encode_utf16().count());
         ((0, 0), (last, end as u32))
     }
 }
@@ -300,9 +301,14 @@ pub fn analyze(source: &str, name: &str, settings: Settings) -> Analysis {
             }
             if let Err(diagnostic) = compiler::compile(parsed) {
                 diagnostics.push(span_diag(&map, &diagnostic.message, diagnostic.span));
-            } else if settings.enable_type_checking && settings.strict_typing {
-                for item in crate::strict_typing::check(&parsed.declarations, name) {
+            } else if settings.enable_type_checking {
+                for item in crate::type_checker::check(&parsed.declarations, name) {
                     diagnostics.push(error_item_diag(&map, &item));
+                }
+                if settings.strict_typing {
+                    for item in crate::strict_typing::check(&parsed.declarations, name) {
+                        diagnostics.push(error_item_diag(&map, &item));
+                    }
                 }
             }
         }
@@ -559,12 +565,7 @@ impl Collector {
         }
     }
 
-    fn enum_decl(
-        &mut self,
-        item: &crate::ast::EnumDecl,
-        span: Span,
-        parent: Option<&str>,
-    ) {
+    fn enum_decl(&mut self, item: &crate::ast::EnumDecl, span: Span, parent: Option<&str>) {
         let members = item
             .members
             .iter()
@@ -597,10 +598,12 @@ impl Collector {
 
     fn variable(&mut self, variable: &VarDecl, span: Span, parent: Option<&str>) {
         let keyword = if variable.constant { "const" } else { "let" };
-        let type_name = variable
-            .type_name
-            .clone()
-            .or_else(|| variable.initializer.as_ref().and_then(|value| self.infer(value)));
+        let type_name = variable.type_name.clone().or_else(|| {
+            variable
+                .initializer
+                .as_ref()
+                .and_then(|value| self.infer(value))
+        });
         let detail = match &type_name {
             Some(type_name) => format!("{keyword} {type_name} {}", variable.name),
             None => format!("{keyword} {}", variable.name),
@@ -766,7 +769,7 @@ impl Collector {
                             type_name: clause.types.clone(),
                             initializer: None,
                             constant: false,
-                        modifiers: Modifiers::default(),
+                            modifiers: Modifiers::default(),
                             pattern: None,
                         };
                         self.variable(&variable, statement.span, parent);
@@ -831,9 +834,7 @@ impl Collector {
                 self.expression(&assignment.value);
             }
             ExprKind::Call {
-                callee,
-                arguments,
-                ..
+                callee, arguments, ..
             } => {
                 self.expression(callee);
                 for argument in arguments {
@@ -986,9 +987,7 @@ fn assign_name_spans(symbols: &mut [Symbol], tokens: &[Token]) {
             if position < symbol.span.start || position > symbol.span.end {
                 continue;
             }
-            if best.is_none_or(|current| {
-                position < Position::new(current.line, current.column)
-            }) {
+            if best.is_none_or(|current| position < Position::new(current.line, current.column)) {
                 best = Some(token);
             }
         }
@@ -1095,7 +1094,11 @@ mod tests {
     fn analyzes_a_clean_snippet() {
         let source = "function main() {\n    let count = 0;\n}\n";
         let analysis = analyze(source, "sample.x", Settings::default());
-        assert!(analysis.diagnostics.is_empty(), "{:?}", analysis.diagnostics);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
         assert!(analysis.clean);
         let count = analysis
             .symbols

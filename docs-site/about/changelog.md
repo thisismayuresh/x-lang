@@ -15,9 +15,10 @@ on its own (`vscode-xlang/package.json`).
 ## Current version
 
 - **`x-lang` crate — `0.2.0`** (`Cargo.toml`; the Python `x` CLI package
-  and `pyproject.toml` are gone — the Rust `xrs` binary now implements
-  `run` / `check` / `format` / `version` / `help`)
-- **VS Code extension — `0.1.6`** (`vscode-xlang/package.json`; bundles
+  and `pyproject.toml` are gone — the Rust `xrs` binary implements
+  `run` / `check` / `format` / `repl` / `version` / `help`, plus
+  `--watch` for `run`, `check`, and `format`)
+- **VS Code extension — `0.1.7`** (`vscode-xlang/package.json`; bundles
   the Rust `xlsp` language server; the Python server is gone)
 - In progress lands under **Unreleased** below.
 
@@ -49,10 +50,10 @@ on its own (`vscode-xlang/package.json`).
   type checker inside the Python handler.
 - **Some Python-era behaviour did not carry over.** The Python module loader
   gave the checker imported declarations (including unsaved buffers); Rust
-  diagnostics analyze the open buffer only. `x.toml` is no longer discovered
-  by the server — the two `xlang.*` VS Code settings are the source of
-  type-check flags. Definition and member completion still follow one direct
-  `import`, not transitive imports.
+  diagnostics analyze the open buffer only. At the 0.1.6 cut the server did
+  not discover `x.toml` — the Unreleased entries below restore project-config
+  discovery with explicit `xlang.*` overrides. Definition and member
+  completion still follow one direct `import`, not transitive imports.
 - **New architecture documentation.** Added
   [VS Code extension architecture](?page=about/vscode-extension.md), a
   side-by-side walkthrough of the Python-era and Rust servers: process
@@ -62,7 +63,42 @@ on its own (`vscode-xlang/package.json`).
 
 ## Unreleased
 
+### CLI
+
+- **`x repl` is interactive.** Declarations persist across entries, a trailing
+  expression echoes its value, open brackets continue onto the next line, and
+  `.help` / `.exit` / `.suggest <prefix>` / `exit(code)` / `quit(code)` match
+  the reference. Each entry is type-checked with the accumulated session using
+  the same `x.toml` feature gates as `run`. On a capable terminal, Tab
+  completes names and Up/Down recall history; otherwise plain line input is
+  used.
+- **`--watch` re-runs `run`, `check`, and `format`.** `-w`, `--watch`, and
+  `-watch` poll the entry file, its imports, and `x.toml`, debounce saves, and
+  stay alive after user-program or parse errors. Ctrl+C stops the watcher.
+
+### Editor support
+
+- **`xlsp` discovers `x.toml` again.** For each document the server finds the
+  nearest `x.toml`, loads `[features]`, and uses it as the base for
+  `enableTypeChecking` / `strictTyping`. Explicit `xlang.*` settings override
+  the file; removing a setting (or sending `null`) clears the override. The
+  conservative type checker now runs in the LSP when enabled, followed by the
+  strict walk. Diagnostics remain single-file.
+
 ### Language / interpreter
+
+- **`for await (...)` parses inside `async` functions.** The await marker is
+  accepted for `for ... of` / `in` forms and currently behaves like the
+  ordinary loop because async work is eager.
+- **`Async.delay(ms, result?)` and `Async.all(values)` exist.** Both validate
+  durations/arguments and resolve in input order. The Rust VM is
+  single-threaded, so they do not start parallel work.
+- **`System.concurrent.Thread` and `Lock` are available in Rust.** `Thread.start`
+  runs the function eagerly and stores its result or failure; `join` returns or
+  rethrows it and `isAlive()` is `false`. `Lock` tracks re-entrant holders so
+  `lock`/`tryLock`/`unlock`/`isLocked`, `typeOf`, and printing match the
+  reference. This preserves observable worker behavior without OS-level
+  parallelism.
 
 - **HashMap read methods coerce keys like the reference.** Only `set`
   validates a key's type; `get`, `has`, `remove`, `getOrDefault`,

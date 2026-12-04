@@ -2,7 +2,7 @@
   "name": "xlang",
   "displayName": "X Language",
   "description": "Syntax highlighting, snippets, and language support for the X language",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "publisher": "xlang",
   "engines": {
     "vscode": "^1.91.0"

@@ -618,7 +618,9 @@ fn system_namespace() -> Value {
     ];
     process_entries.push(("args", native("process.args", process_args)));
     let mut concurrent_entries: Vec<(&str, Value)> = Vec::new();
+    concurrent_entries.push(("Thread", thread_namespace()));
     concurrent_entries.push(("Async", async_namespace()));
+    concurrent_entries.push(("Lock", native("Lock", lock_factory)));
     ns(
         "namespace System",
         vec![
@@ -1916,6 +1918,9 @@ fn environment_all(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value
     if !args.is_empty() {
         return Err(XError::runtime("Environment.all expects no arguments"));
     }
+    // Filled only on native; wasm has no environment to enumerate, so the
+    // `mut` looks unused in the wasm32 build only.
+    #[allow(unused_mut)]
     let mut map = ObjectMap::new();
     #[cfg(not(target_arch = "wasm32"))]
     for (key, value) in std::env::vars() {
@@ -1924,16 +1929,64 @@ fn environment_all(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value
     Ok(Value::Object(Rc::new(RefCell::new(map))))
 }
 
-// ── System.concurrent.Async (await is a no-op here) ─────────────────────
+// ── System.concurrent.Async / Thread ───────────────────────────────────
 
 fn async_namespace() -> Value {
     ns(
         "namespace Async",
         vec![
             ("sleep", native("Async.sleep", sleep)),
+            ("delay", native("Async.delay", async_delay)),
+            ("all", native("Async.all", async_all)),
             ("run", native("Async.run", async_run)),
         ],
     )
+}
+
+fn thread_namespace() -> Value {
+    let mut start = crate::runtime::Native::new("Thread.start", |_, _| {
+        Err(XError::runtime("Thread.start called outside the VM"))
+    });
+    start.thread_start = true;
+    ns(
+        "namespace Thread",
+        vec![("start", Value::Native(Rc::new(start)))],
+    )
+}
+
+/// `System.concurrent.Lock()` — create a re-entrant lock handle.
+fn lock_factory(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if !args.is_empty() {
+        return Err(XError::runtime(
+            "Lock() takes no arguments — create it, then call \
+             lock()/tryLock()/unlock() on the handle",
+        ));
+    }
+    Ok(Value::LockHandle(Rc::new(crate::runtime::LockHandle {
+        holders: RefCell::new(0),
+    })))
+}
+
+/// `Async.delay(ms, result?)` — sleep, then resolve to the optional result.
+fn async_delay(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(XError::runtime(
+            "Async.delay expects milliseconds and optional result",
+        ));
+    }
+    let milliseconds = number_of_milliseconds("Async.delay", &args[0])?;
+    thread::sleep(Duration::from_millis(milliseconds));
+    Ok(args.get(1).cloned().unwrap_or(Value::Null))
+}
+
+/// `Async.all(values)` — already-eager values resolve to themselves.
+fn async_all(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    match args.as_slice() {
+        [Value::Array(items)] => Ok(Value::array(items.borrow().clone())),
+        _ => Err(XError::runtime(
+            "Async.all expects one array of async results",
+        )),
+    }
 }
 
 /// `Async.run(fn)` — invoke `fn()` immediately and return its result

@@ -214,6 +214,10 @@ pub enum Value {
     /// The `super` receiver: a bound instance plus the parent class to
     /// resolve members against.
     Super(Rc<super::objects::SuperValue>),
+    /// A handle returned by `Thread.start`.
+    ThreadHandle(Rc<super::objects::ThreadHandle>),
+    /// A handle returned by `System.concurrent.Lock()`.
+    LockHandle(Rc<super::objects::LockHandle>),
 }
 
 impl Value {

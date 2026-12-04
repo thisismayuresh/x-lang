@@ -88,12 +88,37 @@ function resolveServerBinary(context) {
     }
     return exe; // PATH lookup — spawn fails with a clear error if missing
 }
+/**
+ * Only explicitly configured values are sent. `null` clears an override in the
+ * server so it falls back to the project's `x.toml` (whose type-check flags
+ * are the same ones `x check` uses).
+ */
 function readSettings() {
     const config = vscode.workspace.getConfiguration('xlang');
     return {
-        enableTypeChecking: config.get('enableTypeChecking', true),
-        strictTyping: config.get('strictTyping', false)
+        enableTypeChecking: explicitBoolean(config, 'enableTypeChecking'),
+        strictTyping: explicitBoolean(config, 'strictTyping')
     };
+}
+function explicitBoolean(config, key) {
+    const inspected = config.inspect(key);
+    if (!inspected) {
+        return null;
+    }
+    const candidates = [
+        inspected.workspaceFolderLanguageValue,
+        inspected.workspaceLanguageValue,
+        inspected.globalLanguageValue,
+        inspected.workspaceFolderValue,
+        inspected.workspaceValue,
+        inspected.globalValue
+    ];
+    for (const value of candidates) {
+        if (typeof value === 'boolean') {
+            return value;
+        }
+    }
+    return null;
 }
 function startClient(context) {
     const serverBinary = resolveServerBinary(context);

@@ -48,6 +48,12 @@ pub struct Native {
     /// Set for bound collection instance methods (`stack.push`): the
     /// interpreter dispatches on the receiver's kind and method name.
     pub collection_method: Option<CollectionMethodBinding>,
+    /// `Thread.start` requires re-entering the VM to call the closure.
+    pub thread_start: bool,
+    /// A bound `ThreadHandle.join` / `.isAlive` method.
+    pub thread_method: Option<(Rc<ThreadHandle>, ThreadMethod)>,
+    /// A bound `Lock.lock` / `.tryLock` / `.unlock` / `.isLocked` method.
+    pub lock_method: Option<(Rc<LockHandle>, LockMethod)>,
 }
 
 impl Native {
@@ -61,8 +67,49 @@ impl Native {
             func: Rc::new(func),
             array_method: None,
             collection_method: None,
+            thread_start: false,
+            thread_method: None,
+            lock_method: None,
         }
     }
+}
+
+/// The outcome of a worker run, kept until `join()` reads it.
+#[derive(Clone, Debug)]
+pub enum ThreadOutcome {
+    Value(Value),
+    Failed(XError),
+    Thrown(Value, super::error::Location),
+}
+
+/// `System.concurrent.Thread.start(...)` returns one of these.
+#[derive(Clone, Debug)]
+pub struct ThreadHandle {
+    pub outcome: ThreadOutcome,
+}
+
+/// Which `ThreadHandle` member a bound native implements.
+#[derive(Clone, Copy, Debug)]
+pub enum ThreadMethod {
+    Join,
+    IsAlive,
+}
+
+/// `System.concurrent.Lock()` — a re-entrant lock handle. The VM is
+/// single-threaded, so there is no contention; the holder count still makes
+/// `isLocked` and unbalanced `unlock` behave like the reference.
+#[derive(Clone, Debug)]
+pub struct LockHandle {
+    pub holders: RefCell<usize>,
+}
+
+/// Which `Lock` member a bound native implements.
+#[derive(Clone, Copy, Debug)]
+pub enum LockMethod {
+    Lock,
+    TryLock,
+    Unlock,
+    IsLocked,
 }
 
 /// Which VM-dispatched array method a bound native implements.
@@ -208,9 +255,11 @@ fn receiver_equal(left: &Value, right: &Value) -> bool {
 /// regardless of insertion order, values compared with X `==`.
 fn fields_equal(left: &ObjectMap, right: &ObjectMap) -> bool {
     left.len() == right.len()
-        && left
-            .iter()
-            .all(|(key, value)| right.get(key).is_some_and(|other| super::ops::loose_equal(value, other)))
+        && left.iter().all(|(key, value)| {
+            right
+                .get(key)
+                .is_some_and(|other| super::ops::loose_equal(value, other))
+        })
 }
 
 /// A same-name function overload group (the reference's list of

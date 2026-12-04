@@ -252,6 +252,14 @@ fn python_str_within(value: &Value, seen: &mut Vec<usize>) -> String {
             "<xlang.runtime.Super object at 0x{:x}>",
             Rc::as_ptr(super_value) as usize
         ),
+        Value::ThreadHandle(handle) => format!(
+            "<xlang.runtime.XThreadHandle object at 0x{:x}>",
+            Rc::as_ptr(handle) as usize
+        ),
+        Value::LockHandle(handle) => format!(
+            "<xlang.runtime.XLockHandle object at 0x{:x}>",
+            Rc::as_ptr(handle) as usize
+        ),
     }
 }
 

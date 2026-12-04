@@ -2,19 +2,19 @@
 
 The X VS Code extension has shipped two language-server implementations. Until
 extension `0.1.3` it spawned a Python process running `server/server.py`
-(pygls). Extension `0.1.6` spawns a native Rust binary, `xlsp`, built from this
+(pygls). Extension `0.1.7` spawns a native Rust binary, `xlsp`, built from this
 repository. The Python server has been deleted from the working tree; this page
 keeps the architecture of both generations in one place and shows how the old
 pieces map onto the new ones.
 
-- **Current:** extension `0.1.6` + Rust `xlsp` (`src/lsp/`, `src/bin/xlsp.rs`).
+- **Current:** extension `0.1.7` + Rust `xlsp` (`src/lsp/`, `src/bin/xlsp.rs`).
 - **Historical:** extension `0.1.3` + Python `server/server.py` + the Python
   `xlang` package. The deleted files remain in git history
   (`git log -- vscode-xlang/server/server.py`).
 
 ## At a glance
 
-| Concern | Python era (≤ 0.1.3) | Rust era (0.1.6) |
+| Concern | Python era (≤ 0.1.3) | Rust era (0.1.7) |
 | --- | --- | --- |
 | Server process | `python server/server.py` | native `xlsp` executable |
 | Protocol library | `pygls` + `lsprotocol` | hand-written JSON-RPC in `src/lsp/rpc.rs` + `src/lsp/json.rs` |
@@ -22,14 +22,14 @@ pieces map onto the new ones.
 | Transport | stdio, full text sync | stdio, full text sync |
 | Editor client | `vscode-languageclient/node` | unchanged (`vscode-languageclient/node`) |
 | Server lookup | `.venv` candidate paths, then `python3` / `python`, verify `import pygls` | `xlang.serverPath`, bundled `server/xlsp`, workspace `target/{release,debug}`, then PATH |
-| Project config | discovers and caches `x.toml` per directory | VS Code settings only; no `x.toml` discovery |
+| Project config | discovers and caches `x.toml` per directory | discovers the nearest `x.toml` per document; explicit VS Code settings override it |
 | Diagnostics scope | open document; checker sees imported declarations | open document only; imports are not loaded |
 | Cross-file definition | direct imports | direct imports |
 | Cross-file member completion | direct imports | direct imports |
 | Packaging | Python script + user/venv dependencies | platform-specific native binary embedded in the `.vsix` |
 | Startup measured | Python startup + pygls import | ~1.35 ms initialize round-trip |
 
-## Current architecture (extension 0.1.6)
+## Current architecture (extension 0.1.7)
 
 ```text
 VS Code window
@@ -75,10 +75,11 @@ window reload.
 ### Lifecycle and document flow
 
 1. `initialize` arrives with `initializationOptions` copied from
-   `xlang.enableTypeChecking` and `xlang.strictTyping`. `xlsp` stores those
-   settings and replies with capabilities: full sync, completion (`.` trigger),
-   hover, definition, references, formatting, document symbols, and code
-   actions. There is no incremental-sync or completion-resolve provider.
+   `xlang.enableTypeChecking` and `xlang.strictTyping`; either may be `null` to
+   mean "use `x.toml`". `xlsp` stores the explicit overrides and replies with
+   capabilities: full sync, completion (`.` trigger), hover, definition,
+   references, formatting, document symbols, and code actions. There is no
+   incremental-sync or completion-resolve provider.
 2. `textDocument/didOpen` stores the full buffer in an in-memory
    `uri → text` map and immediately publishes diagnostics.
 3. `textDocument/didChange` keeps the **last** `contentChanges` entry, because
@@ -157,19 +158,24 @@ deduplicated against names already declared in the buffer.
 
 ### Settings, configuration and limits
 
-The Rust server reads only the two VS Code settings sent in
+The Rust server accepts two explicit VS Code overrides from
 `initializationOptions` / `didChangeConfiguration`:
 
 - `xlang.enableTypeChecking` (default `true`);
 - `xlang.strictTyping` (default `false`).
 
-It does **not** discover `x.toml`. Diagnostics, hover, and references are
-single-file. Definition and member completion follow one direct import, not a
-transitive import graph. There are no semantic tokens; highlighting is entirely
-TextMate. The `.vsix` embeds one platform's `xlsp`, so build/bundle on each
-target OS or set `xlang.serverPath`.
+For each document it also discovers the nearest `x.toml` upward and loads
+`[features]` with the same defaults as `xrs`. An explicit setting wins over
+the file; omitting the setting (or sending `null`) clears the override and
+falls back to `x.toml`. The conservative `type_checker` pass runs when
+`enableTypeChecking` is effective, then `strict_typing` runs when both flags
+are effective. Diagnostics, hover, and references are single-file. Definition
+and member completion follow one direct import, not a transitive import graph.
+There are no semantic tokens; highlighting is entirely TextMate. The `.vsix`
+embeds one platform's `xlsp`, so build/bundle on each target OS or set
+`xlang.serverPath`.
 
-### Measured latency (0.1.6, release build)
+### Measured latency (0.1.6–0.1.7, release build)
 
 These are end-to-end stdio round-trips on the development machine, including
 process read/write:
@@ -269,10 +275,10 @@ type declarations.
 
 ## Feature matrix
 
-| Capability | Python era | Rust 0.1.6 |
+| Capability | Python era | Rust 0.1.7 |
 | --- | --- | --- |
 | Lex/parse/compile diagnostics | yes | yes |
-| Strict/type-check settings | yes, plus `x.toml` | yes, VS Code settings only |
+| Strict/type-check settings | yes, plus `x.toml` | yes — nearest `x.toml`, explicit VS Code overrides win |
 | Cross-file type checking | yes — module loader sees imported declarations | no — open buffer only |
 | Keywords/builtin completion | yes | yes |
 | Import path completion | yes | yes, nested local modules + exports |
@@ -318,8 +324,8 @@ cd vscode-xlang
 npm run bundle-server      # target/release/xlsp -> server/xlsp
 npm run compile
 npx --yes @vscode/vsce package --allow-missing-repository --skip-license \
-    -o /tmp/opencode/xlang-0.1.6.vsix
-code --install-extension /tmp/opencode/xlang-0.1.6.vsix --force
+    -o /tmp/opencode/xlang-0.1.7.vsix
+code --install-extension /tmp/opencode/xlang-0.1.7.vsix --force
 ```
 
 Reload the VS Code window after installing. The embedded binary is
@@ -332,9 +338,9 @@ platform-specific; repeat `bundle-server` on each OS, or set
 | --- | --- |
 | No highlighting | Language id must be `x`; the TextMate grammar is independent of `xlsp`. |
 | Server failed to start | **X Language** output channel shows the resolved path; run `cargo build --release --bin xlsp` or set `xlang.serverPath`. |
-| No suggestions | Server must be 0.1.6 with the bundled `xlsp`; reload after upgrading. |
+| No suggestions | Server must be 0.1.7 with the bundled `xlsp`; reload after upgrading. |
 | Stale completion after editing a sibling module | Save the sibling file so the watcher sends `didChangeWatchedFiles`, or reopen the current buffer. |
-| Diagnostics differ from `xrs check` | The LSP does not read `x.toml`; mirror feature gates in VS Code settings. |
+| Diagnostics differ from `xrs check` | An explicit `xlang.*` setting overrides the nearest `x.toml`; clear it or set it to `null`, then reload. |
 | Definition does not reach a transitive import | Only direct imports are followed. |
 
 See [`vscode-xlang/README.md`](../vscode-xlang/README.md) for the developer

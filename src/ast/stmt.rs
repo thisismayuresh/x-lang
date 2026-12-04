@@ -99,6 +99,8 @@ pub struct ForLoop {
     /// `for (const ...)` — the binding cannot be reassigned.
     pub constant: bool,
     pub mode: ForMode,
+    /// `for await (...)` — each yielded value is awaited before binding.
+    pub is_await: bool,
     /// Destructuring binding: `for (const [a, b] of pairs)`.
     pub binding_pattern: Option<Pattern>,
 }

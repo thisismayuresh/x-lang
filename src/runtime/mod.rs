@@ -14,8 +14,9 @@ mod value;
 pub use error::{Location, XError};
 pub use objects::{
     ArrayMethodBinding, ArrayMethodKind, ClassValue, Closure, CollectionMethodBinding, EnumDef,
-    EnumMemberValue, ExceptionValue, FieldBinding, InstanceValue, IteratorState, MethodBinding,
-    NamespaceValue, Native, NativeFn, NativeHost, OverloadGroup, SuperValue,
+    EnumMemberValue, ExceptionValue, FieldBinding, InstanceValue, IteratorState, LockHandle,
+    LockMethod, MethodBinding, NamespaceValue, Native, NativeFn, NativeHost, OverloadGroup,
+    SuperValue, ThreadHandle, ThreadMethod, ThreadOutcome,
 };
 pub use ops::{
     add, add_compound, compare, contains, div, div_compound, division_by_zero, format_float,

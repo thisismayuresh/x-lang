@@ -2200,6 +2200,8 @@
       lineNumbers: "on",
       renderLineHighlight: "all",
       matchBrackets: "always",
+      bracketPairColorization: { enabled: true },
+      guides: { bracketPairs: true },
       autoClosingBrackets: "always",
       autoClosingQuotes: "always",
       autoSurround: "languageDefined",

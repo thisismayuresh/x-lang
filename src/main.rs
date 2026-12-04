@@ -30,12 +30,15 @@ X language CLI (Rust implementation)
 
 Usage:
   xrs [run] <file.x> [args...]     Run a program (default subcommand)
+  xrs repl                         Start an interactive session
   xrs format <file.x>              Rewrite the file with canonical formatting
   xrs check <file.x>               Lex and parse only; report errors
   xrs version                      Print the version
   xrs help                         Print this help
 
 Global options:
+  -w, --watch, -watch              Re-run whenever a watched file changes
+                                   (run, check and format; Ctrl+C stops)
   --config <path>                  Read project settings from x.toml or
                                    another TOML file
   --no-config                      Disable automatic and explicit
@@ -69,6 +72,8 @@ struct GlobalFlags {
     config_path: Option<String>,
     /// `--no-config` disables explicit and automatic configuration loading.
     no_config: bool,
+    /// `-w` / `--watch` / `-watch`: re-run when a watched file changes.
+    watch: bool,
 }
 
 /// A flag-parsing failure with its argparse context: flags parsed by a
@@ -83,6 +88,7 @@ struct FlagError {
 struct Loaded {
     config: config::Config,
     color: String,
+    watch: bool,
 }
 
 fn main() -> ExitCode {
@@ -131,6 +137,9 @@ fn main() -> ExitCode {
     let command = argv.remove(0);
     match command.as_str() {
         "run" => run_branch(&argv, &flags),
+        "repl" => with_config(&flags, None, |loaded| {
+            ExitCode::from(x_lang::repl::run(&loaded.config) as u8)
+        }),
         "check" | "format" => one_file(&command, &argv, &flags),
         // Options are only parsed before the source path; a leading dash is
         // an unknown flag, not a file.
@@ -163,7 +172,10 @@ fn run_branch(argv: &[String], flags: &GlobalFlags) -> ExitCode {
     };
     let extras: Vec<&str> = argv[..path_index].iter().map(String::as_str).collect();
     if !extras.is_empty() {
-        eprintln!("{MAIN_USAGE}\nx: error: unrecognized arguments: {}", extras.join(" "));
+        eprintln!(
+            "{MAIN_USAGE}\nx: error: unrecognized arguments: {}",
+            extras.join(" ")
+        );
         return ExitCode::from(2);
     }
     let source = argv[path_index].clone();
@@ -204,6 +216,13 @@ fn dispatch_source(
     if let Some(code) = entry_error(source) {
         return code;
     }
+    if loaded.watch {
+        return cmd_watch(command, source, rest, loaded);
+    }
+    dispatch_once(command, source, rest, loaded)
+}
+
+fn dispatch_once(command: &str, source: &str, rest: &[String], loaded: &Loaded) -> ExitCode {
     match command {
         "check" => cmd_check(source, &loaded.color, &loaded.config),
         "format" => cmd_format(source, &loaded.color),
@@ -242,7 +261,7 @@ fn script_tree(
                     .map_or_else(
                         || "x.toml".to_string(),
                         |name| name.to_string_lossy().into_owned(),
-                );
+                    );
                 eprintln!(
                     "x: '{source}' is not a source file and no [scripts] are defined in {location}"
                 );
@@ -380,11 +399,12 @@ fn with_config(
             }
         },
     };
-    let color = flags
-        .color
-        .clone()
-        .unwrap_or_else(|| config.color.clone());
-    body(&Loaded { config, color })
+    let color = flags.color.clone().unwrap_or_else(|| config.color.clone());
+    body(&Loaded {
+        config,
+        color,
+        watch: flags.watch,
+    })
 }
 
 /// `--config <path>` wins, else `--no-config` disables discovery, else
@@ -518,6 +538,11 @@ fn extract_global_flags(argv: &mut Vec<String>) -> Result<GlobalFlags, FlagError
             index += 1;
             continue;
         }
+        if matches!(arg.as_str(), "-w" | "--watch" | "-watch") {
+            flags.watch = true;
+            index += 1;
+            continue;
+        }
         if arg == "--no-config" {
             flags.no_config = true;
             index += 1;
@@ -552,6 +577,76 @@ fn extract_global_flags(argv: &mut Vec<String>) -> Result<GlobalFlags, FlagError
     Ok(flags)
 }
 
+/// `x --watch`: run once, then poll the entry, its local imports and the
+/// loaded config until Ctrl+C. Polling (instead of an OS watch API) keeps the
+/// binary dependency-free and matches the reference's 0.2 s cadence.
+fn cmd_watch(command: &str, source: &str, rest: &[String], loaded: &Loaded) -> ExitCode {
+    let mut watched = watch_paths(source, loaded);
+    let _ = dispatch_once(command, source, rest, loaded);
+    eprintln!(
+        "x: watching {} file(s); press Ctrl+C to stop",
+        watched.len()
+    );
+    let mut snapshot = watch_snapshot(&watched);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let current = watch_snapshot(&watched);
+        if current == snapshot {
+            continue;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        snapshot = watch_snapshot(&watched);
+        eprintln!("x: change detected; re-running");
+        let _ = dispatch_once(command, source, rest, loaded);
+        watched = watch_paths(source, loaded);
+        let refreshed = watch_snapshot(&watched);
+        if command == "format" {
+            snapshot = refreshed;
+        } else {
+            for (path, signature) in refreshed {
+                snapshot.entry(path).or_insert(signature);
+            }
+        }
+    }
+}
+
+/// Files that should trigger another run. The entry always seeds the set so
+/// a missing/new file can still be detected before imports resolve.
+fn watch_paths(source: &str, loaded: &Loaded) -> HashSet<PathBuf> {
+    let mut paths = HashSet::new();
+    let entry = Path::new(source);
+    paths.insert(std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf()));
+    if source.ends_with(".x") {
+        if let Ok(files) = collect_project_files(entry) {
+            for (_, path) in files {
+                paths.insert(path);
+            }
+        }
+    }
+    if let Some(path) = &loaded.config.path {
+        paths.insert(path.clone());
+    }
+    paths
+}
+
+fn watch_snapshot(
+    paths: &HashSet<PathBuf>,
+) -> std::collections::BTreeMap<PathBuf, Option<(u128, u64)>> {
+    let mut snapshot = std::collections::BTreeMap::new();
+    for path in paths {
+        let signature = std::fs::metadata(path).ok().and_then(|metadata| {
+            let modified = metadata
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?;
+            Some((modified.as_nanos(), metadata.len()))
+        });
+        snapshot.insert(path.clone(), signature);
+    }
+    snapshot
+}
+
 /// `xrs run file.x [args…]` — the entry checks already ran in
 /// `dispatch_source`; here `[run].args` seed the program arguments
 /// before the ones from the command line (the reference's
@@ -573,15 +668,10 @@ fn cmd_run(path: &str, cli_args: &[String], loaded: &Loaded) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let files: Vec<FilePair> = project_files
-        .iter()
-        .map(|(pair, _)| pair.clone())
-        .collect();
+    let files: Vec<FilePair> = project_files.iter().map(|(pair, _)| pair.clone()).collect();
     let displays: Vec<(String, String)> = project_files
         .iter()
-        .map(|(pair, file_path)| {
-            (pair.0.clone(), display_name(&file_path.to_string_lossy()))
-        })
+        .map(|(pair, file_path)| (pair.0.clone(), display_name(&file_path.to_string_lossy())))
         .collect();
     let entry = file_name(path);
 
@@ -735,7 +825,10 @@ fn resolve_module_file(
     project_root: &Path,
     module_path: &str,
 ) -> Option<PathBuf> {
-    let parts: Vec<&str> = module_path.split('.').filter(|part| !part.is_empty()).collect();
+    let parts: Vec<&str> = module_path
+        .split('.')
+        .filter(|part| !part.is_empty())
+        .collect();
     if parts.is_empty() {
         return None;
     }
@@ -795,13 +888,7 @@ fn cmd_format(path: &str, color_mode: &str) -> ExitCode {
         Err(error) => {
             let item = format_error_item(&error, &name);
             let files = [(name.clone(), source)];
-            print_errors(
-                std::slice::from_ref(&item),
-                path,
-                &files,
-                &[],
-                color_mode,
-            );
+            print_errors(std::slice::from_ref(&item), path, &files, &[], color_mode);
             ExitCode::FAILURE
         }
     }
@@ -864,7 +951,12 @@ fn cmd_check(path: &str, color_mode: &str, config: &config::Config) -> ExitCode 
     let mut lexer = Lexer::with_options(&source, lexer_options);
     let tokens = match lexer.tokenize() {
         Ok(tokens) => {
-            errors.extend(lexer.errors().iter().map(|error| lex_error_item(error, &name)));
+            errors.extend(
+                lexer
+                    .errors()
+                    .iter()
+                    .map(|error| lex_error_item(error, &name)),
+            );
             tokens
         }
         Err(error) => {
@@ -1027,7 +1119,10 @@ fn render_block(block: &Block<'_>, use_color: bool) -> String {
     lines.push(format!("{gutter} {source_marker}"));
     lines.push(format!("{line_marker} {source_marker} {displayed}"));
     if let Some(caret_column) = caret_column {
-        let base = format!("{gutter} {source_marker} {}", " ".repeat(caret_column as usize - 1));
+        let base = format!(
+            "{gutter} {source_marker} {}",
+            " ".repeat(caret_column as usize - 1)
+        );
         lines.extend(caret_lines(
             &base,
             caret_column,
@@ -1052,7 +1147,11 @@ fn header_lines(plain_label: &str, label: &str, message_lines: &[&str]) -> Vec<S
         format!("{label}: {first}")
     }];
     let indent = " ".repeat(plain_label.len() + 2);
-    lines.extend(message_lines[1..].iter().map(|line| format!("{indent}{line}")));
+    lines.extend(
+        message_lines[1..]
+            .iter()
+            .map(|line| format!("{indent}{line}")),
+    );
     lines
 }
 
@@ -1092,9 +1191,14 @@ fn display_line(
     }
     let expanded = expand_tabs(line_text);
     let take = |up_to: u32| -> usize {
-        expand_tabs(&line_text.chars().take(up_to.saturating_sub(1) as usize).collect::<String>())
-            .chars()
-            .count()
+        expand_tabs(
+            &line_text
+                .chars()
+                .take(up_to.saturating_sub(1) as usize)
+                .collect::<String>(),
+        )
+        .chars()
+        .count()
     };
     let caret_column = take(column) as u32 + 1;
     let caret_end = end_column.map(|end| take(end) as u32 + 1);
@@ -1149,7 +1253,10 @@ fn caret_lines(
         if line.is_empty() {
             lines.push(format!("{base}  ").trim_end().to_string());
         } else {
-            lines.push(format!("{base}  {}", colorize(line, message_codes, use_color)));
+            lines.push(format!(
+                "{base}  {}",
+                colorize(line, message_codes, use_color)
+            ));
         }
     }
     lines
@@ -1184,12 +1291,18 @@ fn hint_lines(notes: &[String], helps: &[String], gutter: &str, use_color: bool)
                     if text.is_empty() {
                         lines.push(format!("{prefix}{label}"));
                     } else {
-                        lines.push(format!("{prefix}{label} {}", colorize(text, codes, use_color)));
+                        lines.push(format!(
+                            "{prefix}{label} {}",
+                            colorize(text, codes, use_color)
+                        ));
                     }
                 } else if text.is_empty() {
                     lines.push(continuation.trim_end().to_string());
                 } else {
-                    lines.push(format!("{continuation}{}", colorize(text, codes, use_color)));
+                    lines.push(format!(
+                        "{continuation}{}",
+                        colorize(text, codes, use_color)
+                    ));
                 }
             }
         }
@@ -1316,7 +1429,9 @@ fn one_file(command: &str, argv: &[String], flags: &GlobalFlags) -> ExitCode {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let path_index = argv.iter().position(|arg| !arg.starts_with('-') || arg == "-");
+    let path_index = argv
+        .iter()
+        .position(|arg| !arg.starts_with('-') || arg == "-");
     let Some(path_index) = path_index else {
         eprintln!(
             "{}\nx {command}: error: the following arguments are required: source",
@@ -1325,9 +1440,17 @@ fn one_file(command: &str, argv: &[String], flags: &GlobalFlags) -> ExitCode {
         return ExitCode::from(2);
     };
     let mut extras: Vec<&str> = argv[..path_index].iter().map(String::as_str).collect();
-    extras.extend(argv[path_index + 1..].iter().map(String::as_str).collect::<Vec<_>>());
+    extras.extend(
+        argv[path_index + 1..]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
     if !extras.is_empty() {
-        eprintln!("{MAIN_USAGE}\nx: error: unrecognized arguments: {}", extras.join(" "));
+        eprintln!(
+            "{MAIN_USAGE}\nx: error: unrecognized arguments: {}",
+            extras.join(" ")
+        );
         return ExitCode::from(2);
     }
     let source = argv[path_index].clone();
@@ -1496,7 +1619,11 @@ mod cli_render_tests {
 
     #[test]
     fn color_flag_forms_are_extracted_and_validated() {
-        let mut argv = vec!["--color".to_string(), "never".to_string(), "run".to_string()];
+        let mut argv = vec![
+            "--color".to_string(),
+            "never".to_string(),
+            "run".to_string(),
+        ];
         let flags = extract_global_flags(&mut argv).unwrap();
         assert_eq!(flags.color.as_deref(), Some("never"));
         assert_eq!(argv, vec!["run".to_string()]);

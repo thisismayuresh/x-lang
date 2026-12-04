@@ -66,6 +66,8 @@ pub fn strict_equal(left: &Value, right: &Value) -> bool {
             std::ptr::eq(Rc::as_ptr(&a.parent_class), Rc::as_ptr(&b.parent_class))
                 && strict_equal(&a.instance, &b.instance)
         }
+        (Value::ThreadHandle(a), Value::ThreadHandle(b)) => Rc::ptr_eq(a, b),
+        (Value::LockHandle(a), Value::LockHandle(b)) => Rc::ptr_eq(a, b),
         // Mixed variants: numbers above already covered the cross-kind
         // numeric case; everything else differs in type.
         _ => false,
@@ -285,6 +287,8 @@ fn stringify_within(value: &Value, seen: &mut Vec<usize>) -> String {
         Value::Super(super_value) => {
             format!("[object {}]", super_value.parent_class.name)
         }
+        Value::ThreadHandle(_) => "[ThreadHandle]".to_string(),
+        Value::LockHandle(_) => "[Lock]".to_string(),
     }
 }
 
@@ -389,6 +393,8 @@ pub fn type_of(value: &Value) -> String {
         Value::Collection(collection) => collection.kind.name().to_string(),
         Value::Exception(exception) => exception.name.clone(),
         Value::Instance(instance) => instance.class.name.clone(),
+        Value::ThreadHandle(_) => "ThreadHandle".to_string(),
+        Value::LockHandle(_) => "Lock".to_string(),
         // `null`, `undefined`, super references, object literals, enums,
         // enum members, namespaces, and ranges all fall through here in
         // Python.

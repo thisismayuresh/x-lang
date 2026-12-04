@@ -16,7 +16,7 @@ pub fn serve<R: BufRead, W: Write>(reader: R, writer: W) -> i32 {
     let mut server = Server {
         writer,
         documents: HashMap::new(),
-        settings: Settings::default(),
+        settings: SettingsOverrides::default(),
         shutdown_requested: false,
     };
     server.run(reader)
@@ -36,8 +36,28 @@ struct Server<W: Write> {
     writer: W,
     /// Open documents: `uri` → full text.
     documents: HashMap<String, String>,
-    settings: Settings,
+    settings: SettingsOverrides,
     shutdown_requested: bool,
+}
+
+/// Editor settings that may override the project's `x.toml`; `None` means
+/// "no explicit value, use the config file (or the built-in default)".
+#[derive(Clone, Copy, Debug, Default)]
+struct SettingsOverrides {
+    enable_type_checking: Option<bool>,
+    strict_typing: Option<bool>,
+}
+
+impl SettingsOverrides {
+    fn apply(self, mut settings: Settings) -> Settings {
+        if let Some(value) = self.enable_type_checking {
+            settings.enable_type_checking = value;
+        }
+        if let Some(value) = self.strict_typing {
+            settings.strict_typing = value;
+        }
+        settings
+    }
 }
 
 impl<W: Write> Server<W> {
@@ -179,38 +199,59 @@ impl<W: Write> Server<W> {
             "textDocument/documentSymbol" => respond(self.document_symbol(params)),
             "textDocument/codeAction" => respond(self.code_actions(params)),
             "workspace/symbol" => respond(Json::Arr(Vec::new())),
-            other if id.is_some() => {
-                respond_error(-32601, &format!("Method not found: {other}"))
-            }
+            other if id.is_some() => respond_error(-32601, &format!("Method not found: {other}")),
             _ => Outcome::Nothing,
         }
     }
 
     fn apply_settings(&mut self, settings: &Json) {
         // The extension sends `{enableTypeChecking, strictTyping}` flat;
-        // also accept a nested `{xlang: {...}}` wrapper.
+        // also accept a nested `{xlang: {...}}` wrapper. A missing key keeps
+        // the current override; `null` clears it so `x.toml` wins again.
         let inner = settings.get("xlang").unwrap_or(settings);
-        if let Some(value) = inner.get("enableTypeChecking").and_then(Json::as_bool) {
-            self.settings.enable_type_checking = value;
+        if let Some(value) = inner.get("enableTypeChecking") {
+            self.settings.enable_type_checking = settings_bool(value);
         }
-        if let Some(value) = inner.get("strictTyping").and_then(Json::as_bool) {
-            self.settings.strict_typing = value;
+        if let Some(value) = inner.get("strictTyping") {
+            self.settings.strict_typing = settings_bool(value);
         }
+    }
+
+    /// Effective settings for one document: project `x.toml` first, then the
+    /// editor's explicit overrides. Mirrors `x check`'s feature gates, so the
+    /// editor and CLI agree on whether type checking runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn settings_for(&self, uri: &str) -> Settings {
+        let mut settings = Settings::default();
+        if let Some(path) = uri_to_path(uri) {
+            if let Some(config_path) =
+                crate::config::discover_config(path.parent().unwrap_or_else(|| Path::new(".")))
+            {
+                if let Ok(config) = crate::config::load_config(&config_path) {
+                    settings.enable_type_checking = config.enabled("type_checker");
+                    settings.strict_typing = config.enabled("strict_typing");
+                }
+            }
+        }
+        self.settings.apply(settings)
+    }
+
+    /// The browser build has no filesystem, so only editor overrides apply.
+    #[cfg(target_arch = "wasm32")]
+    fn settings_for(&self, _uri: &str) -> Settings {
+        self.settings.apply(Settings::default())
     }
 
     fn publish(&mut self, uri: &str) {
         let Some(text) = self.documents.get(uri).cloned() else {
             return;
         };
-        let analysis = analysis::analyze(&text, &source_name(uri), self.settings);
+        let analysis = analysis::analyze(&text, &source_name(uri), self.settings_for(uri));
         self.publish_diagnostics(uri, &analysis.diagnostics);
     }
 
     fn publish_diagnostics(&mut self, uri: &str, diagnostics: &[analysis::Diag]) {
-        let items = diagnostics
-            .iter()
-            .map(diagnostic_json)
-            .collect::<Vec<_>>();
+        let items = diagnostics.iter().map(diagnostic_json).collect::<Vec<_>>();
         let message = Json::obj(vec![
             ("jsonrpc", Json::Str("2.0".into())),
             (
@@ -231,7 +272,7 @@ impl<W: Write> Server<W> {
     }
 
     /// Load a document's current analysis for a request.
-    fn analyze_at(&self, params: &Json) -> Option<(String, String, Analysis, u32, u32)> {
+    fn analyze_at(&self, params: &Json) -> Option<(String, String, Analysis, u32, u32, Settings)> {
         let uri = params
             .get("textDocument")
             .and_then(|document| document.get_str("uri"))?
@@ -240,19 +281,18 @@ impl<W: Write> Server<W> {
         let position = params.get("position")?;
         let line = position.get("line").and_then(Json::as_u32)?;
         let character = position.get("character").and_then(Json::as_u32)?;
-        let analysis = analysis::analyze(&text, &source_name(&uri), self.settings);
-        Some((uri, text, analysis, line, character))
+        let settings = self.settings_for(&uri);
+        let analysis = analysis::analyze(&text, &source_name(&uri), settings);
+        Some((uri, text, analysis, line, character, settings))
     }
 
     fn completion(&self, params: &Json) -> Json {
-        let Some((uri, text, analysis, line, character)) = self.analyze_at(params) else {
+        let Some((uri, text, analysis, line, character, settings)) = self.analyze_at(params) else {
             return completion_list(Vec::new());
         };
         let prefix = analysis::line_prefix(&analysis.map, line, character);
 
-        if let Some(items) =
-            import_completions(&uri, &analysis.map, line, &prefix, self.settings)
-        {
+        if let Some(items) = import_completions(&uri, &analysis.map, line, &prefix, settings) {
             return completion_list(items);
         }
 
@@ -261,30 +301,22 @@ impl<W: Write> Server<W> {
         }
 
         if let Some(receiver) = receiver_before_dot(&prefix) {
-            let imported = imported_analyses(&uri, &text, self.settings);
+            let imported = imported_analyses(&uri, &text, settings);
             return completion_list(member_completions(
-                &receiver,
-                &analysis,
-                &imported,
-                line,
-                character,
+                &receiver, &analysis, &imported, line, character,
             ));
         }
 
         let word = trailing_word(&prefix);
         let mut items = general_completions(&analysis, word);
         items.extend(auto_import_completions(
-            &uri,
-            &text,
-            &analysis,
-            word,
-            self.settings,
+            &uri, &text, &analysis, word, settings,
         ));
         completion_list(items)
     }
 
     fn hover(&self, params: &Json) -> Json {
-        let Some((_, _, analysis, line, character)) = self.analyze_at(params) else {
+        let Some((_, _, analysis, line, character, _)) = self.analyze_at(params) else {
             return Json::Null;
         };
         let Some((word, start, end)) = analysis::word_at(&analysis.map, line, character) else {
@@ -296,10 +328,7 @@ impl<W: Write> Server<W> {
                     "contents",
                     Json::obj(vec![
                         ("kind", Json::Str("markdown".into())),
-                        (
-                            "value",
-                            Json::Str(format!("```x\n{}\n```", symbol.detail)),
-                        ),
+                        ("value", Json::Str(format!("```x\n{}\n```", symbol.detail))),
                     ]),
                 ),
                 ("range", range_json(start, end)),
@@ -321,7 +350,7 @@ impl<W: Write> Server<W> {
     }
 
     fn definition(&self, params: &Json) -> Json {
-        let Some((uri, text, analysis, line, character)) = self.analyze_at(params) else {
+        let Some((uri, text, analysis, line, character, settings)) = self.analyze_at(params) else {
             return Json::Null;
         };
         let Some((word, _, _)) = analysis::word_at(&analysis.map, line, character) else {
@@ -336,12 +365,12 @@ impl<W: Write> Server<W> {
                 ("range", range_json(start, end)),
             ])]);
         }
-        cross_file_definition(&uri, &text, &word, self.settings)
+        cross_file_definition(&uri, &text, &word, settings)
             .map_or(Json::Null, |location| Json::Arr(vec![location]))
     }
 
     fn references(&self, params: &Json) -> Json {
-        let Some((uri, _, analysis, line, character)) = self.analyze_at(params) else {
+        let Some((uri, _, analysis, line, character, _)) = self.analyze_at(params) else {
             return Json::Arr(Vec::new());
         };
         let include_declaration = params
@@ -414,20 +443,14 @@ impl<W: Write> Server<W> {
                 };
                 seen.push(import_path.clone());
                 actions.push(Json::obj(vec![
-                    (
-                        "title",
-                        Json::Str(format!("Add `import {import_path}`")),
-                    ),
+                    ("title", Json::Str(format!("Add `import {import_path}`"))),
                     ("kind", Json::Str("quickfix".into())),
                     ("diagnostics", Json::Arr(vec![diagnostic.clone()])),
                     (
                         "edit",
                         Json::obj(vec![(
                             "changes",
-                            Json::obj(vec![(
-                                uri,
-                                Json::Arr(vec![edit]),
-                            )]),
+                            Json::obj(vec![(uri, Json::Arr(vec![edit]))]),
                         )]),
                     ),
                     ("isPreferred", Json::Bool(true)),
@@ -453,9 +476,7 @@ impl<W: Write> Server<W> {
                 let (start, end) = self
                     .documents
                     .get(uri)
-                    .map_or(((0, 0), (0, 0)), |source| {
-                        LineMap::new(source).full_range()
-                    });
+                    .map_or(((0, 0), (0, 0)), |source| LineMap::new(source).full_range());
                 Json::Arr(vec![Json::obj(vec![
                     ("range", range_json(start, end)),
                     ("newText", Json::Str(formatted)),
@@ -477,13 +498,11 @@ impl<W: Write> Server<W> {
         let Some(text) = self.documents.get(uri) else {
             return Json::Arr(Vec::new());
         };
-        let analysis = analysis::analyze(text, &source_name(uri), self.settings);
+        let analysis = analysis::analyze(text, &source_name(uri), self.settings_for(uri));
         let items = analysis
             .symbols
             .iter()
-            .filter(|symbol| {
-                !matches!(symbol.kind, SymKind::Parameter | SymKind::Import)
-            })
+            .filter(|symbol| !matches!(symbol.kind, SymKind::Parameter | SymKind::Import))
             .map(|symbol| {
                 let (start, end) = span_range(&analysis.map, symbol.span);
                 let (name_start, name_end) = span_range(&analysis.map, symbol.name_span);
@@ -546,10 +565,7 @@ fn initialize_result() -> Json {
                 (
                     "completionProvider",
                     Json::obj(vec![
-                        (
-                            "triggerCharacters",
-                            Json::Arr(vec![Json::Str(".".into())]),
-                        ),
+                        ("triggerCharacters", Json::Arr(vec![Json::Str(".".into())])),
                         ("resolveProvider", Json::Bool(false)),
                     ]),
                 ),
@@ -617,14 +633,13 @@ fn span_range(map: &LineMap, span: crate::diagnostics::Span) -> ((u32, u32), (u3
 
 /// The file name diagnostics should carry (the URI path's basename).
 fn source_name(uri: &str) -> String {
-    let path = uri
-        .split_once("://")
-        .map_or(uri, |(_, path)| path);
+    let path = uri.split_once("://").map_or(uri, |(_, path)| path);
     let path = path.split(['?', '#']).next().unwrap_or(path);
     let decoded = percent_decode(path);
-    Path::new(&decoded)
-        .file_name()
-        .map_or_else(|| decoded.clone(), |name| name.to_string_lossy().into_owned())
+    Path::new(&decoded).file_name().map_or_else(
+        || decoded.clone(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn percent_decode(text: &str) -> String {
@@ -754,16 +769,16 @@ fn symbol_item_json(symbol: &Symbol) -> Json {
 
 const fn completion_kind(kind: SymKind) -> u8 {
     match kind {
-        SymKind::Variable | SymKind::Parameter => 6,  // Variable
-        SymKind::Function => 3,                       // Function
-        SymKind::Class => 7,                          // Class
-        SymKind::Interface => 8,                      // Interface
-        SymKind::Enum => 13,                          // Enum
-        SymKind::EnumMember => 20,                    // EnumMember
-        SymKind::TypeAlias => 25,                     // TypeParameter
-        SymKind::Namespace | SymKind::Import => 9,    // Module
-        SymKind::Field => 5,                          // Field
-        SymKind::Method => 2,                         // Method
+        SymKind::Variable | SymKind::Parameter => 6, // Variable
+        SymKind::Function => 3,                      // Function
+        SymKind::Class => 7,                         // Class
+        SymKind::Interface => 8,                     // Interface
+        SymKind::Enum => 13,                         // Enum
+        SymKind::EnumMember => 20,                   // EnumMember
+        SymKind::TypeAlias => 25,                    // TypeParameter
+        SymKind::Namespace | SymKind::Import => 9,   // Module
+        SymKind::Field => 5,                         // Field
+        SymKind::Method => 2,                        // Method
     }
 }
 
@@ -859,11 +874,7 @@ fn receiver_before_dot(prefix: &str) -> Option<String> {
 /// Field/key suggestions while typing an object destructuring pattern:
 /// `let { | } = person;` and `({ | } = person);`. `None` when the cursor
 /// is not inside such a pattern.
-fn destructuring_completions(
-    analysis: &Analysis,
-    line: u32,
-    character: u32,
-) -> Option<Vec<Json>> {
+fn destructuring_completions(analysis: &Analysis, line: u32, character: u32) -> Option<Vec<Json>> {
     let (target, used) = destructuring_context(&analysis.map, line, character)?;
     let root = target.split('.').next().unwrap_or(target.as_str());
     let mut keys: Vec<String> = Vec::new();
@@ -888,8 +899,7 @@ fn destructuring_completions(
                         .symbols
                         .iter()
                         .filter(|member| {
-                            member.parent.as_deref() == Some(base)
-                                && member.kind == SymKind::Field
+                            member.parent.as_deref() == Some(base) && member.kind == SymKind::Field
                         })
                         .map(|member| member.name.clone()),
                 );
@@ -917,7 +927,11 @@ fn destructuring_completions(
 
 /// `(right-hand binding, already-used keys)` for the pattern the cursor
 /// is inside. Works for `let`/`const`/`var` and assignment destructuring.
-fn destructuring_context(map: &LineMap, line0: u32, character: u32) -> Option<(String, Vec<String>)> {
+fn destructuring_context(
+    map: &LineMap,
+    line0: u32,
+    character: u32,
+) -> Option<(String, Vec<String>)> {
     let text = map.line(line0);
     let (_, scalar0) = map.to_scalar(line0, character);
     let chars: Vec<char> = text.chars().collect();
@@ -1020,15 +1034,16 @@ fn member_completions(
                         )
                 })
                 .or_else(|| {
-                    imported.iter().flat_map(|source| source.symbols.iter()).rfind(
-                        |symbol| {
+                    imported
+                        .iter()
+                        .flat_map(|source| source.symbols.iter())
+                        .rfind(|symbol| {
                             symbol.name == *first
                                 && matches!(
                                     symbol.kind,
                                     SymKind::Variable | SymKind::Field | SymKind::Parameter
                                 )
-                        },
-                    )
+                        })
                 });
             if let Some(symbol) = variable {
                 type_name.clone_from(&symbol.type_name);
@@ -1205,7 +1220,10 @@ fn import_completions(
     // filter sees `System.i` rather than `i`.
     let import_prefix_len = prefix.chars().count() - typed.chars().count();
     let start = map.to_lsp(line + 1, import_prefix_len as u32 + 1);
-    let end = map.to_lsp(line + 1, import_prefix_len as u32 + typed.chars().count() as u32 + 1);
+    let end = map.to_lsp(
+        line + 1,
+        import_prefix_len as u32 + typed.chars().count() as u32 + 1,
+    );
 
     let locals = local_module_files(uri);
     let stdlib: &[&str] = &[
@@ -1233,9 +1251,9 @@ fn import_completions(
         let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };
-        let name = path.file_name().map_or_else(String::new, |name| {
-            name.to_string_lossy().into_owned()
-        });
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         for exported in exported_names(&analysis::analyze(&text, &name, settings)) {
             candidates.push((format!("{module}.{exported}"), "local export"));
         }
@@ -1262,6 +1280,16 @@ fn import_completions(
         ]));
     }
     Some(items)
+}
+
+/// `Some(bool)` for a JSON boolean, `None` for explicit null (and for any
+/// other non-boolean value, which we ignore rather than crash on).
+fn settings_bool(value: &Json) -> Option<bool> {
+    if matches!(value, Json::Null) {
+        None
+    } else {
+        Json::as_bool(value)
+    }
 }
 
 /// Filesystem path behind a `file:` URI (other schemes are best effort).
@@ -1486,13 +1514,19 @@ fn auto_import_completions(
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+        let Some(name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
             continue;
         };
         let module_analysis = analysis::analyze(&text, &name, settings);
         for exported in exported_names(&module_analysis) {
             if !exported.starts_with(word)
-                || analysis.symbols.iter().any(|symbol| symbol.name == exported)
+                || analysis
+                    .symbols
+                    .iter()
+                    .any(|symbol| symbol.name == exported)
                 || seen.iter().any(|existing| existing == &exported)
             {
                 continue;
@@ -1571,12 +1605,7 @@ fn imported_analyses(uri: &str, source: &str, settings: Settings) -> Vec<Analysi
         .collect()
 }
 
-fn cross_file_definition(
-    uri: &str,
-    source: &str,
-    word: &str,
-    settings: Settings,
-) -> Option<Json> {
+fn cross_file_definition(uri: &str, source: &str, word: &str, settings: Settings) -> Option<Json> {
     let entry = uri_to_path(uri)?;
     let root = project_root(&entry);
     for import in imported_paths(source) {
@@ -1586,9 +1615,9 @@ fn cross_file_definition(
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let name = path.file_name().map_or_else(String::new, |name| {
-            name.to_string_lossy().into_owned()
-        });
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         let imported = analysis::analyze(&text, &name, settings);
         if let Some(symbol) = imported
             .symbols
@@ -1608,7 +1637,9 @@ fn cross_file_definition(
 fn builtin_hover(word: &str) -> Option<&'static str> {
     Some(match word {
         "print" => "print(value: any): void\n\nPrints a value to stdout.",
-        "range" => "range(start: int, end?: int, step?: int): int[]\n\nReturns an array of numbers.",
+        "range" => {
+            "range(start: int, end?: int, step?: int): int[]\n\nReturns an array of numbers."
+        }
         "typeOf" => "typeOf(value: any): string\n\nReturns the type name of a value.",
         "delete" => {
             "delete(target: any): boolean\n\nRemoves one object key/value, splices one array element, or drops one class field."
@@ -1624,8 +1655,12 @@ fn builtin_hover(word: &str) -> Option<&'static str> {
         "any" => "Any type (disables type checking).",
         "var" => "Inferred variable type.",
         "Promise" => "Promise<T>\n\nResult of an async function call; await it with `await`.",
-        "Lock" => "System.concurrent.Lock\n\nRe-entrant mutex: lock(), tryLock(ms?), unlock(), isLocked().",
-        "ThreadHandle" => "ThreadHandle\n\nHandle for Thread.start(...): join(timeoutSeconds?), isAlive().",
+        "Lock" => {
+            "System.concurrent.Lock\n\nRe-entrant mutex: lock(), tryLock(ms?), unlock(), isLocked()."
+        }
+        "ThreadHandle" => {
+            "ThreadHandle\n\nHandle for Thread.start(...): join(timeoutSeconds?), isAlive()."
+        }
         _ => return None,
     })
 }

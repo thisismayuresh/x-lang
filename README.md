@@ -42,11 +42,12 @@ shorthand for `x run file.x`. The process exit code comes from an integer
 (`error[kind]: message` + ` --> file:line:column`) on stderr and exit 1.
 
 The command reference below is the full intended CLI surface; `lint`,
-`build`, `compile`, and `--watch` are **not yet implemented** in the
-Rust `xrs` binary — those still describe the reference Python CLI
-(removed in 0.2.0) and the roadmap. The configuration surface is
-implemented: `x.toml` discovery, `--config <path>`, `--no-config`, and
-`[scripts]` (see Project configuration below).
+`build`, and `compile` are **not yet implemented** in the Rust `xrs`
+binary — those still describe the reference Python CLI (removed in 0.2.0)
+and the roadmap. `--watch` works for `run`, `check`, and `format`, and
+`x repl` is interactive. The configuration surface is implemented:
+`x.toml` discovery, `--config <path>`, `--no-config`, and `[scripts]`
+(see Project configuration below).
 
 ## Command-line interface
 
@@ -64,6 +65,7 @@ x --config path/to/x.toml --feature async=off check path/to/main.x
 x run --profile development path/to/main.x -- --verbose "value with spaces"
 x start
 x start -- extra script arguments
+x repl
 x version
 x help
 ```
@@ -109,10 +111,18 @@ x help
 - `-w`/`--watch` (also spelled `-watch`) runs the command once and re-runs it
   whenever the entry file, one of its imported files, or `x.toml` changes;
   press Ctrl+C to stop. Errors keep the watcher alive, so saving a fix
-  triggers the next run. Watch mode works with `run`, `check`, `build`,
-  `compile`, and `format` and must appear before the source file. Combined
+  triggers the next run. In the Rust binary watch mode works with `run`,
+  `check`, and `format`, and must appear before the source file. Combined
   with `format` (`x --watch format file.x`), the file is automatically
   reformatted every time you save it while typing.
+- `x repl` starts an interactive session. Declarations keep their state
+  between entries, a trailing expression prints its value, and an entry
+  continues onto the next line while brackets are open. `.help`, `.exit`,
+  `.suggest <prefix>`, `exit(code)`/`quit(code)`, and Ctrl-D work; on a
+  terminal, Tab completes names and Up/Down recall history. Each entry is
+  parsed and type-checked together with the earlier entries, using the same
+  `[features]` gates as `run` (pass `--no-config` or feature flags before
+  `repl` to change them).
 - Commands listed in the `[scripts]` table of `x.toml` run with `x <name>`,
   similar to `pnpm start` and package.json scripts.
 - The process exit code is taken from an integer returned by `main`; a `void`
@@ -377,10 +387,10 @@ Implemented and currently demonstrated features:
   enum.
 - [x] A compact `Object` helper namespace: `keys`, `values`, `entries`, `assign`,
   and `hasOwn`.
-- [x] `async` functions returning TypeScript-style `Promise<T>` call types,
-  `await` (with implicit promise flattening on `return`), concurrent
-  `Async.all`, OS threads through `Thread.start` and `join`, and re-entrant
-  `System.concurrent.Lock` mutexes (`lock`/`tryLock`/`unlock`/`isLocked`).
+- [x] `async` functions and `await` (identity on already-eager results),
+  `Async.delay`/`Async.all`, `for await (...)`, serialized `Thread.start`
+  worker handles (`join`/`isAlive`), and re-entrant `System.concurrent.Lock`
+  handles (`lock`/`tryLock`/`unlock`/`isLocked`).
 - [x] Program arguments through `args`, plus the `print`, `range`, and `Exception`
   built-ins, and the `typeOf` runtime type helper.
 - [x] Project-relative named imports, grouped imports, wildcard imports,
@@ -2180,8 +2190,9 @@ async function plainName() { return "Grace"; }  // call type is Promise<string>
   raises a runtime error suggesting `await` (or assigning the promise),
   because the work would otherwise be silently dropped.
 
-`Async.all` starts the provided awaitable operations concurrently and returns
-their results in input order. `await` is valid only inside an `async`
+`Async.all` resolves the values in the supplied array and returns the results
+in input order; async work is already eager in the Rust VM, so this does not
+start parallel work. `await` is valid only inside an `async`
 function. The built-in `sleep(milliseconds)` returns an asynchronous
 operation that waits for the specified non-negative number of milliseconds
 (inf/NaN durations are rejected). Its API is:
@@ -2192,18 +2203,19 @@ operation that waits for the specified non-negative number of milliseconds
 | `all` | `all(operations)` | Accepts one array of values/awaitables; waits for every awaitable and returns results in input order. |
 | `sleep` | `sleep(milliseconds)` | Waits asynchronously for the specified non-negative finite integer/float duration. |
 
-An `async main` is awaited by the interpreter. Async function bodies execute on
-Python worker threads because the current language interpreter evaluates
-statements synchronously; each `await` suspends that body while the awaited
-operation runs. This provides overlapping I/O-style work for awaitable
-operations. The *type-level* model is TypeScript's `Promise<T>`, but
-scheduling is not a microtask queue: CPU-heavy X code is not made faster by
-`async`.
+An `async main` is awaited by the interpreter. The Rust VM evaluates
+statements synchronously, so an async body runs eagerly and `await` is
+identity; `Async.delay` sleeps the current thread. The *type-level* model is
+TypeScript's `Promise<T>`, but there is no microtask queue and CPU-heavy X code
+is not made faster by `async`.
 
-### OS threads
+### Worker threads
 
-Use `System.concurrent.Thread` to start an X function on a real operating
-system thread:
+The Rust VM is single-threaded: `Thread.start` runs the function immediately
+and stores its result or failure for `join`; `async` functions likewise run
+eagerly and `await` is identity. This preserves the program-visible worker
+API without OS-level parallelism. Use `System.concurrent.Thread` to start an
+X function on a worker handle:
 
 ```x
 import System.concurrent.Thread
@@ -2218,19 +2230,20 @@ function main() {
 }
 ```
 
-- `Thread.start(function, arguments?)` starts the function immediately. The
+- `Thread.start(function, arguments?)` runs the function immediately. The
   optional second argument is an array; when omitted, the function receives no
   arguments.
-- `worker.join()` waits until completion and returns the function result.
-  `worker.join(timeoutSeconds)` waits at most that long and returns `null` if
-  the worker is still running.
-- `worker.isAlive()` reports whether the worker is currently running.
-- A worker failure is reported when `join` is called after it has completed.
+- `worker.join()` returns the stored function result.
+  `worker.join(timeoutSeconds)` validates the timeout and returns the same
+  result because the worker has already completed.
+- `worker.isAlive()` is always `false` after `start` in this single-threaded
+  implementation.
+- A worker failure is reported when `join` is called.
 
 ### Locks
 
-`System.concurrent.Lock` is a re-entrant mutual-exclusion lock for
-coordinating shared mutable state between OS threads:
+`System.concurrent.Lock` is a re-entrant lock handle for coordinating
+logical workers (which currently run one at a time):
 
 ```x
 import System.concurrent.Thread
@@ -2260,10 +2273,10 @@ function main() {
 
 | Method | Signature | Behavior |
 | --- | --- | --- |
-| `lock` | `lock()` | Blocks until the lock is acquired. Re-entrant: the same thread may lock repeatedly and must unlock the same number of times. |
-| `tryLock` | `tryLock()` / `tryLock(milliseconds)` | Non-blocking. With no argument, returns `true` if the lock was acquired immediately. With a non-negative finite timeout in milliseconds, waits at most that long and returns `false` if it expires. |
-| `unlock` | `unlock()` | Releases one acquisition. Unlocking from a thread that does not hold the lock raises a friendly error (not a Python traceback). |
-| `isLocked` | `isLocked()` | `true` while any thread holds the lock. |
+| `lock` | `lock()` | Acquires the lock and increments the holder count. Re-entrant: each successful lock needs one matching unlock. |
+| `tryLock` | `tryLock()` / `tryLock(milliseconds)` | Validates the optional non-negative finite timeout, acquires the lock, and returns `true`. There is no contention in the single-threaded VM, so it always succeeds. |
+| `unlock` | `unlock()` | Releases one acquisition. Unlocking when the holder count is zero raises a friendly error (not a host traceback). |
+| `isLocked` | `isLocked()` | `true` while the holder count is greater than zero. |
 
 - Creating a lock needs no import beyond the qualified path —
   `System.concurrent.Lock()` works anywhere (import `System.concurrent.Lock`
@@ -2272,11 +2285,10 @@ function main() {
 - Durations are validated: `tryLock(inf)`/`tryLock(NaN)` report
   `Lock.tryLock duration must be a finite number of milliseconds`.
 
-X threads share the same interpreter and object values. `Lock` protects the
-sections you annotate with it; collections are still not thread-safe
-internally, so guard every read-modify-write of shared state. Prefer
-returning results and collecting them through `join` where a lock is not
-needed.
+Worker handles share the same interpreter and object values. Because workers
+currently run one at a time, `Lock` mainly preserves the reference API and its
+balanced `unlock` checks; it does not add protection for future parallel
+execution. Collections have no separate thread-safe wrappers.
 
 ## Function arguments
 
@@ -3080,12 +3092,12 @@ declarations stay private to their file at runtime — the type checker's
 per-file visibility and the runtime scope now agree. Programs built by hand
 (the REPL) keep the single flat scope.
 
-The synchronous evaluator is the common execution engine. Async X functions
-produce Python awaitables; the runtime uses `asyncio` for delays and
-`Async.all`, and dispatches their synchronous statement execution through
-Python's worker-thread executor. `Thread.start` instead creates a dedicated
-`threading.Thread` handle. Both concurrency APIs are prototype runtime
-facilities, not a static concurrency or memory-safety model.
+The Rust VM is single-threaded. Async functions compile like ordinary
+functions, `await` is identity, `Async.delay` sleeps the current thread, and
+`Thread.start` runs the worker eagerly and stores its outcome for `join`.
+`Lock` tracks holders so `isLocked` and unbalanced `unlock` still behave like
+the reference. This is observable compatibility, not a parallelism or
+memory-safety model.
 
 ## Documentation site and browser playground
 
@@ -3370,9 +3382,10 @@ remaining implementation goals and documented constraints:
   declare the map as a [map interface](#map-interfaces)
   (`interface Participants { integer key { ... } }`) or as an alias over the
   builtin: `type Participants = object<integer, IParticipant>`
-- [ ] Atomics, thread-safe collection wrappers, and task cancellation —
-  `System.concurrent.Lock` and `Promise<T>` async exist; there are no
-  lock-free primitives or `AbortController`-style cancellation yet
+- [ ] True parallel threads, atomics, thread-safe collection wrappers, and
+  task cancellation — `Thread.start`, `Lock`, and `Promise<T>` async exist,
+  but workers run serially and there are no lock-free primitives or
+  `AbortController`-style cancellation yet
 - [ ] A broader standard library beyond the built-ins documented here
 
 ### Collections (see full list in [Collections Implementation Status](#collections-implementation-status))
@@ -3464,9 +3477,9 @@ process diagrams, request flow, feature parity, and the migration map.
 
 Editor diagnostics come from the same `Lexer` → `Parser` → `compiler::compile`
 pipeline behind `x check`, with error recovery so one bad line does not hide
-the rest of the file; the strict type checker
-(`strict_typing::check`) joins in when `xlang.enableTypeChecking` and
-`xlang.strictTyping` are both enabled. Diagnostics and references are
+the rest of the file. The nearest `x.toml` supplies `type_checker` and
+`strict_typing`, and explicit `xlang.enableTypeChecking` /
+`xlang.strictTyping` settings override it. Diagnostics and references are
 single-file; go-to-definition and member completion follow direct imports,
 and exported names from sibling modules are offered with auto-import edits.
 
@@ -3492,8 +3505,8 @@ cd vscode-xlang
 npm run bundle-server          # copies target/release/xlsp -> server/xlsp
 npm run compile
 npx --yes @vscode/vsce package --allow-missing-repository --skip-license \
-    -o /tmp/opencode/xlang-0.1.6.vsix
-code --install-extension /tmp/opencode/xlang-0.1.6.vsix --force
+    -o /tmp/opencode/xlang-0.1.7.vsix
+code --install-extension /tmp/opencode/xlang-0.1.7.vsix --force
 ```
 
 The packaged `.vsix` embeds the platform-specific `xlsp`, so a fresh install
@@ -3508,8 +3521,8 @@ Extension Development Host against the source tree.
 
 See **[`vscode-xlang/README.md`](./vscode-xlang/README.md)** for the full
 report: architecture, how the grammar and the server fit together, how to
-rebuild them, and the current limitations (single-file analysis, no
-`x.toml` discovery, no code actions, word-based Find All References).
+rebuild them, and the current limitations (single-file analysis, no cross-file
+imports in diagnostics, word-based Find All References).
 
 **[`INTROSPECTION.md`](./INTROSPECTION.md)** documents the proposed next step:
 the interpreter, the typechecker and the LSP each carry their own handwritten

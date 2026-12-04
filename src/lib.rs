@@ -21,6 +21,7 @@ pub mod formatter;
 pub mod lexer;
 pub mod lsp;
 pub mod parser;
+pub mod repl;
 pub mod runtime;
 pub mod strict_typing;
 pub mod type_checker;

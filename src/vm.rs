@@ -21,10 +21,11 @@ use crate::diagnostics::{Diagnostic, Position, Span};
 use crate::runtime::{
     ArrayMethodBinding, ArrayMethodKind, ClassValue, Closure, CollectionMethodBinding, EnumDef,
     EnumMemberValue, ExceptionValue, FieldBinding, InstanceValue, IteratorState, Location,
-    MethodBinding, NamespaceValue, Native, NativeHost, ObjectKey, ObjectMap, OverloadGroup,
-    SuperValue, Value, XError, add, add_compound, compare, contains, div, div_compound, is_truthy,
-    loose_equal, mul, mul_compound, negate, plus, rem, spread_values, strict_equal, stringify, sub,
-    sub_compound, type_of, value_type_name, values_equal,
+    LockHandle, LockMethod, MethodBinding, NamespaceValue, Native, NativeHost, ObjectKey,
+    ObjectMap, OverloadGroup, SuperValue, ThreadHandle, ThreadMethod, ThreadOutcome, Value, XError,
+    add, add_compound, compare, contains, div, div_compound, is_truthy, loose_equal, mul,
+    mul_compound, negate, plus, rem, spread_values, strict_equal, stringify, sub, sub_compound,
+    type_of, value_type_name, values_equal,
 };
 
 /// Nested-call ceiling; exceeding it raises the reference's recursion error.
@@ -150,6 +151,46 @@ impl<'a> Vm<'a> {
     /// Name recorded in runtime-error locations (`main.x`, …).
     pub fn set_source_name(&mut self, source_name: impl Into<String>) {
         self.source_name = Some(source_name.into());
+    }
+
+    /// Skip the synthetic `AutoMain` tail instruction. The REPL compiles one
+    /// entry at a time and must not auto-call a `main` declared in it.
+    pub fn skip_auto_main(&mut self) {
+        self.main_called = true;
+    }
+
+    /// Seed a fresh VM with the globals retained by a REPL session.
+    pub fn load_session_globals(
+        &mut self,
+        globals: std::collections::HashMap<String, Value>,
+        const_globals: std::collections::HashSet<String>,
+    ) {
+        self.globals = globals;
+        self.const_globals = const_globals;
+    }
+
+    /// Take the retained globals back out after a REPL entry finishes.
+    pub fn take_session_globals(
+        &mut self,
+    ) -> (
+        std::collections::HashMap<String, Value>,
+        std::collections::HashSet<String>,
+    ) {
+        (
+            std::mem::take(&mut self.globals),
+            std::mem::take(&mut self.const_globals),
+        )
+    }
+
+    /// Forget one session binding so the REPL can declare it again.
+    pub fn forget_session_global(&mut self, name: &str) {
+        self.globals.remove(name);
+        self.const_globals.remove(name);
+    }
+
+    /// One retained global, if the session still has it.
+    pub fn session_global(&self, name: &str) -> Option<&Value> {
+        self.globals.get(name)
     }
 
     /// Install the builtin layer (print, range, exceptions, Object, …).
@@ -1028,9 +1069,7 @@ impl<'a> Vm<'a> {
             match frame.declared.get(index) {
                 Some(declared) => *declared,
                 None => {
-                    return Err(self.fail_raw(XError::runtime(format!(
-                        "invalid slot {slot}"
-                    ))));
+                    return Err(self.fail_raw(XError::runtime(format!("invalid slot {slot}"))));
                 }
             }
         };
@@ -1192,6 +1231,21 @@ impl<'a> Vm<'a> {
                     self.stack.push(result);
                     return Ok(());
                 }
+                if let Some((handle, method)) = native.thread_method.clone() {
+                    let result = self.thread_method_call(&handle, method, &args)?;
+                    self.stack.push(result);
+                    return Ok(());
+                }
+                if native.thread_start {
+                    let result = self.start_thread(args)?;
+                    self.stack.push(result);
+                    return Ok(());
+                }
+                if let Some((handle, method)) = native.lock_method.clone() {
+                    let result = self.lock_method_call(&handle, method, &args)?;
+                    self.stack.push(result);
+                    return Ok(());
+                }
                 let result =
                     (native.func)(self.host, args).map_err(|error| self.fail_raw(error))?;
                 self.stack.push(result);
@@ -1343,6 +1397,145 @@ impl<'a> Vm<'a> {
         Ok(self.stack.pop().unwrap_or(Value::Null))
     }
 
+    fn lock_method_call(
+        &mut self,
+        handle: &LockHandle,
+        method: LockMethod,
+        args: &[Value],
+    ) -> Result<Value, Unwind> {
+        match method {
+            LockMethod::Lock => {
+                if !args.is_empty() {
+                    return Err(self.fail_raw(XError::runtime("Lock.lock takes no arguments")));
+                }
+                *handle.holders.borrow_mut() += 1;
+                Ok(Value::Null)
+            }
+            LockMethod::TryLock => {
+                if args.len() > 1 {
+                    return Err(self.fail_raw(XError::runtime(
+                        "Lock.tryLock expects no arguments or one timeout in milliseconds",
+                    )));
+                }
+                if let Some(timeout) = args.first() {
+                    let numeric = timeout.as_numeric().ok_or_else(|| {
+                        self.fail_raw(XError::runtime(
+                            "Lock.tryLock duration must be a number of milliseconds",
+                        ))
+                    })?;
+                    let value = numeric.to_f64();
+                    if !value.is_finite() {
+                        return Err(self.fail_raw(XError::runtime(
+                            "Lock.tryLock duration must be a finite number of milliseconds",
+                        )));
+                    }
+                    if value < 0.0 {
+                        return Err(self.fail_raw(XError::runtime(
+                            "Lock.tryLock duration cannot be negative",
+                        )));
+                    }
+                }
+                *handle.holders.borrow_mut() += 1;
+                Ok(Value::Bool(true))
+            }
+            LockMethod::Unlock => {
+                if !args.is_empty() {
+                    return Err(self.fail_raw(XError::runtime("Lock.unlock takes no arguments")));
+                }
+                let mut holders = handle.holders.borrow_mut();
+                if *holders == 0 {
+                    return Err(self.fail_raw(XError::runtime(
+                        "Lock.unlock called on a lock this thread does not hold — \
+                         each lock()/tryLock() success must be matched by exactly \
+                         one unlock() by the same thread",
+                    )));
+                }
+                *holders -= 1;
+                Ok(Value::Null)
+            }
+            LockMethod::IsLocked => {
+                if !args.is_empty() {
+                    return Err(self.fail_raw(XError::runtime("Lock.isLocked takes no arguments")));
+                }
+                Ok(Value::Bool(*handle.holders.borrow() > 0))
+            }
+        }
+    }
+
+    /// `Thread.start(fn, args?)`. Worker bodies run eagerly (the VM is
+    /// single-threaded); the handle keeps the value or failure so `join()`
+    /// has the reference's observable behaviour.
+    fn start_thread(&mut self, args: Vec<Value>) -> Result<Value, Unwind> {
+        let (function, thread_args) = match args.as_slice() {
+            [function] => (function.clone(), Vec::new()),
+            [function, Value::Array(items)] => (function.clone(), items.borrow().clone()),
+            [_, _] => {
+                return Err(
+                    self.fail_raw(XError::runtime("Thread.start arguments must be an array"))
+                );
+            }
+            _ => {
+                return Err(self.fail_raw(XError::runtime(
+                    "Thread.start expects a function and optional argument array",
+                )));
+            }
+        };
+        if !matches!(function, Value::Function(_) | Value::Overloaded(_)) {
+            return Err(self.fail_raw(XError::runtime("Thread.start expects an X function")));
+        }
+        let outcome = match self.call_callback(function, thread_args, "Thread.start") {
+            Ok(value) => ThreadOutcome::Value(value),
+            Err(Unwind::Fail(error)) => ThreadOutcome::Failed(error),
+            Err(Unwind::Throw { value, location }) => ThreadOutcome::Thrown(value, location),
+        };
+        Ok(Value::ThreadHandle(Rc::new(ThreadHandle { outcome })))
+    }
+
+    fn thread_method_call(
+        &mut self,
+        handle: &ThreadHandle,
+        method: ThreadMethod,
+        args: &[Value],
+    ) -> Result<Value, Unwind> {
+        match method {
+            ThreadMethod::IsAlive => {
+                if !args.is_empty() {
+                    return Err(
+                        self.fail_raw(XError::runtime("ThreadHandle.isAlive expects no arguments"))
+                    );
+                }
+                Ok(Value::Bool(false))
+            }
+            ThreadMethod::Join => {
+                if args.len() > 1 {
+                    return Err(self.fail_raw(XError::runtime(
+                        "ThreadHandle.join accepts at most one timeout",
+                    )));
+                }
+                if let Some(timeout) = args.first() {
+                    let numeric = timeout.as_numeric().ok_or_else(|| {
+                        self.fail_raw(XError::runtime(
+                            "ThreadHandle.join timeout must be a number of seconds",
+                        ))
+                    })?;
+                    if !numeric.to_f64().is_finite() || numeric.to_f64() < 0.0 {
+                        return Err(self.fail_raw(XError::runtime(
+                            "ThreadHandle.join timeout cannot be negative",
+                        )));
+                    }
+                }
+                match &handle.outcome {
+                    ThreadOutcome::Value(value) => Ok(value.clone()),
+                    ThreadOutcome::Failed(error) => Err(Unwind::Fail(error.clone())),
+                    ThreadOutcome::Thrown(value, location) => Err(Unwind::Throw {
+                        value: value.clone(),
+                        location: location.clone(),
+                    }),
+                }
+            }
+        }
+    }
+
     /// Invoke a callback the way the reference's `_call_callback` does:
     /// offer a closure only the arguments it declares, shrink overload
     /// groups to a count some candidate accepts, and pass natives every
@@ -1392,9 +1585,7 @@ impl<'a> Vm<'a> {
                 }
                 (native.func)(self.host, args).map_err(|error| self.fail_raw(error))
             }
-            _ => Err(self.fail(XError::runtime(format!(
-                "{context} must be a function"
-            )))),
+            _ => Err(self.fail(XError::runtime(format!("{context} must be a function")))),
         }
     }
 
@@ -1413,9 +1604,7 @@ impl<'a> Vm<'a> {
         match kind {
             ArrayMethodKind::Map => {
                 if args.len() != 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.map expects a callback function",
-                    )));
+                    return Err(self.fail(XError::runtime("Array.map expects a callback function")));
                 }
                 let mapper = require_callback(&args[0], "Array.map callback must be a function")?;
                 let values = items.borrow().clone();
@@ -1432,9 +1621,9 @@ impl<'a> Vm<'a> {
             }
             ArrayMethodKind::Filter => {
                 if args.len() != 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.filter expects a callback function",
-                    )));
+                    return Err(
+                        self.fail(XError::runtime("Array.filter expects a callback function"))
+                    );
                 }
                 let predicate =
                     require_callback(&args[0], "Array.filter callback must be a function")?;
@@ -1481,9 +1670,9 @@ impl<'a> Vm<'a> {
             }
             ArrayMethodKind::ForEach => {
                 if args.len() != 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.forEach expects a callback function",
-                    )));
+                    return Err(
+                        self.fail(XError::runtime("Array.forEach expects a callback function"))
+                    );
                 }
                 let visitor =
                     require_callback(&args[0], "Array.forEach callback must be a function")?;
@@ -1499,11 +1688,12 @@ impl<'a> Vm<'a> {
             }
             ArrayMethodKind::Find => {
                 if args.len() != 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.find expects a callback function",
-                    )));
+                    return Err(
+                        self.fail(XError::runtime("Array.find expects a callback function"))
+                    );
                 }
-                let predicate = require_callback(&args[0], "Array.find callback must be a function")?;
+                let predicate =
+                    require_callback(&args[0], "Array.find callback must be a function")?;
                 let values = items.borrow().clone();
                 for (index, value) in values.into_iter().enumerate() {
                     let matched = self.call_callback(
@@ -1519,11 +1709,12 @@ impl<'a> Vm<'a> {
             }
             ArrayMethodKind::Some => {
                 if args.len() != 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.some expects a callback function",
-                    )));
+                    return Err(
+                        self.fail(XError::runtime("Array.some expects a callback function"))
+                    );
                 }
-                let predicate = require_callback(&args[0], "Array.some callback must be a function")?;
+                let predicate =
+                    require_callback(&args[0], "Array.some callback must be a function")?;
                 let values = items.borrow().clone();
                 for (index, value) in values.into_iter().enumerate() {
                     let matched = self.call_callback(
@@ -1539,11 +1730,12 @@ impl<'a> Vm<'a> {
             }
             ArrayMethodKind::Every => {
                 if args.len() != 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.every expects a callback function",
-                    )));
+                    return Err(
+                        self.fail(XError::runtime("Array.every expects a callback function"))
+                    );
                 }
-                let predicate = require_callback(&args[0], "Array.every callback must be a function")?;
+                let predicate =
+                    require_callback(&args[0], "Array.every callback must be a function")?;
                 let values = items.borrow().clone();
                 for (index, value) in values.into_iter().enumerate() {
                     let matched = self.call_callback(
@@ -1559,15 +1751,13 @@ impl<'a> Vm<'a> {
             }
             ArrayMethodKind::Sort => {
                 if args.len() > 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.sort accepts at most one callback",
-                    )));
+                    return Err(
+                        self.fail(XError::runtime("Array.sort accepts at most one callback"))
+                    );
                 }
                 if let Some(comparator) = args.first() {
-                    let comparator = require_callback(
-                        comparator,
-                        "Array.sort callback must be a function",
-                    )?;
+                    let comparator =
+                        require_callback(comparator, "Array.sort callback must be a function")?;
                     let mut values = items.borrow().clone();
                     let mut sort_error: Option<Unwind> = None;
                     values.sort_by(|left, right| {
@@ -1627,9 +1817,7 @@ impl<'a> Vm<'a> {
         let method = method.as_ref();
         let data = instance.data.borrow().clone();
         match (kind, method) {
-            (x_collections::CollectionKind::HashMap, "filter") => {
-                self.hashmap_filter(&data, args)
-            }
+            (x_collections::CollectionKind::HashMap, "filter") => self.hashmap_filter(&data, args),
             (x_collections::CollectionKind::HashMap, "map") => self.hashmap_map(&data, args),
             (x_collections::CollectionKind::HashMap, "reduce") => self.hashmap_reduce(&data, args),
             (x_collections::CollectionKind::HashMap, "computeIfAbsent") => {
@@ -1656,8 +1844,9 @@ impl<'a> Vm<'a> {
     /// callback is truthy; callback failures skip the entry (the
     /// reference's bare `except Exception`).
     fn hashmap_filter(&mut self, data: &Value, args: &[Value]) -> Result<Value, Unwind> {
-        let map = x_collections::map_data(data)
-            .ok_or_else(|| self.fail(XError::runtime("HashMap.filter expects a HashMap instance")))?;
+        let map = x_collections::map_data(data).ok_or_else(|| {
+            self.fail(XError::runtime("HashMap.filter expects a HashMap instance"))
+        })?;
         if args.len() != 1 {
             return Err(self.fail(XError::runtime(
                 "HashMap.filter expects a predicate function",
@@ -1677,9 +1866,7 @@ impl<'a> Vm<'a> {
         let mut result = ObjectMap::new();
         for (key, value) in entries {
             let pair = Value::array(vec![x_collections::key_to_value(&key), value.clone()]);
-            if let Ok(kept) =
-                self.call_callback(predicate.clone(), vec![pair], "HashMap.filter")
-            {
+            if let Ok(kept) = self.call_callback(predicate.clone(), vec![pair], "HashMap.filter") {
                 if is_truthy(&kept) {
                     result.set(key, value);
                 }
@@ -1697,15 +1884,11 @@ impl<'a> Vm<'a> {
         let map = x_collections::map_data(data)
             .ok_or_else(|| self.fail(XError::runtime("HashMap.map expects a HashMap instance")))?;
         if args.len() != 1 {
-            return Err(self.fail(XError::runtime(
-                "HashMap.map expects a mapper function",
-            )));
+            return Err(self.fail(XError::runtime("HashMap.map expects a mapper function")));
         }
         let mapper = args[0].clone();
         if !x_collections::is_callable(&mapper) {
-            return Err(self.fail(XError::runtime(
-                "HashMap.map mapper must be a function",
-            )));
+            return Err(self.fail(XError::runtime("HashMap.map mapper must be a function")));
         }
         let entries: Vec<(ObjectKey, Value)> = map
             .borrow()
@@ -1719,8 +1902,7 @@ impl<'a> Vm<'a> {
                 if let Value::Array(mapped) = mapped {
                     let mapped = mapped.borrow();
                     if mapped.len() == 2 {
-                        let entry_key =
-                            ObjectKey::Str(Rc::from(x_collections::py_str(&mapped[0])));
+                        let entry_key = ObjectKey::Str(Rc::from(x_collections::py_str(&mapped[0])));
                         result.set(entry_key, mapped[1].clone());
                     }
                 }
@@ -1735,8 +1917,9 @@ impl<'a> Vm<'a> {
     /// `HashMap.reduce(initial, fn)` — folds `[key, value]` pairs; a
     /// failing callback leaves the accumulator untouched.
     fn hashmap_reduce(&mut self, data: &Value, args: &[Value]) -> Result<Value, Unwind> {
-        let map = x_collections::map_data(data)
-            .ok_or_else(|| self.fail(XError::runtime("HashMap.reduce expects a HashMap instance")))?;
+        let map = x_collections::map_data(data).ok_or_else(|| {
+            self.fail(XError::runtime("HashMap.reduce expects a HashMap instance"))
+        })?;
         if args.len() != 2 {
             return Err(self.fail(XError::runtime(
                 "HashMap.reduce expects an initial value and reducer function",
@@ -1744,9 +1927,7 @@ impl<'a> Vm<'a> {
         }
         let reducer = args[1].clone();
         if !x_collections::is_callable(&reducer) {
-            return Err(self.fail(XError::runtime(
-                "HashMap.reduce reducer must be a function",
-            )));
+            return Err(self.fail(XError::runtime("HashMap.reduce reducer must be a function")));
         }
         let entries: Vec<(ObjectKey, Value)> = map
             .borrow()
@@ -1756,9 +1937,11 @@ impl<'a> Vm<'a> {
         let mut accumulator = args[0].clone();
         for (key, value) in entries {
             let pair = Value::array(vec![x_collections::key_to_value(&key), value]);
-            if let Ok(next) =
-                self.call_callback(reducer.clone(), vec![accumulator.clone(), pair], "HashMap.reduce")
-            {
+            if let Ok(next) = self.call_callback(
+                reducer.clone(),
+                vec![accumulator.clone(), pair],
+                "HashMap.reduce",
+            ) {
                 accumulator = next;
             }
         }
@@ -1798,7 +1981,11 @@ impl<'a> Vm<'a> {
 
     /// `HashMap.computeIfPresent(key, fn)` — remaps an existing key; a
     /// `null` result deletes it, a failing callback keeps the old value.
-    fn hashmap_compute_if_present(&mut self, data: &Value, args: &[Value]) -> Result<Value, Unwind> {
+    fn hashmap_compute_if_present(
+        &mut self,
+        data: &Value,
+        args: &[Value],
+    ) -> Result<Value, Unwind> {
         let map = x_collections::map_data(data).ok_or_else(|| {
             self.fail(XError::runtime(
                 "HashMap.computeIfPresent expects a HashMap instance",
@@ -1855,11 +2042,8 @@ impl<'a> Vm<'a> {
         let values = items.borrow().clone();
         let mut groups = ObjectMap::new();
         for item in values {
-            let key = self.call_callback(
-                key_fn.clone(),
-                vec![item.clone()],
-                "LinkedList.groupBy",
-            )?;
+            let key =
+                self.call_callback(key_fn.clone(), vec![item.clone()], "LinkedList.groupBy")?;
             let key = ObjectKey::Str(Rc::from(x_collections::py_str(&key)));
             match groups.get(&key) {
                 Some(Value::Array(bucket)) => bucket.borrow_mut().push(item),
@@ -1896,8 +2080,11 @@ impl<'a> Vm<'a> {
         let mut truthy = Vec::new();
         let mut falsy = Vec::new();
         for item in values {
-            let matched =
-                self.call_callback(predicate.clone(), vec![item.clone()], "LinkedList.partition")?;
+            let matched = self.call_callback(
+                predicate.clone(),
+                vec![item.clone()],
+                "LinkedList.partition",
+            )?;
             if is_truthy(&matched) {
                 truthy.push(item);
             } else {
@@ -1977,9 +2164,7 @@ impl<'a> Vm<'a> {
                 expects_none(self, "PriorityQueue.dequeue expects no extra arguments")?;
                 let mut items = heap.borrow().clone();
                 if items.is_empty() {
-                    return Err(self.fail(XError::runtime(
-                        "PriorityQueue.dequeue: queue is empty",
-                    )));
+                    return Err(self.fail(XError::runtime("PriorityQueue.dequeue: queue is empty")));
                 }
                 let top = if items.len() == 1 {
                     items.pop().expect("non-empty heap")
@@ -2085,10 +2270,9 @@ impl<'a> Vm<'a> {
                 // `(result or 0) < 0` — falsy comparators compare equal.
                 other if !is_truthy(&other) => Ordering::Equal,
                 _ => {
-                    return Err(self.fail(XError::typed(
-                        "Invalid operands for '<'",
-                        "TypeException",
-                    )));
+                    return Err(
+                        self.fail(XError::typed("Invalid operands for '<'", "TypeException"))
+                    );
                 }
             });
         }
@@ -2182,6 +2366,21 @@ impl<'a> Vm<'a> {
                 }
                 if let Some(binding) = native.collection_method.clone() {
                     let result = self.collection_method_call(binding, &args)?;
+                    self.stack.push(result);
+                    return Ok(());
+                }
+                if let Some((handle, method)) = native.thread_method.clone() {
+                    let result = self.thread_method_call(&handle, method, &args)?;
+                    self.stack.push(result);
+                    return Ok(());
+                }
+                if native.thread_start {
+                    let result = self.start_thread(args)?;
+                    self.stack.push(result);
+                    return Ok(());
+                }
+                if let Some((handle, method)) = native.lock_method.clone() {
+                    let result = self.lock_method_call(&handle, method, &args)?;
                     self.stack.push(result);
                     return Ok(());
                 }
@@ -2875,6 +3074,38 @@ impl<'a> Vm<'a> {
                 }
                 Ok(wrap_overloads(name, visible))
             }
+            Value::LockHandle(handle) => {
+                let method = match name {
+                    "lock" => LockMethod::Lock,
+                    "tryLock" => LockMethod::TryLock,
+                    "unlock" => LockMethod::Unlock,
+                    "isLocked" => LockMethod::IsLocked,
+                    _ => {
+                        return Err(XError::runtime(format!("Lock has no member '{name}'")));
+                    }
+                };
+                let mut native = Native::new(format!("Lock.{name}"), |_, _| {
+                    Err(XError::runtime("Lock method called outside the VM"))
+                });
+                native.lock_method = Some((Rc::clone(handle), method));
+                Ok(Value::Native(Rc::new(native)))
+            }
+            Value::ThreadHandle(handle) => {
+                let method = match name {
+                    "join" => ThreadMethod::Join,
+                    "isAlive" => ThreadMethod::IsAlive,
+                    _ => {
+                        return Err(XError::runtime(format!(
+                            "ThreadHandle has no member '{name}'"
+                        )));
+                    }
+                };
+                let mut native = Native::new(format!("ThreadHandle.{name}"), |_, _| {
+                    Err(XError::runtime("ThreadHandle method called outside the VM"))
+                });
+                native.thread_method = Some((Rc::clone(handle), method));
+                Ok(Value::Native(Rc::new(native)))
+            }
             Value::Namespace(namespace) => {
                 let key = ObjectKey::Str(Rc::from(name));
                 let entries = namespace.entries.borrow();
@@ -2916,9 +3147,8 @@ impl<'a> Vm<'a> {
                 }
                 "indexOf" | "contains" | "reverse" | "slice" | "concat" | "join" | "first"
                 | "last" | "isEmpty" | "clear" | "push" | "pop" => {
-                    bound_array_pure_method(items, name).ok_or_else(|| {
-                        XError::runtime(format!("Value has no member '{name}'"))
-                    })
+                    bound_array_pure_method(items, name)
+                        .ok_or_else(|| XError::runtime(format!("Value has no member '{name}'")))
                 }
                 _ => Err(XError::runtime(format!("Value has no member '{name}'"))),
             },
@@ -2932,9 +3162,7 @@ impl<'a> Vm<'a> {
                         match &*data {
                             Value::Array(items) => Rc::clone(items),
                             _ => {
-                                return Err(XError::runtime(
-                                    "LinkedList data is not an array",
-                                ));
+                                return Err(XError::runtime("LinkedList data is not an array"));
                             }
                         }
                     };
@@ -2965,9 +3193,8 @@ impl<'a> Vm<'a> {
                     ))),
                 }
             }
-            Value::Str(text) => string_member(text, name).ok_or_else(|| {
-                XError::runtime(format!("Value has no member '{name}'"))
-            }),
+            Value::Str(text) => string_member(text, name)
+                .ok_or_else(|| XError::runtime(format!("Value has no member '{name}'"))),
             Value::Int(_) | Value::Float(_) | Value::Bool(_) => match name {
                 "toString" => {
                     let captured = target.clone();
@@ -3213,13 +3440,14 @@ impl<'a> Vm<'a> {
                 let offset = integer_index(index)?;
                 match normalize_offset(offset, length) {
                     Some(offset) => {
-                        let value =
-                            items.borrow().get(offset).cloned().unwrap_or(Value::Null);
+                        let value = items.borrow().get(offset).cloned().unwrap_or(Value::Null);
                         Ok(value)
                     }
                     None if optional => Ok(Value::Undefined),
                     None => Err(XError::typed(
-                        format!("Cannot access index {offset}: out of range for array of length {length}"),
+                        format!(
+                            "Cannot access index {offset}: out of range for array of length {length}"
+                        ),
                         "IndexOutOfBoundsException",
                     )),
                 }
@@ -4868,9 +5096,10 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
         }),
         "indexOf" => method("indexOf", |text, args| {
             let part = string_arg("indexOf", &args, 0)?;
-            Ok(Value::Int(text.find(part).map_or(-1, |i| {
-                text[..i].chars().count() as i64
-            })))
+            Ok(Value::Int(
+                text.find(part)
+                    .map_or(-1, |i| text[..i].chars().count() as i64),
+            ))
         }),
         "lastIndexOf" => method("lastIndexOf", |text, args| {
             if args.len() > 2 {
@@ -4888,9 +5117,11 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
             } else {
                 text.to_string()
             };
-            Ok(Value::Int(haystack.rfind(part).map_or(-1, |i| {
-                haystack[..i].chars().count() as i64
-            })))
+            Ok(Value::Int(
+                haystack
+                    .rfind(part)
+                    .map_or(-1, |i| haystack[..i].chars().count() as i64),
+            ))
         }),
         "replace" => method("replace", |text, args| {
             let old = string_arg("replace", &args, 0)?;
@@ -4923,18 +5154,15 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
         "charAt" => method("charAt", |text, args| {
             let index = int_arg("charAt", &args, 0)?;
             let chars: Vec<char> = text.chars().collect();
-            let resolved = resolve_index(index, chars.len()).ok_or_else(|| {
-                XError::runtime("String.charAt index out of bounds")
-            })?;
+            let resolved = resolve_index(index, chars.len())
+                .ok_or_else(|| XError::runtime("String.charAt index out of bounds"))?;
             Ok(Value::string(chars[resolved].to_string()))
         }),
         "codePointAt" => method("codePointAt", |text, args| {
             let index = int_arg("codePointAt", &args, 0)?;
             let chars: Vec<char> = text.chars().collect();
             if index < 0 || index as usize >= chars.len() {
-                return Err(XError::runtime(
-                    "String.codePointAt index out of bounds",
-                ));
+                return Err(XError::runtime("String.codePointAt index out of bounds"));
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             Ok(Value::Int(chars[index as usize] as i64))
@@ -4954,7 +5182,11 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
             // JS semantics: negatives clamp to 0, bounds swap if inverted.
             let start = start.max(0) as usize;
             let end = end.max(0) as usize;
-            let (lo, hi) = if start > end { (end, start) } else { (start, end) };
+            let (lo, hi) = if start > end {
+                (end, start)
+            } else {
+                (start, end)
+            };
             let lo = lo.min(chars.len());
             let hi = hi.min(chars.len());
             Ok(Value::string(chars[lo..hi].iter().collect::<String>()))
@@ -4969,13 +5201,23 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
             let len = chars.len() as i64;
             let start = int_or_default("slice", &args, 0, 0)?;
             let end = int_or_default("slice", &args, 1, len)?;
-            let start = if start < 0 { (len + start).max(0) } else { start.min(len) };
-            let end = if end < 0 { (len + end).max(0) } else { end.min(len) };
+            let start = if start < 0 {
+                (len + start).max(0)
+            } else {
+                start.min(len)
+            };
+            let end = if end < 0 {
+                (len + end).max(0)
+            } else {
+                end.min(len)
+            };
             if start >= end {
                 return Ok(Value::string(""));
             }
             Ok(Value::string(
-                chars[start as usize..end as usize].iter().collect::<String>(),
+                chars[start as usize..end as usize]
+                    .iter()
+                    .collect::<String>(),
             ))
         }),
         "repeat" => method("repeat", |text, args| {
@@ -5019,9 +5261,7 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
         }),
         "lines" => method("lines", |text, args| {
             expect_arity("lines", &args, 0)?;
-            Ok(Value::array(
-                text.lines().map(Value::string).collect(),
-            ))
+            Ok(Value::array(text.lines().map(Value::string).collect()))
         }),
         "indent" => method("indent", |text, args| {
             let n = int_arg("indent", &args, 0)?;
@@ -5069,12 +5309,7 @@ fn string_arg<'a>(method: &str, args: &'a [Value], index: usize) -> Result<&'a s
     }
 }
 
-fn int_or_default(
-    method: &str,
-    args: &[Value],
-    index: usize,
-    default: i64,
-) -> Result<i64, XError> {
+fn int_or_default(method: &str, args: &[Value], index: usize, default: i64) -> Result<i64, XError> {
     match args.get(index) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Int(value)) => Ok(*value),

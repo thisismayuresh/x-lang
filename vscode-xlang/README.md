@@ -83,8 +83,8 @@ cd vscode-xlang
 npm run bundle-server                    # copies target/release/xlsp -> server/xlsp
 npm run compile
 npx --yes @vscode/vsce package --allow-missing-repository --skip-license \
-    -o /tmp/opencode/xlang-0.1.6.vsix
-code --install-extension /tmp/opencode/xlang-0.1.6.vsix --force
+    -o /tmp/opencode/xlang-0.1.7.vsix
+code --install-extension /tmp/opencode/xlang-0.1.7.vsix --force
 ```
 
 The packaged `.vsix` is **platform-specific** because it embeds `xlsp`.
@@ -117,9 +117,13 @@ compiles and — when enabled — type-checks the buffer, then pushes
 - Lexer and parser errors always show (recovery keeps the rest of the file
   usable).
 - Compiler errors show on clean parses (e.g. accessing a private field).
+- The conservative type checker (`type_checker::check`, the same pass behind
+  `x.toml`'s `type_checker`) runs when `xlang.enableTypeChecking` is on.
 - The strict type checker (`strict_typing::check`, the same walk behind
   `x.toml`'s `strict_typing`) runs when `xlang.enableTypeChecking` **and**
   `xlang.strictTyping` are both on.
+- The nearest `x.toml` supplies the base values; explicit `xlang.*` settings
+  override it. Removing a setting from `settings.json` clears the override.
 
 ### Code Completion (Ctrl+Space)
 - Keywords, built-in types, built-in functions, snippets (static catalog
@@ -184,6 +188,12 @@ Settings (in VS Code settings.json):
 | `xlang.enableTypeChecking` | `true` | Master switch for diagnostics beyond lex/parse/compile | No — pushed live |
 | `xlang.strictTyping` | `false` | Run the strict type checker (requires `enableTypeChecking`) | No — pushed live |
 | `xlang.serverPath` | `""` | Override which `xlsp` binary to run | **Yes** — "Restart X Language Server" |
+
+For each open document the server searches upward for the nearest `x.toml`
+and loads `[features]` using the same defaults as `xrs`. An `xlang.*` setting
+is an explicit override on top of that file; unset (or `null`) means "use the
+project config". This keeps diagnostics aligned with `xrs check` without
+editing `settings.json` for every project.
 
 ## Architecture
 
@@ -323,8 +333,10 @@ literal-brace escape in `read_template_string`.
   `documentSymbol` / `shutdown` / `exit`.
 * **Diagnostics** — on every open/change/save the server re-analyses the
   buffer and pushes `textDocument/publishDiagnostics`. Lex/parse errors always
-  show; compile errors show on a clean parse; the strict type checker runs
-  when both `xlang.enableTypeChecking` and `xlang.strictTyping` are on.
+  show; compile errors show on a clean parse; the conservative type checker
+  runs when `xlang.enableTypeChecking` is on, and the strict walk additionally
+  runs when `xlang.strictTyping` is on. Both resolve their base values from the
+  nearest `x.toml`, with explicit VS Code settings taking precedence.
 * **Positions** — internal spans are 1-based inclusive scalar columns; the
   `LineMap` converts to/from 0-based UTF-16 LSP positions.
 
@@ -355,7 +367,7 @@ start, the error appears there.
 | Colors but no completions/squiggles | `xlsp` not built — run `cargo build --release --bin xlsp`, or set `xlang.serverPath`; see the **X Language** output channel |
 | Warning "…failed to start" | The resolved binary path is wrong or not executable |
 | Ctrl+Click does nothing | The identifier has no declaration in the *same* file — see §13 |
-| Diagnostics differ from `x check` | Editor settings (`strictTyping`) differ from the project's `x.toml` — the server does not read `x.toml`; push the same flags through VS Code settings |
+| Diagnostics differ from `x check` | An explicit `xlang.*` setting overrides the project's `x.toml`; clear the setting or set it to `null`, then reload |
 
 ## 11–12. Historical follow-ups
 
@@ -369,8 +381,6 @@ diagnostics, hover and references remain single-file.)*
 * **Mostly single-file analysis.** Definition and member completion follow
   direct `import` statements (one hop, not transitive); diagnostics, hover and
   references only see the open buffer.
-* **No `x.toml` discovery.** Type-check flags come from VS Code settings
-  (`xlang.*`), not from the project config file.
 * **Narrow code actions.** Quick fixes only handle diagnostics that carry an
   ``add `import …` `` help line; other refactors are not offered.
 * **No scope analysis across functions.** Definition picks from the
@@ -380,5 +390,5 @@ diagnostics, hover and references remain single-file.)*
   spelling in the current document), not symbol-based.
 * **No semantic tokens** — highlighting is 100 % TextMate, so locals and
   parameters are not colored differently from other identifiers.
-* **The packaged `.vsix` does not embed `xlsp`** (platform-specific binary);
-  auto-detection, `xlang.serverPath` or PATH must provide it.
+* **The packaged `.vsix` embeds one platform's `xlsp`**; build/bundle on each
+  target OS or set `xlang.serverPath`.
