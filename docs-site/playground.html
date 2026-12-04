@@ -6,8 +6,8 @@
     <title>X playground</title>
     <link rel="icon" href="data:,">
     <meta name="description" content="Try the X programming language in your browser. Multi-file Monaco editor with format, live output. The compiler and VM run as WebAssembly (Rust).">
-    <link rel="stylesheet" href="styles.css">
-    <link rel="stylesheet" href="playground/playground.css">
+    <link rel="stylesheet" href="styles.css?v=20261204c">
+    <link rel="stylesheet" href="playground/playground.css?v=20261204c">
     <script>
         (function () {
             try {
@@ -25,7 +25,7 @@
 </head>
 <body class="playground-body">
 
-<header class="topbar">
+<header class="topbar playground-topbar">
     <a class="topbar-title" href="./">X <span class="version">playground</span></a>
     <div class="playground-toolbar">
         <label class="run-hint" for="examples">Example</label>
@@ -34,10 +34,16 @@
         </select>
         <button class="run-btn" id="run" type="button" disabled>Run</button>
         <button class="theme-toggle" id="format" type="button" title="Format the active file (canonical X style)">Format</button>
+        <button class="theme-toggle" id="config-toggle" type="button"
+                aria-haspopup="dialog"
+                title="Edit x.playground.toml — applied to the next Run"><span>Config</span><span
+                class="config-badge" id="config-strict-badge" hidden>strict</span></button>
         <button class="theme-toggle" id="theme-toggle" type="button">Dark mode</button>
         <button class="theme-toggle" id="reset" type="button">Reset</button>
-        <span class="run-hint" id="run-status" data-tone="busy" role="status">Starting…</span>
     </div>
+    <span class="run-hint run-status" id="run-status" data-tone="busy" role="status">
+        <span id="run-status-text">Starting…</span>
+    </span>
     <span class="topbar-spacer"></span>
     <nav class="topbar-nav" aria-label="Site sections">
         <a class="topbar-link" href="./">Docs</a>
@@ -69,8 +75,58 @@
     </section>
 </main>
 
-<script src="playground/completions.js"></script>
-<script src="playground/examples.js"></script>
+<div class="viewport-gate" id="viewport-gate" hidden>
+    <div class="viewport-gate-card" role="dialog" aria-modal="true"
+         aria-labelledby="viewport-gate-title">
+        <h2 id="viewport-gate-title">Wider window recommended</h2>
+        <p>The playground puts the editor and output side by side. Below
+           820&nbsp;px the panes stack and the toolbar wraps; it still works,
+           but the intended layout needs a wider window.</p>
+        <p>Rotate your device or widen the window before editing for the best
+           experience.</p>
+        <button class="config-btn config-btn-primary" id="viewport-continue"
+                type="button">Continue anyway</button>
+    </div>
+</div>
+
+<div class="config-backdrop" id="config-modal" hidden>
+    <div class="config-dialog" role="dialog" aria-modal="true" aria-labelledby="config-modal-title">
+        <div class="config-panel-head">
+            <span class="config-panel-title" id="config-modal-title">x.playground.toml</span>
+            <button class="config-panel-close" id="config-close" type="button"
+                    aria-label="Close configuration dialog">×</button>
+        </div>
+        <div class="config-presets">
+            <label class="config-label" for="config-preset">Preset</label>
+            <select id="config-preset" aria-label="Load a preconfigured x.playground.toml">
+                <option value="">Choose a preset…</option>
+                <option value="default">Default — strict_typing = false</option>
+                <option value="strict">Strict typing — strict_typing = true</option>
+                <option value="gates">All feature gates off</option>
+            </select>
+            <span class="config-hint">A preset replaces the text below — Cancel restores your saved config.</span>
+        </div>
+        <textarea class="config-editor" id="config-editor" rows="12"
+                  spellcheck="false" autocapitalize="off" autocomplete="off"
+                  aria-label="x.playground.toml contents"
+                  placeholder="[features]
+strict_typing = false"></textarea>
+        <span class="config-hint">Applied on the next run. This text replaces
+            your project's <code>x.toml</code>; <strong>Save</strong> remembers
+            it in this browser and <strong>Cancel</strong> discards edits.</span>
+        <span class="config-hint"><code>strict_typing</code> requires explicit
+            types. With <code>type_checker</code> on (the default), definite
+            type mismatches are rejected before the program runs.</span>
+        <div class="config-modal-actions">
+            <button class="config-btn" id="config-cancel" type="button">Cancel</button>
+            <button class="config-btn" id="config-save" type="button">Save</button>
+            <button class="config-btn config-btn-primary" id="config-apply-run" type="button">Save &amp; Run</button>
+        </div>
+    </div>
+</div>
+
+<script src="playground/completions.js?v=20261204c"></script>
+<script src="playground/examples.js?v=20261204c"></script>
 <script src="playground/monaco/vs/loader.js"></script>
 <script>
     window.MonacoEnvironment = {
@@ -79,6 +135,6 @@
         }
     };
 </script>
-<script src="playground/playground.js"></script>
+<script src="playground/playground.js?v=20261204c"></script>
 </body>
 </html>

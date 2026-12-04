@@ -46,11 +46,12 @@ mod tests {
     #[test]
     fn emit_records_source_positions() {
         let mut function = FunctionProto::new("main");
-        let index = function.emit(Op::Null, 12, 4, 12, 9);
+        let index = function.emit(Op::Null, 12, 4, 12, 9, Some("main.x"));
         assert_eq!(index, 0);
         assert_eq!(function.lines, [12]);
         assert_eq!(function.columns, [4]);
         assert_eq!(function.code, [Op::Null]);
+        assert_eq!(function.file_at(index), Some("main.x"));
     }
 
     #[test]
@@ -66,11 +67,11 @@ mod tests {
     fn disassembly_lists_nested_functions() {
         let mut root = FunctionProto::new("main");
         let name = root.name_index("x");
-        root.emit(Op::GetGlobal(name), 1, 1, 1, 2);
-        root.emit(Op::Return, 1, 1, 1, 2);
+        root.emit(Op::GetGlobal(name), 1, 1, 1, 2, None);
+        root.emit(Op::Return, 1, 1, 1, 2, None);
         let mut nested = FunctionProto::new("helper");
-        nested.emit(Op::Null, 2, 2, 2, 3);
-        nested.emit(Op::Return, 2, 2, 2, 3);
+        nested.emit(Op::Null, 2, 2, 2, 3, None);
+        nested.emit(Op::Return, 2, 2, 2, 3, None);
         root.protos.push(std::rc::Rc::new(nested));
         let listing = disassemble_program(&Program::new(root));
         assert!(listing.contains("== main (arity 0) =="));

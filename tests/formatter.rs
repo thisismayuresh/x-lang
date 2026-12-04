@@ -240,3 +240,61 @@ fn top_level_return_blocks_formatting() {
 fn carriage_returns_are_normalised() {
     formats("let a = 1;\r\nlet b = 2;\r\n", "let a = 1;\nlet b = 2;\n");
 }
+
+// ── ReturnOutsideFunctionTests (test_formatter.py) ────────────────────
+
+fn parse_strict(source: &str) -> Result<x_lang::ast::Program, x_lang::parser::ParseError> {
+    x_lang::parser::parse_str(
+        source,
+        x_lang::parser::ParserOptions {
+            source_name: Some("<test>".into()),
+            ..x_lang::parser::ParserOptions::default()
+        },
+    )
+}
+
+#[test]
+fn top_level_return_is_rejected() {
+    let error = parse_strict("return 1;").expect_err("top-level return should fail");
+    assert!(
+        error.message.contains("'return' is only valid inside a function"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn return_inside_top_level_loop_is_rejected() {
+    let error =
+        parse_strict("while (true) { return 1; }").expect_err("loop return should fail");
+    assert!(
+        error.message.contains("'return' is only valid inside a function"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn return_inside_function_is_accepted() {
+    let program = parse_strict("function f() { return 1; }").expect("should parse");
+    assert_eq!(program.declarations.len(), 1);
+}
+
+#[test]
+fn return_inside_nested_function_is_accepted() {
+    let program = parse_strict("function outer() { function inner() { return 1; } return inner(); }")
+        .expect("should parse");
+    assert_eq!(program.declarations.len(), 1);
+}
+
+#[test]
+fn return_inside_method_is_accepted() {
+    let program = parse_strict("class C { int m() { return 1; } }").expect("should parse");
+    assert_eq!(program.declarations.len(), 1);
+}
+
+#[test]
+fn return_inside_arrow_body_is_accepted() {
+    let program = parse_strict("let f = (int x) => { return x; };").expect("should parse");
+    assert_eq!(program.declarations.len(), 1);
+}

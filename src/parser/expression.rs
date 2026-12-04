@@ -334,7 +334,6 @@ impl Parser {
         self.nest(Self::unary_inner)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn unary_inner(&mut self) -> Result<Expr, ParseError> {
         let prefix = if self.match_punct(Punct::Bang) {
             Some(UnaryOp::Not)
@@ -350,17 +349,28 @@ impl Parser {
             None
         };
         if let Some(op) = prefix {
-            let operator_token = self.previous().clone();
-            let operand = self.unary()?;
-            let start = Position::new(operator_token.line, operator_token.column);
+            let start = {
+                let previous = self.previous();
+                Position::new(previous.line, previous.column)
+            };
+            let operand = Box::new(self.unary()?);
             return Ok(Expr::new(
-                ExprKind::Unary {
-                    op,
-                    operand: Box::new(operand),
-                },
+                ExprKind::Unary { op, operand },
                 self.finish(start),
             ));
         }
+        self.postfix_chain()
+    }
+
+    /// The postfix chain that may follow a primary expression.
+    ///
+    /// Split out of [`Self::unary_inner`] so a long prefix chain (`!`×n)
+    /// only pays for the small prefix frame at each recursion level: the
+    /// postfix locals would otherwise push every level past the 2 MiB stack
+    /// of a test thread before the nesting budget ran out.
+    #[allow(clippy::too_many_lines)]
+    #[inline(never)]
+    fn postfix_chain(&mut self) -> Result<Expr, ParseError> {
         let chain_start = self.start();
         let mut expression = self.primary()?;
         expression.span = self.finish(chain_start);

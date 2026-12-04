@@ -7,16 +7,32 @@ body.playground-body {
     overflow: hidden;
 }
 
+/* The shared topbar is a fixed 56px strip. The playground has a much
+   denser toolbar, so let it grow and wrap without clipping its buttons. */
 body.playground-body .topbar {
     position: sticky;
+    top: 0;
     flex: 0 0 auto;
+    height: auto;
+    min-height: 56px;
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding: 8px 16px;
 }
 
 .playground-toolbar {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
+    flex: 0 1 auto;
+    min-width: 0;
+}
+
+.playground-topbar .topbar-spacer {
+    flex: 1 1 auto;
+    min-width: 0;
 }
 
 .playground-toolbar select {
@@ -27,6 +43,10 @@ body.playground-body .topbar {
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 6px 8px;
+}
+
+.playground-toolbar select:hover {
+    border-color: var(--muted);
 }
 
 .run-btn {
@@ -58,20 +78,31 @@ body.playground-body .topbar {
     color: var(--muted);
 }
 
+.run-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    max-width: 100%;
+    white-space: nowrap;
+    line-height: 1;
+}
+
 #run-status[data-tone="ok"] {
     color: var(--output-label);
 }
 
 #run-status[data-tone="error"] {
-    color: #a33;
-}
-
-[data-theme="dark"] #run-status[data-tone="error"] {
-    color: #e08585;
+    color: var(--error-text);
 }
 
 #run-status[data-tone="busy"] {
-    color: var(--fn);
+    color: var(--muted);
+}
+
+#run-status-text {
+    display: inline-block;
+    line-height: 1.2;
 }
 
 .pane-head {
@@ -88,6 +119,35 @@ body.playground-body .topbar {
     color: var(--muted);
     background: var(--sidebar-bg);
     border-bottom: 1px solid var(--border);
+}
+
+.pane-head > span:first-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.pane-head .run-hint {
+    flex: 0 0 auto;
+}
+
+@media (max-width: 960px) {
+    body.playground-body .topbar-nav {
+        height: auto;
+        margin-right: 0;
+    }
+
+    body.playground-body .run-status {
+        flex-basis: 100%;
+        order: 10;
+    }
+}
+
+@media (max-width: 1100px) {
+    .pane-head .run-hint {
+        display: none;
+    }
 }
 
 .pane-body {
@@ -302,20 +362,24 @@ body.splitter-dragging .splitter {
     word-break: break-word;
 }
 
+/* The output pane reads as a console: normal output on the green-tinted
+   surface, program errors on their own red-tinted block, fatal
+   infrastructure errors in the stronger bar below the pane. */
+.pane-output .pane-body {
+    background: var(--output-bg);
+}
+
 .output-body {
     color: var(--code-text);
 }
 
 .errors-body {
-    color: #a33;
-    border-top: 1px solid var(--output-border);
-    background: var(--output-bg);
+    color: var(--error-text);
+    border-top: 1px solid var(--error-border);
+    background: var(--error-bg);
 }
 
-[data-theme="dark"] .errors-body {
-    color: #e08585;
-}
-
+.output-body:empty,
 .errors-body:empty {
     display: none;
 }
@@ -325,6 +389,9 @@ body.splitter-dragging .splitter {
     font-style: italic;
 }
 
+/* Fatal strip: infrastructure failures only (WASM boot, worker crash).
+   Heavier than the #errors block — solid accent edge, stronger tint —
+   so it never reads like an ordinary program diagnostic. */
 .playground-fatal {
     flex: 0 0 auto;
     max-height: 40%;
@@ -332,19 +399,333 @@ body.splitter-dragging .splitter {
     padding: 8px 12px;
     font-size: 12px;
     line-height: 1.45;
-    color: #7a1f1f;
-    background: #fdecec;
-    border-top: 1px solid #e8b4b4;
+    color: var(--fatal-text);
+    background: var(--fatal-bg);
+    border-top: 1px solid var(--fatal-border);
+    border-left: 4px solid var(--fatal-accent);
     white-space: pre-wrap;
     word-break: break-word;
+}
+
+.playground-fatal::before {
+    content: "Fatal — ";
+    font-weight: 700;
 }
 
 .playground-fatal[hidden] {
     display: none;
 }
 
-[data-theme="dark"] .playground-fatal {
-    color: #f0b4b4;
-    background: #3a1a1a;
-    border-top-color: #6b3030;
+/* ---- Config dialog (x.playground.toml modal) ---- */
+
+.config-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: rgba(0, 0, 0, 0.45);
+}
+
+.config-backdrop[hidden] {
+    display: none;
+}
+
+.config-dialog {
+    width: min(560px, 100%);
+    max-height: calc(100vh - 48px);
+    overflow: auto;
+    padding: 14px 16px 16px;
+    font-size: 13px;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.45);
+}
+
+.config-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.config-panel-title {
+    font-weight: 600;
+    letter-spacing: 0.03em;
+}
+
+.config-panel-close {
+    padding: 2px 6px;
+    font: inherit;
+    font-size: 16px;
+    line-height: 1;
+    color: var(--muted);
+    background: transparent;
+    border: 0;
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+.config-panel-close:hover {
+    color: var(--text);
+    background: var(--accent-soft);
+}
+
+.viewport-gate {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background: rgba(0, 0, 0, 0.68);
+}
+
+.viewport-gate[hidden] {
+    display: none;
+}
+
+.viewport-gate-card {
+    width: min(440px, 100%);
+    padding: 22px 24px;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+}
+
+.viewport-gate-card h2 {
+    margin: 0 0 10px;
+    font-size: 18px;
+}
+
+.viewport-gate-card p {
+    margin: 0 0 10px;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--muted);
+}
+
+.viewport-gate-card .config-btn {
+    margin-top: 6px;
+}
+
+.config-editor {
+    box-sizing: border-box;
+    display: block;
+    width: 100%;
+    min-height: 200px;
+    padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+        "Liberation Mono", monospace;
+    font-size: 13px;
+    line-height: 1.55;
+    tab-size: 2;
+    color: var(--code-text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    resize: vertical;
+}
+
+.config-editor:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+}
+
+.config-hint {
+    display: block;
+    margin-top: 8px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--muted);
+}
+
+.config-presets {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.config-label {
+    font-weight: 600;
+    color: var(--text);
+}
+
+.config-presets select {
+    padding: 4px 8px;
+    font: inherit;
+    font-size: 12.5px;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+}
+
+.config-presets .config-hint {
+    flex-basis: 100%;
+    margin-top: 0;
+}
+
+.config-modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 12px;
+}
+
+.config-btn {
+    padding: 6px 16px;
+    font: inherit;
+    font-size: 13px;
+    color: var(--text);
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    cursor: pointer;
+}
+
+.config-btn:hover {
+    background: var(--accent-soft);
+}
+
+.config-btn-primary {
+    font-weight: 600;
+    color: var(--bg);
+    background: var(--accent);
+    border-color: var(--accent);
+}
+
+.config-btn-primary:hover {
+    background: var(--accent);
+    filter: brightness(1.1);
+}
+
+/* ---- Status spinner ----
+   React `Spinner` equivalent: 48 stacked SVG arcs whose opacity fades
+   from an opaque head to a transparent tail, rotating once a second.
+   The arc colour is whitish in both themes, with a soft dark halo so
+   it stays visible on the light background. The SVG is generated by
+   `spinnerMarkup()` in playground.js. */
+
+.status-spinner {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 18px;
+    height: 18px;
+    color: #fafafa;
+    filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.65));
+}
+
+.status-spinner svg {
+    display: block;
+    width: 18px;
+    height: 18px;
+}
+
+/* ---- Config "strict" badge ----
+   Makes it obvious that the saved x.playground.toml enables
+   strict_typing, even when the current program is fully typed and the
+   run reports no errors. */
+
+.config-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: #77e0a0;
+    color: #082014;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    line-height: 1.4;
+    vertical-align: 1px;
+}
+
+.config-badge[hidden] {
+    display: none;
+}
+
+#config-toggle[data-strict="true"] {
+    color: var(--text);
+}
+
+/* ---- Diagnostic palette (CLI ANSI colours) ----
+   Structural colours mirror `render_block` in src/main.rs: bold red
+   label/caret, bold blue `-->`/`|` gutter, bold cyan line number, red
+   caret message, cyan `= note:` and green `= help:`. Ratios checked
+   >= 4.5:1 against --error-bg in both themes. */
+
+.errors-body {
+    --diag-red: #b3261e;
+    --diag-red-plain: #a32c24;
+    --diag-blue: #1355b3;
+    --diag-cyan: #0d6a72;
+    --diag-green: #1a7020;
+}
+
+[data-theme="dark"] .errors-body {
+    --diag-red: #ff8f8f;
+    --diag-red-plain: #f08080;
+    --diag-blue: #8ab8ff;
+    --diag-cyan: #7adbe0;
+    --diag-green: #8fd98f;
+}
+
+.diag-label {
+    color: var(--diag-red);
+    font-weight: 700;
+}
+
+.diag-marker {
+    color: var(--diag-blue);
+    font-weight: 700;
+}
+
+.diag-lineno {
+    color: var(--diag-cyan);
+    font-weight: 700;
+}
+
+.diag-caret {
+    color: var(--diag-red);
+    font-weight: 700;
+}
+
+.diag-msg {
+    color: var(--diag-red-plain);
+}
+
+.diag-note-label {
+    color: var(--diag-cyan);
+    font-weight: 700;
+}
+
+.diag-note {
+    color: var(--diag-cyan);
+}
+
+.diag-help-label {
+    color: var(--diag-green);
+    font-weight: 700;
+}
+
+.diag-help {
+    color: var(--diag-green);
+}
+
+/* Plain #errors writes (worker failure, timeout, format failure). */
+.diag-plain {
+    color: var(--diag-red);
+    font-weight: 700;
 }

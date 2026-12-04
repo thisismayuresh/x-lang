@@ -1,5 +1,6 @@
 //! The builtin global layer: `print`, `range`, parsing helpers, the
-//! exception hierarchy, and the `Object` namespace.
+//! exception hierarchy, the `Object` namespace, and the `System` tree
+//! (`Console`, `FileSystem`, `Math`, `process`, `Throwable`).
 //!
 //! These names live one level below the module environment (the
 //! reference's `globals` fallback), so a program declaration of the same
@@ -18,7 +19,7 @@ use std::time::Duration;
 
 use crate::runtime::{
     ClassValue, ExceptionValue, NamespaceValue, NativeHost, ObjectKey, ObjectMap, Value, XError,
-    stringify, type_of,
+    stringify, type_of, value_type_name,
 };
 
 /// Install every builtin global into `globals` (`args` seeded from
@@ -66,6 +67,20 @@ pub fn install<S: std::hash::BuildHasher>(
     }
 
     globals.insert("Object".to_string(), object_namespace());
+    globals.insert("System".to_string(), system_namespace());
+
+    // Short-name collection classes (`new Stack()` without an import).
+    // The reference installs these for the `collections` feature; the
+    // Rust build has no x.toml loader, so they are always present.
+    for kind in crate::collections::CollectionKind::all() {
+        globals.insert(
+            kind.name().to_string(),
+            Value::CollectionClass(Rc::new(crate::collections::CollectionClass { kind })),
+        );
+    }
+    if let Some(linked_list) = globals.get("LinkedList") {
+        globals.insert("List".to_string(), linked_list.clone());
+    }
 }
 
 /// Wrap a plain builtin implementation as a native value.
@@ -406,21 +421,6 @@ fn parse_int(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XErr
     Ok(Value::Int(if negative { -value } else { value }))
 }
 
-/// The reference's `_value_type_name` (error messages only).
-fn value_type_name(value: &Value) -> String {
-    match value {
-        Value::Undefined | Value::Unbound => "undefined".to_string(),
-        Value::Null => "null".to_string(),
-        Value::Bool(_) => "boolean".to_string(),
-        Value::Int(_) => "integer".to_string(),
-        Value::Float(_) => "float".to_string(),
-        Value::Str(_) => "string".to_string(),
-        Value::Array(_) => "array".to_string(),
-        Value::Instance(instance) => instance.class.name.clone(),
-        _ => "object".to_string(),
-    }
-}
-
 /// Python `int(text)` for the enhanced-input validator: surrounding
 /// whitespace, one sign, ASCII digits.
 fn parse_decimal_i64(text: &str) -> Option<i64> {
@@ -582,4 +582,1427 @@ fn object_has_own(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value,
             "Object.hasOwn expects an object and a string key",
         )),
     }
+}
+
+// ── the System tree ─────────────────────────────────────────────────────
+
+/// Build a labeled namespace from `(name, value)` pairs.
+fn ns(label: &str, entries: Vec<(&str, Value)>) -> Value {
+    let mut map = ObjectMap::new();
+    for (name, value) in entries {
+        map.set(ObjectKey::Str(Rc::from(name)), value);
+    }
+    Value::Namespace(Rc::new(NamespaceValue {
+        label: Some(label.to_string()),
+        entries: RefCell::new(map),
+    }))
+}
+
+/// `System` — the standard-library root available without an import.
+fn system_namespace() -> Value {
+    let mut io_entries: Vec<(&str, Value)> = vec![("Console", console_namespace())];
+    // The browser playground has no host filesystem: `FileSystem` is
+    // compiled out of the wasm target entirely (same spirit as the
+    // reference playground turning the `filesystem` feature off).
+    #[cfg(not(target_arch = "wasm32"))]
+    io_entries.push(("FileSystem", file_system_namespace()));
+    io_entries.push(("Network", network_namespace()));
+    let mut utils_entries: Vec<(&str, Value)> = vec![
+        ("Math", math_namespace()),
+        ("Collections", collections_namespace()),
+    ];
+    utils_entries.push(("JSON", json_namespace()));
+    let mut process_entries: Vec<(&str, Value)> = vec![
+        ("exit", native("process.exit", process_exit)),
+        ("Environment", environment_namespace()),
+    ];
+    process_entries.push(("args", native("process.args", process_args)));
+    let mut concurrent_entries: Vec<(&str, Value)> = Vec::new();
+    concurrent_entries.push(("Async", async_namespace()));
+    ns(
+        "namespace System",
+        vec![
+            ("io", ns("namespace io", io_entries)),
+            ("utils", ns("namespace utils", utils_entries)),
+            ("process", ns("namespace process", process_entries)),
+            (
+                "concurrent",
+                ns("namespace concurrent", concurrent_entries),
+            ),
+            ("Throwable", throwable_namespace()),
+        ],
+    )
+}
+
+// ── System.io.Console ───────────────────────────────────────────────────
+
+fn console_namespace() -> Value {
+    ns(
+        "namespace Console",
+        vec![
+            ("print", native("Console.print", console_print)),
+            ("input", native("Console.input", console_input)),
+        ],
+    )
+}
+
+fn console_print(host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    print(host, args)
+}
+
+fn console_input(host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    input(host, args)
+}
+
+// ── System.io.FileSystem ────────────────────────────────────────────────
+//
+// Host-only: every op touches `std::fs`. Compiled out of the wasm
+// playground target — `System.io.FileSystem` is simply absent there, so
+// `import System.io.FileSystem` fails at bind time with the usual
+// "has no member" diagnostic instead of shipping a fake in-browser FS.
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_system_namespace() -> Value {
+    let mut entries: Vec<(&str, Value)> = vec![
+        ("exists", native("FileSystem.exists", fs_exists)),
+        ("isFile", native("FileSystem.isFile", fs_is_file)),
+        (
+            "isDirectory",
+            native("FileSystem.isDirectory", fs_is_directory),
+        ),
+        ("readText", native("FileSystem.readText", fs_read_text)),
+        ("writeText", native("FileSystem.writeText", fs_write_text)),
+        (
+            "appendText",
+            native("FileSystem.appendText", fs_append_text),
+        ),
+        (
+            "createDirectory",
+            native("FileSystem.createDirectory", fs_create_directory),
+        ),
+        (
+            "listDirectory",
+            native("FileSystem.listDirectory", fs_list_directory),
+        ),
+        ("deleteFile", native("FileSystem.deleteFile", fs_delete_file)),
+        (
+            "deleteDirectory",
+            native("FileSystem.deleteDirectory", fs_delete_directory),
+        ),
+    ];
+    // Async twins share the sync implementation: this VM's `await` is a
+    // no-op on plain values, matching the reference's thread offload for
+    // hosts without a real event loop.
+    let async_pairs: [(&str, fn(&mut dyn NativeHost, Vec<Value>) -> Result<Value, XError>); 10] = [
+        ("existsAsync", fs_exists),
+        ("isFileAsync", fs_is_file),
+        ("isDirectoryAsync", fs_is_directory),
+        ("readTextAsync", fs_read_text),
+        ("writeTextAsync", fs_write_text),
+        ("appendTextAsync", fs_append_text),
+        ("createDirectoryAsync", fs_create_directory),
+        ("listDirectoryAsync", fs_list_directory),
+        ("deleteFileAsync", fs_delete_file),
+        ("deleteDirectoryAsync", fs_delete_directory),
+    ];
+    for (name, func) in async_pairs {
+        entries.push((name, native(name, func)));
+    }
+    ns("namespace FileSystem", entries)
+}
+
+/// Pull the single string path argument shared by every FileSystem op.
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_path(operation: &str, args: &[Value]) -> Result<std::path::PathBuf, XError> {
+    if args.len() != 1 {
+        return Err(XError::typed(
+            format!("FileSystem.{operation} expects one argument"),
+            "TypeException",
+        ));
+    }
+    match &args[0] {
+        Value::Str(text) => Ok(std::path::PathBuf::from(text.as_ref())),
+        other => Err(XError::typed(
+            format!(
+                "FileSystem.{operation} expects a string path, got '{}'",
+                value_type_name(other)
+            ),
+            "TypeException",
+        )),
+    }
+}
+
+/// Wrap an I/O failure as `FileSystemException` with the operation context.
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_error(operation: &str, path: &std::path::Path, error: std::io::Error) -> XError {
+    XError::typed(
+        format!("Cannot {operation} '{}': {error}", path.display()),
+        "FileSystemException",
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_exists(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let path = fs_path("exists", &args)?;
+    match std::fs::metadata(&path) {
+        Ok(_) => Ok(Value::Bool(true)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Bool(false)),
+        Err(error) => Err(fs_error("check", &path, error)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_is_file(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let path = fs_path("isFile", &args)?;
+    match std::fs::metadata(&path) {
+        Ok(metadata) => Ok(Value::Bool(metadata.is_file())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Bool(false)),
+        Err(error) => Err(fs_error("check", &path, error)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_is_directory(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let path = fs_path("isDirectory", &args)?;
+    match std::fs::metadata(&path) {
+        Ok(metadata) => Ok(Value::Bool(metadata.is_dir())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Bool(false)),
+        Err(error) => Err(fs_error("check", &path, error)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_read_text(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let path = fs_path("readText", &args)?;
+    std::fs::read_to_string(&path)
+        .map(Value::string)
+        .map_err(|error| fs_error("read text file", &path, error))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_write_text(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 2 {
+        return Err(XError::typed(
+            "FileSystem.writeText expects a path and content",
+            "TypeException",
+        ));
+    }
+    let Value::Str(path_text) = &args[0] else {
+        return Err(XError::typed(
+            "FileSystem.writeText expects a string path",
+            "TypeException",
+        ));
+    };
+    let Value::Str(content) = &args[1] else {
+        return Err(XError::typed(
+            "FileSystem.writeText expects string content",
+            "TypeException",
+        ));
+    };
+    let path = std::path::PathBuf::from(path_text.as_ref());
+    std::fs::write(&path, content.as_ref())
+        .map(|()| Value::Null)
+        .map_err(|error| fs_error("write text file", &path, error))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_append_text(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 2 {
+        return Err(XError::typed(
+            "FileSystem.appendText expects a path and content",
+            "TypeException",
+        ));
+    }
+    let Value::Str(path_text) = &args[0] else {
+        return Err(XError::typed(
+            "FileSystem.appendText expects a string path",
+            "TypeException",
+        ));
+    };
+    let Value::Str(content) = &args[1] else {
+        return Err(XError::typed(
+            "FileSystem.appendText expects string content",
+            "TypeException",
+        ));
+    };
+    let path = std::path::PathBuf::from(path_text.as_ref());
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| fs_error("append to text file", &path, error))?;
+    file.write_all(content.as_bytes())
+        .map(|()| Value::Null)
+        .map_err(|error| fs_error("append to text file", &path, error))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_create_directory(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let path = fs_path("createDirectory", &args)?;
+    std::fs::create_dir_all(&path)
+        .map(|()| Value::Null)
+        .map_err(|error| fs_error("create directory", &path, error))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_list_directory(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let path = fs_path("listDirectory", &args)?;
+    let mut names: Vec<String> = std::fs::read_dir(&path)
+        .map_err(|error| fs_error("list directory", &path, error))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    Ok(Value::array(names.into_iter().map(Value::string).collect()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_delete_file(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let path = fs_path("deleteFile", &args)?;
+    std::fs::remove_file(&path)
+        .map(|()| Value::Null)
+        .map_err(|error| fs_error("delete file", &path, error))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_delete_directory(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let path = fs_path("deleteDirectory", &args)?;
+    std::fs::remove_dir(&path)
+        .map(|()| Value::Null)
+        .map_err(|error| fs_error("delete directory", &path, error))
+}
+
+// ── System.io.Network (stub until real HTTP lands) ──────────────────────
+
+fn network_namespace() -> Value {
+    ns(
+        "namespace Network",
+        vec![(
+            "http",
+            ns(
+                "namespace http",
+                vec![("fetch", native("http.fetch", http_fetch_unavailable))],
+            ),
+        )],
+    )
+}
+
+fn http_fetch_unavailable(_host: &mut dyn NativeHost, _args: Vec<Value>) -> Result<Value, XError> {
+    Err(XError::typed(
+        "http.fetch is not available in this build yet",
+        "HttpException",
+    ))
+}
+
+// ── System.utils.Collections ────────────────────────────────────────────
+
+/// `System.utils.Collections` — the seven constructible collection
+/// classes; `List` is the same value as `LinkedList` (the reference's
+/// alias), so `List === LinkedList`.
+fn collections_namespace() -> Value {
+    let mut classes: Vec<(&str, Rc<crate::collections::CollectionClass>)> = Vec::new();
+    for kind in crate::collections::CollectionKind::all() {
+        classes.push((
+            kind.name(),
+            Rc::new(crate::collections::CollectionClass { kind }),
+        ));
+    }
+    let mut entries: Vec<(&str, Value)> = Vec::new();
+    for (name, class) in &classes {
+        entries.push((name, Value::CollectionClass(Rc::clone(class))));
+    }
+    if let Some((_, linked_list)) = classes.iter().find(|(name, _)| *name == "LinkedList") {
+        entries.push(("List", Value::CollectionClass(Rc::clone(linked_list))));
+    }
+    ns("namespace Collections", entries)
+}
+
+// ── System.utils.Math ───────────────────────────────────────────────────
+
+fn math_namespace() -> Value {
+    ns(
+        "namespace Math",
+        vec![
+            ("pi", Value::Float(std::f64::consts::PI)),
+            ("e", Value::Float(std::f64::consts::E)),
+            ("tau", Value::Float(std::f64::consts::TAU)),
+            ("inf", Value::Float(f64::INFINITY)),
+            ("nan", Value::Float(f64::NAN)),
+            // Port-only JS-style spellings (precedent: the `JSON.stringify`
+            // alias). The reference's Math has `inf`/`nan` only and rejects
+            // these with "Object has no field 'Infinity'"; bare `Infinity`
+            // is `Name 'Infinity' is not defined` there and here.
+            ("Infinity", Value::Float(f64::INFINITY)),
+            ("NaN", Value::Float(f64::NAN)),
+            ("abs", native("Math.abs", math_abs)),
+            ("sin", native("Math.sin", math_sin)),
+            ("cos", native("Math.cos", math_cos)),
+            ("tan", native("Math.tan", math_tan)),
+            ("asin", native("Math.asin", math_asin)),
+            ("acos", native("Math.acos", math_acos)),
+            ("atan", native("Math.atan", math_atan)),
+            ("atan2", native("Math.atan2", math_atan2)),
+            ("sinh", native("Math.sinh", math_sinh)),
+            ("cosh", native("Math.cosh", math_cosh)),
+            ("tanh", native("Math.tanh", math_tanh)),
+            ("exp", native("Math.exp", math_exp)),
+            ("log", native("Math.log", math_log)),
+            ("log2", native("Math.log2", math_log2)),
+            ("log10", native("Math.log10", math_log10)),
+            ("sqrt", native("Math.sqrt", math_sqrt)),
+            ("cbrt", native("Math.cbrt", math_cbrt)),
+            ("pow", native("Math.pow", math_pow)),
+            ("hypot", native("Math.hypot", math_hypot)),
+            ("floor", native("Math.floor", math_floor)),
+            ("ceil", native("Math.ceil", math_ceil)),
+            ("round", native("Math.round", math_round)),
+            ("trunc", native("Math.trunc", math_trunc)),
+            ("sign", native("Math.sign", math_sign)),
+            ("min", native("Math.min", math_min)),
+            ("max", native("Math.max", math_max)),
+            ("random", native("Math.random", math_random)),
+            ("randomInt", native("Math.randomInt", math_random_int)),
+            ("degrees", native("Math.degrees", math_degrees)),
+            ("radians", native("Math.radians", math_radians)),
+            ("isclose", native("Math.isclose", math_isclose)),
+            ("factorial", native("Math.factorial", math_factorial)),
+            ("gcd", native("Math.gcd", math_gcd)),
+            ("lcm", native("Math.lcm", math_lcm)),
+            ("perm", native("Math.perm", math_perm)),
+            ("comb", native("Math.comb", math_comb)),
+        ],
+    )
+}
+
+/// Coerce one Math argument to `f64`, rejecting bools and non-numbers.
+fn math_number(value: &Value) -> Result<f64, XError> {
+    match value {
+        Value::Int(number) => Ok(*number as f64),
+        Value::Float(number) => Ok(*number),
+        _ => Err(XError::runtime("Math functions expect a number")),
+    }
+}
+
+fn math_unary(
+    operation: &str,
+    args: &[Value],
+    func: impl Fn(f64) -> f64,
+) -> Result<Value, XError> {
+    if args.len() != 1 {
+        return Err(XError::runtime(format!(
+            "Math.{operation} expects 1 argument, got {}",
+            args.len()
+        )));
+    }
+    Ok(Value::Float(func(math_number(&args[0])?)))
+}
+
+fn math_binary(
+    operation: &str,
+    args: &[Value],
+    func: impl Fn(f64, f64) -> f64,
+) -> Result<Value, XError> {
+    if args.len() != 2 {
+        return Err(XError::runtime(format!(
+            "Math.{operation} expects 2 arguments, got {}",
+            args.len()
+        )));
+    }
+    Ok(Value::Float(func(
+        math_number(&args[0])?,
+        math_number(&args[1])?,
+    )))
+}
+
+fn math_variadic(
+    operation: &str,
+    args: &[Value],
+    func: impl Fn(&[f64]) -> f64,
+) -> Result<Value, XError> {
+    if args.is_empty() {
+        return Err(XError::runtime(format!(
+            "Math.{operation} expects at least 1 argument"
+        )));
+    }
+    let numbers = args
+        .iter()
+        .map(math_number)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Value::Float(func(&numbers)))
+}
+
+fn math_abs(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 1 {
+        return Err(XError::runtime(format!(
+            "Math.abs expects 1 argument, got {}",
+            args.len()
+        )));
+    }
+    // Preserve integer type for integer input (Python `abs`).
+    match &args[0] {
+        Value::Int(number) => Ok(Value::Int(number.saturating_abs())),
+        other => Ok(Value::Float(math_number(other)?.abs())),
+    }
+}
+
+fn math_sin(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("sin", &a, f64::sin)
+}
+fn math_cos(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("cos", &a, f64::cos)
+}
+fn math_tan(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("tan", &a, f64::tan)
+}
+fn math_asin(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("asin", &a, f64::asin)
+}
+fn math_acos(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("acos", &a, f64::acos)
+}
+fn math_atan(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("atan", &a, f64::atan)
+}
+fn math_atan2(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_binary("atan2", &a, f64::atan2)
+}
+fn math_sinh(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("sinh", &a, f64::sinh)
+}
+fn math_cosh(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("cosh", &a, f64::cosh)
+}
+fn math_tanh(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("tanh", &a, f64::tanh)
+}
+fn math_exp(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("exp", &a, f64::exp)
+}
+fn math_sqrt(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("sqrt", &a, f64::sqrt)
+}
+fn math_cbrt(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("cbrt", &a, f64::cbrt)
+}
+fn math_log2(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("log2", &a, f64::log2)
+}
+fn math_log10(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("log10", &a, f64::log10)
+}
+fn math_pow(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_binary("pow", &a, f64::powf)
+}
+fn math_degrees(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("degrees", &a, |x| x.to_degrees())
+}
+fn math_radians(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
+    math_unary("radians", &a, |x| x.to_radians())
+}
+
+fn math_log(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(XError::runtime(format!(
+            "Math.log expects 1 or 2 arguments, got {}",
+            args.len()
+        )));
+    }
+    let x = math_number(&args[0])?;
+    if args.len() == 2 {
+        let base = math_number(&args[1])?;
+        return Ok(Value::Float(x.log(base)));
+    }
+    Ok(Value::Float(x.ln()))
+}
+
+fn math_hypot(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    math_variadic("hypot", &args, |numbers| {
+        numbers.iter().fold(0.0_f64, |acc, n| acc + n * n).sqrt()
+    })
+}
+
+/// Python `math.floor` → integer.
+fn math_floor(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 1 {
+        return Err(XError::runtime(format!(
+            "Math.floor expects 1 argument, got {}",
+            args.len()
+        )));
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    Ok(Value::Int(math_number(&args[0])?.floor() as i64))
+}
+
+/// Python `math.ceil` → integer.
+fn math_ceil(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 1 {
+        return Err(XError::runtime(format!(
+            "Math.ceil expects 1 argument, got {}",
+            args.len()
+        )));
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    Ok(Value::Int(math_number(&args[0])?.ceil() as i64))
+}
+
+/// Python `math.trunc` → integer.
+fn math_trunc(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 1 {
+        return Err(XError::runtime(format!(
+            "Math.trunc expects 1 argument, got {}",
+            args.len()
+        )));
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    Ok(Value::Int(math_number(&args[0])?.trunc() as i64))
+}
+
+fn math_sign(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 1 {
+        return Err(XError::runtime(format!(
+            "Math.sign expects 1 argument, got {}",
+            args.len()
+        )));
+    }
+    let x = math_number(&args[0])?;
+    Ok(Value::Int(if x > 0.0 {
+        1
+    } else if x < 0.0 {
+        -1
+    } else {
+        0
+    }))
+}
+
+/// Python `round(x)` / `round(x, ndigits)`.
+fn math_round(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(XError::runtime(format!(
+            "Math.round expects 1 or 2 arguments, got {}",
+            args.len()
+        )));
+    }
+    let x = math_number(&args[0])?;
+    if args.len() == 2 {
+        let Value::Int(ndigits) = args[1] else {
+            return Err(XError::runtime("Math.round ndigits must be an integer"));
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let factor = 10_f64.powi(ndigits.min(308) as i32);
+        return Ok(Value::Float((x * factor).round() / factor));
+    }
+    // Python banker's rounding for .5 on the float→int path.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    let floored = x.floor();
+    let diff = x - floored;
+    let rounded = if (diff - 0.5).abs() < f64::EPSILON {
+        // Exactly .5 — round to even.
+        let even = floored as i64;
+        if even % 2 == 0 {
+            even
+        } else {
+            even + 1
+        }
+    } else {
+        x.round() as i64
+    };
+    Ok(Value::Int(rounded))
+}
+
+fn math_min(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.is_empty() {
+        return Err(XError::runtime("Math.min expects at least 1 argument"));
+    }
+    // Preserve the type of the winning argument (Python `min`).
+    let mut best = &args[0];
+    let mut best_num = math_number(best)?;
+    for arg in &args[1..] {
+        let num = math_number(arg)?;
+        if num < best_num {
+            best = arg;
+            best_num = num;
+        }
+    }
+    Ok(best.clone())
+}
+
+fn math_max(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.is_empty() {
+        return Err(XError::runtime("Math.max expects at least 1 argument"));
+    }
+    let mut best = &args[0];
+    let mut best_num = math_number(best)?;
+    for arg in &args[1..] {
+        let num = math_number(arg)?;
+        if num > best_num {
+            best = arg;
+            best_num = num;
+        }
+    }
+    Ok(best.clone())
+}
+
+/// Simple xorshift64* PRNG — deterministic enough for demos, no crates.
+#[allow(clippy::cast_precision_loss)]
+fn next_random() -> f64 {
+    thread_local! {
+        static STATE: std::cell::Cell<u64> = std::cell::Cell::new(0x9E37_79B9_7F4A_7C15);
+    }
+    STATE.with(|cell| {
+        let mut x = cell.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        cell.set(x);
+        // Top 53 bits → [0, 1).
+        ((x >> 11) as f64) / ((1_u64 << 53) as f64)
+    })
+}
+
+fn math_random(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if !args.is_empty() {
+        return Err(XError::runtime("Math.random expects no arguments"));
+    }
+    Ok(Value::Float(next_random()))
+}
+
+fn math_random_int(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let (low_value, high_value) = match args.len() {
+        1 => (Value::Int(0), args[0].clone()),
+        2 => (args[0].clone(), args[1].clone()),
+        _ => {
+            return Err(XError::runtime(
+                "Math.randomInt expects 1 or 2 arguments",
+            ));
+        }
+    };
+    let (Value::Int(low), Value::Int(high)) = (&low_value, &high_value) else {
+        return Err(XError::runtime("Math.randomInt expects integer bounds"));
+    };
+    if low > high {
+        return Err(XError::runtime("Math.randomInt requires min <= max"));
+    }
+    let span = high - low; // inclusive; may overflow for full i64 range
+    if span == i64::MAX {
+        #[allow(clippy::cast_possible_wrap)]
+        {
+            return Ok(Value::Int((next_random() * (i64::MAX as f64)) as i64));
+        }
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let offset = (next_random() * ((span + 1) as f64)).floor() as i64;
+    Ok(Value::Int(low + offset.min(span)))
+}
+
+fn math_factorial(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 1 {
+        return Err(XError::runtime(format!(
+            "Math.factorial expects 1 argument, got {}",
+            args.len()
+        )));
+    }
+    let Value::Int(n) = args[0] else {
+        return Err(XError::runtime("Math.factorial expects an integer"));
+    };
+    if n < 0 {
+        return Err(XError::runtime("Math.factorial requires n >= 0"));
+    }
+    let mut result: i64 = 1;
+    for factor in 2..=n {
+        result = result.checked_mul(factor).ok_or_else(|| {
+            XError::runtime("Math.factorial result overflows a 64-bit integer")
+        })?;
+    }
+    Ok(Value::Int(result))
+}
+
+fn math_gcd(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    math_int_variadic("gcd", &args, |numbers| {
+        numbers.iter().copied().reduce(|a, b| gcd_pair(a, b)).unwrap_or(0)
+    })
+}
+
+fn math_lcm(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    math_int_variadic("lcm", &args, |numbers| {
+        numbers
+            .iter()
+            .copied()
+            .reduce(|a, b| {
+                if a == 0 || b == 0 {
+                    0
+                } else {
+                    (a / gcd_pair(a, b)).saturating_mul(b).abs()
+                }
+            })
+            .unwrap_or(0)
+    })
+}
+
+fn gcd_pair(mut a: i64, mut b: i64) -> i64 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a
+}
+
+fn math_int_variadic(
+    operation: &str,
+    args: &[Value],
+    func: impl Fn(&[i64]) -> i64,
+) -> Result<Value, XError> {
+    if args.is_empty() {
+        return Err(XError::runtime(format!(
+            "Math.{operation} expects at least 1 argument"
+        )));
+    }
+    let numbers = args
+        .iter()
+        .map(|value| match value {
+            Value::Int(n) => Ok(*n),
+            _ => Err(XError::runtime(format!(
+                "Math.{operation} expects integers"
+            ))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Value::Int(func(&numbers)))
+}
+
+fn math_perm(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    math_int_binary("perm", &args, |n, k| {
+        if k < 0 || k > n {
+            return 0;
+        }
+        (1..=k).try_fold(1_i64, |acc, i| acc.checked_mul(n - k + i)).unwrap_or(i64::MAX)
+    })
+}
+
+fn math_comb(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    math_int_binary("comb", &args, |n, k| {
+        if k < 0 || k > n {
+            return 0;
+        }
+        let k = k.min(n - k);
+        (1..=k).try_fold(1_i64, |acc, i| {
+            acc.checked_mul(n - k + i)
+                .map(|v| v / i)
+        }).unwrap_or(i64::MAX)
+    })
+}
+
+fn math_int_binary(
+    operation: &str,
+    args: &[Value],
+    func: impl Fn(i64, i64) -> i64,
+) -> Result<Value, XError> {
+    if args.len() != 2 {
+        return Err(XError::runtime(format!(
+            "Math.{operation} expects 2 arguments, got {}",
+            args.len()
+        )));
+    }
+    let (Value::Int(a), Value::Int(b)) = (&args[0], &args[1]) else {
+        return Err(XError::runtime(format!(
+            "Math.{operation} expects integers"
+        )));
+    };
+    Ok(Value::Int(func(*a, *b)))
+}
+
+fn math_isclose(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if !(2..=4).contains(&args.len()) {
+        return Err(XError::runtime(format!(
+            "Math.isclose expects 2 or 4 arguments, got {}",
+            args.len()
+        )));
+    }
+    let a = math_number(&args[0])?;
+    let b = math_number(&args[1])?;
+    let rel_tol = if args.len() >= 3 {
+        math_number(&args[2])?
+    } else {
+        1e-9
+    };
+    let abs_tol = if args.len() == 4 {
+        math_number(&args[3])?
+    } else {
+        0.0
+    };
+    Ok(Value::Bool(
+        (a - b).abs() <= (rel_tol * a.abs().max(b.abs())).max(abs_tol),
+    ))
+}
+
+// ── System.utils.JSON ───────────────────────────────────────────────────
+
+fn json_namespace() -> Value {
+    ns(
+        "namespace JSON",
+        vec![
+            ("toJSON", native("JSON.toJSON", json_to_json)),
+            ("parse", native("JSON.parse", json_parse)),
+            // Alias used by some examples.
+            ("stringify", native("JSON.toJSON", json_to_json)),
+        ],
+    )
+}
+
+fn json_to_json(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(XError::runtime(
+            "JSON.toJSON(value, indent?) expects a value and an optional indent",
+        ));
+    }
+    let indent = match args.get(1) {
+        Some(Value::Int(n)) => Some((*n).clamp(0, 10) as usize),
+        Some(Value::Null) | Some(Value::Undefined) | None => None,
+        Some(other) => {
+            return Err(XError::typed(
+                format!(
+                    "JSON.toJSON indent must be an integer, got '{}'",
+                    value_type_name(other)
+                ),
+                "IllegalArgumentException",
+            ));
+        }
+    };
+    Ok(Value::string(json_stringify(&args[0], indent, 0)))
+}
+
+/// Serialize an X value as JSON (JS `JSON.stringify` semantics).
+fn json_stringify(value: &Value, indent: Option<usize>, depth: usize) -> String {
+    if depth > 64 {
+        return "null".to_string();
+    }
+    match value {
+        Value::Null | Value::Undefined => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(n) => n.to_string(),
+        Value::Float(f) => {
+            if f.is_finite() {
+                // Integers without a fractional part print without `.0`
+                // only when the float is integral and small enough.
+                if f.fract() == 0.0 && f.abs() < 1e21 {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        format!("{}", *f as i64)
+                    }
+                } else {
+                    crate::runtime::format_float(*f)
+                }
+            } else {
+                "null".to_string()
+            }
+        }
+        Value::Str(text) => json_quote(text),
+        Value::Array(items) => {
+            let items = items.borrow();
+            let parts: Vec<String> = items
+                .iter()
+                .map(|item| json_stringify(item, indent, depth + 1))
+                .collect();
+            join_compact("[", &parts, "]", indent, depth)
+        }
+        Value::Object(map) => {
+            let map = map.borrow();
+            let parts: Vec<String> = map
+                .iter()
+                .filter(|(_, v)| !matches!(v, Value::Function(_) | Value::Native(_)))
+                .map(|(key, v)| {
+                    let key_str = json_quote(&key.to_string());
+                    match indent {
+                        Some(space) => format!(
+                            "{}{}: {}",
+                            " ".repeat(space * (depth + 1)),
+                            key_str,
+                            json_stringify(v, indent, depth + 1)
+                        ),
+                        None => format!(
+                            "{}:{}",
+                            key_str,
+                            json_stringify(v, indent, depth + 1)
+                        ),
+                    }
+                })
+                .collect();
+            join_compact("{", &parts, "}", indent, depth)
+        }
+        // Functions / natives omit from objects, null inside arrays.
+        Value::Function(_) | Value::Native(_) | Value::Class(_) => "null".to_string(),
+        other => json_quote(&crate::runtime::stringify(other)),
+    }
+}
+
+fn join_compact(open: &str, parts: &[String], close: &str, indent: Option<usize>, depth: usize) -> String {
+    if parts.is_empty() {
+        return format!("{open}{close}");
+    }
+    match indent {
+        Some(space) => {
+            let pad = " ".repeat(space * (depth + 1));
+            let end_pad = " ".repeat(space * depth);
+            format!(
+                "{open}\n{}\n{end_pad}{close}",
+                parts.join(&format!(",\n{pad}"))
+            )
+        }
+        None => format!("{open}{}{close}", parts.join(",")),
+    }
+}
+
+fn json_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_parse(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 1 {
+        return Err(XError::runtime("JSON.parse(text) expects one argument"));
+    }
+    let Value::Str(text) = &args[0] else {
+        return Err(XError::typed(
+            format!(
+                "JSON.parse(text) expects a string, got '{}'",
+                value_type_name(&args[0])
+            ),
+            "IllegalArgumentException",
+        ));
+    };
+    let mut parser = JsonParser {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let value = parser.parse_value().map_err(|message| {
+        XError::typed(format!("JSON.parse failed: {message}"), "IllegalArgumentException")
+    })?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(XError::typed(
+            "JSON.parse failed: trailing characters",
+            "IllegalArgumentException",
+        ));
+    }
+    Ok(value)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl JsonParser<'_> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r') {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<Value, String> {
+        self.skip_ws();
+        match self.peek() {
+            None => Err("unexpected end of input".to_string()),
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => self.parse_string().map(Value::string),
+            Some(b't') => self.expect_literal("true").map(|()| Value::Bool(true)),
+            Some(b'f') => self.expect_literal("false").map(|()| Value::Bool(false)),
+            Some(b'n') => self.expect_literal("null").map(|()| Value::Null),
+            Some(_) => self.parse_number(),
+        }
+    }
+
+    fn expect_literal(&mut self, literal: &str) -> Result<(), String> {
+        if self.bytes[self.pos..].starts_with(literal.as_bytes()) {
+            self.pos += literal.len();
+            Ok(())
+        } else {
+            Err(format!("expected `{literal}`"))
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<Value, String> {
+        self.pos += 1; // '{'
+    // Filled only on native; wasm has no environment to enumerate, so the
+    // `mut` looks unused in the wasm32 build only.
+    #[allow(unused_mut)]
+    let mut map = ObjectMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Value::Object(Rc::new(RefCell::new(map))));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err("expected string key".to_string());
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected `:`".to_string());
+            }
+            self.pos += 1;
+            let value = self.parse_value()?;
+            map.set(ObjectKey::Str(Rc::from(key.as_str())), value);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("expected `,` or `}`".to_string()),
+            }
+        }
+        Ok(Value::Object(Rc::new(RefCell::new(map))))
+    }
+
+    fn parse_array(&mut self) -> Result<Value, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(Value::array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("expected `,` or `]`".to_string()),
+            }
+        }
+        Ok(Value::array(items))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1; // '"'
+        let mut out = String::new();
+        loop {
+            let byte = self.peek().ok_or("unterminated string")?;
+            match byte {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self.peek().ok_or("unterminated escape")?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'u' => {
+                            if self.pos + 4 > self.bytes.len() {
+                                return Err("invalid \\u escape".to_string());
+                            }
+                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                .map_err(|_| "invalid \\u escape".to_string())?;
+                            let code = u32::from_str_radix(hex, 16)
+                                .map_err(|_| "invalid \\u escape".to_string())?;
+                            self.pos += 4;
+                            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        }
+                        _ => return Err("invalid escape".to_string()),
+                    }
+                }
+                _ => {
+                    // Multi-byte UTF-8: copy the full sequence.
+                    let start = self.pos;
+                    let len = utf8_len(byte);
+                    if start + len > self.bytes.len() {
+                        return Err("invalid UTF-8".to_string());
+                    }
+                    let chunk = std::str::from_utf8(&self.bytes[start..start + len])
+                        .map_err(|_| "invalid UTF-8".to_string())?;
+                    out.push_str(chunk);
+                    self.pos += len;
+                }
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<Value, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid number".to_string())?;
+        if text.is_empty() || text == "-" {
+            return Err("invalid number".to_string());
+        }
+        if text.contains('.') || text.contains('e') || text.contains('E') {
+            text.parse::<f64>()
+                .map(Value::Float)
+                .map_err(|_| "invalid number".to_string())
+        } else {
+            text.parse::<i64>()
+                .map(Value::Int)
+                .or_else(|_| text.parse::<f64>().map(Value::Float))
+                .map_err(|_| "invalid number".to_string())
+        }
+    }
+}
+
+fn utf8_len(first: u8) -> usize {
+    match first {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    }
+}
+
+// ── System.process ──────────────────────────────────────────────────────
+
+/// `System.process.exit([code])` — stops the run with that exit code.
+///
+/// Implemented as a typed `SystemExit` error the host layer converts into
+/// `RunResult.exit_code` (Python raises `SystemExit` the same way).
+fn process_exit(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() > 1 {
+        return Err(XError::runtime(
+            "System.process.exit expects 0 or 1 argument",
+        ));
+    }
+    let code = match args.first() {
+        None => 0_i64,
+        Some(Value::Int(code)) => *code,
+        Some(Value::Float(f)) if f.fract() == 0.0 => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                *f as i64
+            }
+        }
+        Some(_) => {
+            return Err(XError::runtime(
+                "System.process.exit expects an integer exit code",
+            ));
+        }
+    };
+    Err(XError::typed(code.to_string(), "SystemExit"))
+}
+
+fn process_args(_host: &mut dyn NativeHost, _args: Vec<Value>) -> Result<Value, XError> {
+    // Reuse the `args` global the host seeded.
+    Err(XError::runtime(
+        "System.process.args is the same array as the `args` global",
+    ))
+}
+
+/// Snapshot of the host environment plus `has` / `all` helpers.
+///
+/// The wasm playground target has no host environment: `std::env::vars()`
+/// panics there (`unsupported::env`), so the snapshot loop is compiled
+/// out exactly like `FileSystem` — the namespace keeps its helpers and
+/// simply reports an empty environment.
+fn environment_namespace() -> Value {
+    let mut entries = ObjectMap::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    for (key, value) in std::env::vars() {
+        entries.set(ObjectKey::Str(Rc::from(key)), Value::string(value));
+    }
+    entries.set(
+        ObjectKey::Str(Rc::from("has")),
+        native("Environment.has", environment_has),
+    );
+    entries.set(
+        ObjectKey::Str(Rc::from("all")),
+        native("Environment.all", environment_all),
+    );
+    Value::Namespace(Rc::new(NamespaceValue {
+        label: Some("namespace Environment".to_string()),
+        entries: RefCell::new(entries),
+    }))
+}
+
+fn environment_has(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    match args.as_slice() {
+        [Value::Str(key)] => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Ok(Value::Bool(std::env::var(key.as_ref()).is_ok()))
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = key;
+                Ok(Value::Bool(false))
+            }
+        }
+        _ => Err(XError::runtime(
+            "Environment.has expects one string key",
+        )),
+    }
+}
+
+fn environment_all(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if !args.is_empty() {
+        return Err(XError::runtime("Environment.all expects no arguments"));
+    }
+    let mut map = ObjectMap::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    for (key, value) in std::env::vars() {
+        map.set(ObjectKey::Str(Rc::from(key)), Value::string(value));
+    }
+    Ok(Value::Object(Rc::new(RefCell::new(map))))
+}
+
+// ── System.concurrent.Async (await is a no-op here) ─────────────────────
+
+fn async_namespace() -> Value {
+    ns(
+        "namespace Async",
+        vec![
+            ("sleep", native("Async.sleep", sleep)),
+            ("run", native("Async.run", async_run)),
+        ],
+    )
+}
+
+/// `Async.run(fn)` — invoke `fn()` immediately and return its result
+/// (this VM has no event loop; the reference offloads to a thread).
+fn async_run(host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    match args.as_slice() {
+        [Value::Function(_)] | [Value::Native(_)] => {
+            // Natives cannot re-enter the VM to call the closure.
+            let _ = host;
+            Err(XError::runtime(
+                "Async.run(fn) requires calling fn from X code; use await fn() instead",
+            ))
+        }
+        _ => Err(XError::runtime(
+            "Async.run expects one function argument",
+        )),
+    }
+}
+
+// ── System.Throwable tree ───────────────────────────────────────────────
+
+/// Mirror of the builtin exception hierarchy as nested namespaces so
+/// `System.Throwable.Exception.IOException.HttpException` resolves, and
+/// leaves hold the same constructor natives the globals expose.
+fn throwable_namespace() -> Value {
+    // Child → parent pairs, mirroring `EXCEPTION_PARENTS` in `vm.rs`.
+    // We build bottom-up: leaves first, then wrap branches.
+    fn leaf(name: &'static str) -> Value {
+        native(name, exception_factory(name))
+    }
+
+    let io_exception = ns(
+        "namespace IOException",
+        vec![
+            ("FileSystemException", leaf("FileSystemException")),
+            ("HttpException", leaf("HttpException")),
+        ],
+    );
+    let runtime_exception = ns(
+        "namespace RuntimeException",
+        vec![
+            ("ArithmeticException", leaf("ArithmeticException")),
+            ("TypeException", leaf("TypeException")),
+            (
+                "IllegalArgumentException",
+                leaf("IllegalArgumentException"),
+            ),
+            (
+                "IndexOutOfBoundsException",
+                leaf("IndexOutOfBoundsException"),
+            ),
+        ],
+    );
+    let exception = ns(
+        "namespace Exception",
+        vec![
+            ("RuntimeException", runtime_exception),
+            ("IOException", io_exception),
+            ("DatabaseException", leaf("DatabaseException")),
+        ],
+    );
+    let error = ns(
+        "namespace Error",
+        vec![("DatabaseError", leaf("DatabaseError"))],
+    );
+    // Top-level `Throwable` in the System tree is a namespace (branches
+    // nest); the constructible `Throwable` class stays a global.
+    ns(
+        "namespace Throwable",
+        vec![("Error", error), ("Exception", exception)],
+    )
 }

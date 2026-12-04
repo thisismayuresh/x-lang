@@ -64,6 +64,12 @@ pub enum Op {
     /// An unbound slot raises `Name '…' is not defined` (assignment before
     /// the declaration does not write through to an outer binding).
     SetLocal(u16),
+    /// Overwrite local slot `slot` with the top of the stack (value stays)
+    /// without the use-before-init guard: compiler-allocated temporaries
+    /// share the slot namespace with named locals, and a later `let` may
+    /// reuse the slot (and rename it in `slot_names`) after the temp has
+    /// already stored — the guard must only apply to real name writes.
+    SetTemp(u16),
     /// Push the value captured in upvalue `slot`.
     GetUpvalue(u16),
     /// Like [`Op::GetUpvalue`] with the same unbound-cell fallback chain
@@ -351,6 +357,7 @@ impl Op {
             Self::GetLocal(_) => "GET_LOCAL",
             Self::GetLocalOr(_, _) => "GET_LOCAL_OR",
             Self::SetLocal(_) => "SET_LOCAL",
+            Self::SetTemp(_) => "SET_TEMP",
             Self::GetUpvalue(_) => "GET_UPVALUE",
             Self::GetUpvalueOr(_, _) => "GET_UPVALUE_OR",
             Self::SetUpvalue(_) => "SET_UPVALUE",

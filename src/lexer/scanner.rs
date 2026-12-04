@@ -490,6 +490,20 @@ impl<'source> Lexer<'source> {
                         }
                         return Ok(characters);
                     }
+                    InterpolationStatus::TooDeep => {
+                        // The reference gives up on the whole scan here (its
+                        // RecursionError unwinds out of `tokenize`), so report
+                        // at the interpolation's `{` and stop reading.
+                        self.record_error(
+                            "Template literals are nested too deeply".to_string(),
+                            interpolation_line,
+                            interpolation_column,
+                        )?;
+                        while !self.at_end() {
+                            characters.push(self.advance());
+                        }
+                        return Ok(characters);
+                    }
                 }
                 continue;
             }

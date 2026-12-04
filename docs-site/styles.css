@@ -16,6 +16,13 @@
     --output-bg: #f1f5f1;
     --output-border: #d4ddd4;
     --output-label: #3d5a45;
+    --error-text: #a33333;
+    --error-bg: #fbf2f1;
+    --error-border: #ecd7d4;
+    --fatal-text: #7a1f1f;
+    --fatal-bg: #fdecec;
+    --fatal-border: #e8b4b4;
+    --fatal-accent: #c0392b;
     --kw: #111111;
     --str: #1f6b39;
     --num: #a54a1c;
@@ -42,6 +49,13 @@
     --output-bg: #1a1f1a;
     --output-border: #2f3d30;
     --output-label: #93b39b;
+    --error-text: #e08585;
+    --error-bg: #241a1a;
+    --error-border: #4a2f2f;
+    --fatal-text: #f0b4b4;
+    --fatal-bg: #3a1a1a;
+    --fatal-border: #6b3030;
+    --fatal-accent: #c05050;
     --kw: #e7e7e5;
     --str: #8fca9f;
     --num: #e59a63;
@@ -162,6 +176,22 @@ pre {
 .theme-toggle:hover,
 .menu-toggle:hover {
     border-color: var(--muted);
+}
+
+/* Keyboard focus: a clear accent ring, without disturbing mouse clicks. */
+a:focus-visible,
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+[role="separator"]:focus-visible,
+[tabindex]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+/* Monaco draws its own focus indication; its offscreen textarea must not. */
+.monaco-editor textarea.inputarea:focus-visible {
+    outline: none;
 }
 
 .menu-toggle {

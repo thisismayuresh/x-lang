@@ -147,6 +147,9 @@ pub fn format_op(op: &Op, function: &FunctionProto) -> String {
                 .collect();
             format!("{mnemonic} {slot}  ; {}", steps.join(" -> "))
         }
+        Op::GetLocal(slot) | Op::SetLocal(slot) | Op::SetTemp(slot) | Op::InitLocal(slot) => {
+            format!("{mnemonic} {slot}")
+        }
         Op::MatchPattern(index, slot) | Op::Destructure(index, slot) => {
             let label = function.patterns.get(*index as usize).map_or_else(
                 || format!("<bad pattern {index}>"),

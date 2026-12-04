@@ -52,9 +52,13 @@ fn parse_errors_carry_kind_position_and_file() {
 fn lex_errors_report_kind_lex() {
     let result = run("print(\"unterminated");
     assert!(!result.ok);
-    assert_eq!(result.errors.len(), 1);
+    // The reference loader recovers the lexer and keeps parsing, so the
+    // unterminated string and the unclosed call are both reported.
+    assert_eq!(result.errors.len(), 2, "{:?}", result.errors);
     assert_eq!(result.errors[0].kind, "lex");
+    assert_eq!(result.errors[1].kind, "parse");
     assert_eq!(result.errors[0].file.as_deref(), Some("main.x"));
+    assert_eq!(result.errors[1].file.as_deref(), Some("main.x"));
 }
 
 #[test]
@@ -95,7 +99,7 @@ fn too_many_files_are_rejected() {
     assert!(!result.ok);
     assert_eq!(
         result.errors[0].message,
-        "At most 5 files are allowed in the playground"
+        "At most 5 files are allowed"
     );
 }
 
@@ -226,7 +230,9 @@ fn run_result_json_encodes_error_positions() {
     assert!(json.contains("\"line\":1"), "{json}");
     assert!(json.contains("\"file\":\"main.x\""), "{json}");
     assert!(json.contains("\"notes\":[]"), "{json}");
-    assert!(json.contains("\"endLine\":null"), "{json}");
+    // Parse errors underline the offending token (inclusive end columns).
+    assert!(json.contains("\"endLine\":1"), "{json}");
+    assert!(json.contains("\"endColumn\":9"), "{json}");
 }
 
 #[test]
@@ -239,4 +245,131 @@ fn format_result_json_keeps_the_source_on_failure() {
     );
     assert!(json.contains("\"error\":"), "{json}");
     assert!(!json.contains("not available"), "{json}");
+}
+
+#[test]
+fn integer_main_return_becomes_exit_code() {
+    let result = run("int function main() {\n    return 42;\n}");
+    assert!(result.ok, "errors: {:?}", result.errors);
+    assert_eq!(result.exit_code, Some(42));
+}
+
+#[test]
+fn void_main_yields_no_exit_code() {
+    let result = run("void function main() {\n    print(\"x\");\n}");
+    assert!(result.ok, "errors: {:?}", result.errors);
+    assert_eq!(result.exit_code, None);
+}
+
+#[test]
+fn program_args_reach_the_args_global() {
+    let source =
+        "int function main() {\n    print(args.length);\n    print(args[0]);\n    return 0;\n}";
+    let files = single(source);
+    let result = api::run_files_with(&files, Some("main.x"), &["a".into(), "b".into()], false);
+    assert!(result.ok, "errors: {:?}", result.errors);
+    assert_eq!(result.output, vec!["2".to_string(), "a".to_string()]);
+    assert_eq!(result.exit_code, Some(0));
+}
+
+#[test]
+fn playground_entry_point_still_sees_empty_args() {
+    let source = "print(args.length)";
+    let result = run(source);
+    assert!(result.ok, "errors: {:?}", result.errors);
+    assert_eq!(result.output, vec!["0".to_string()]);
+    assert_eq!(result.exit_code, None);
+}
+
+#[test]
+fn runtime_error_in_an_imported_file_names_that_file() {
+    let files = vec![
+        (
+            "main.x".to_string(),
+            "import util.boom\nvoid function main(){ boom() }\n".to_string(),
+        ),
+        (
+            "util.x".to_string(),
+            "export void function boom(){\nlet x = {a:1}\nprint(x.p)\n}\n".to_string(),
+        ),
+    ];
+    let result = run_files(&files, Some("main.x"));
+    assert!(!result.ok, "{:?}", result.errors);
+    assert_eq!(result.errors.len(), 1);
+    let error = &result.errors[0];
+    assert_eq!(error.kind, "runtime");
+    // The caret must name and underline the file the code came from,
+    // not the entry file (whose line 3 is unrelated text).
+    assert_eq!(error.file.as_deref(), Some("util.x"));
+    assert_eq!(error.line, Some(3));
+    assert_eq!(error.column, Some(7));
+    assert!(
+        error.message.contains("Object has no field 'p'"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn compile_error_in_an_imported_file_names_that_file() {
+    let files = vec![
+        (
+            "main.x".to_string(),
+            "import dup.thing\nvoid function main(){ thing() }\n".to_string(),
+        ),
+        (
+            "dup.x".to_string(),
+            "export void function thing(){\nlet a = 1\nlet a = 2\nprint(a)\n}\n".to_string(),
+        ),
+    ];
+    let result = run_files(&files, Some("main.x"));
+    assert!(!result.ok, "{:?}", result.errors);
+    assert_eq!(result.errors.len(), 1);
+    let error = &result.errors[0];
+    // Duplicate `let` is caught by the VM's InitLocal, so the kind is
+    // runtime — but the file must still be the imported one.
+    assert_eq!(error.kind, "runtime");
+    assert_eq!(error.file.as_deref(), Some("dup.x"));
+    assert_eq!(error.line, Some(3));
+    assert!(
+        error.message.contains("'a' is already declared"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn delete_errors_underline_the_target_not_the_call() {
+    let result = run("let o = {};\ndelete(o.a);");
+    assert!(!result.ok, "{:?}", result.errors);
+    assert_eq!(result.errors.len(), 1);
+    let error = &result.errors[0];
+    assert_eq!(error.line, Some(2));
+    assert_eq!(error.column, Some(8));
+    assert_eq!(error.end_line, Some(2));
+    assert_eq!(error.end_column, Some(10));
+    assert!(
+        error.message.contains("Cannot delete key a"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn optional_chain_errors_underline_the_base_expression() {
+    // The reference never re-locates during segment evaluation, so the
+    // caret sits on `o2`, not the whole `o2?[true]` chain.
+    let result = run("let o2 = {};\nprint(o2?[true]);");
+    assert!(!result.ok, "{:?}", result.errors);
+    assert_eq!(result.errors.len(), 1);
+    let error = &result.errors[0];
+    assert_eq!(error.line, Some(2));
+    assert_eq!(error.column, Some(7));
+    assert_eq!(error.end_line, Some(2));
+    assert_eq!(error.end_column, Some(8));
+    assert!(
+        error.message.contains("object keys must be strings"),
+        "{}",
+        error.message
+    );
 }

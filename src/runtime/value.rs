@@ -29,11 +29,25 @@ pub enum ObjectKey {
 impl ObjectKey {
     /// The key a runtime index value maps to, or `None` when the index
     /// type is rejected by object indexing (`bool` and everything else).
+    ///
+    /// Float keys are accepted here because object literals can store
+    /// them (`{1.5: v}`) and `in` membership compares like Python's dict.
     pub fn from_index(value: &Value) -> Option<Self> {
         match value {
             Value::Str(text) => Some(Self::Str(Rc::clone(text))),
             Value::Int(number) => Some(Self::Int(*number)),
             Value::Float(number) => Some(Self::Float(*number)),
+            _ => None,
+        }
+    }
+
+    /// The key a read/write/delete index maps to: strings and integers
+    /// only. The reference rejects every other type — including floats —
+    /// with `object keys must be strings` before touching the map.
+    pub fn from_access_index(value: &Value) -> Option<Self> {
+        match value {
+            Value::Str(text) => Some(Self::Str(Rc::clone(text))),
+            Value::Int(number) => Some(Self::Int(*number)),
             _ => None,
         }
     }
@@ -187,6 +201,10 @@ pub enum Value {
     Range(i64, i64, i64),
     /// A live `for`-loop iterator created by `Op::MakeIterator`.
     Iterator(Rc<RefCell<super::objects::IteratorState>>),
+    /// A builtin collection instance (`new Stack()`, `new HashMap()`, …).
+    Collection(Rc<crate::collections::CollectionValue>),
+    /// The collection "class" itself (`HashMap`, `Stack`, …).
+    CollectionClass(Rc<crate::collections::CollectionClass>),
     /// A pre-scanned local that has not executed its `let` yet.
     ///
     /// Direct code never reads an unbound slot (visibility hides it); a

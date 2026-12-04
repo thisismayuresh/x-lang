@@ -11,13 +11,23 @@ use std::collections::BTreeSet;
 pub struct Decl {
     pub kind: DeclKind,
     pub span: Span,
+    /// File this declaration was parsed from (the loader's file name).
+    ///
+    /// Import splicing merges declarations from many files into one
+    /// program; this field keeps their file identity so compile and
+    /// runtime diagnostics name the file the code was written in.
+    pub source_name: Option<String>,
 }
 
 impl Decl {
     /// Wraps a kind in a spanned declaration.
     #[must_use]
     pub fn new(kind: DeclKind, span: Span) -> Self {
-        Self { kind, span }
+        Self {
+            kind,
+            span,
+            source_name: None,
+        }
     }
 
     /// The declaration's modifiers, when its kind can carry any

@@ -460,24 +460,39 @@ window.X_COMPLETIONS = {
     ],
     io: [
       { text: "Console", type: "namespace", detail: "console helpers" },
-      { text: "FileSystem", type: "namespace", detail: "file system" },
       { text: "Network", type: "namespace", detail: "HTTP client" }
+    ],
+    Console: [
+      { text: "print", type: "method", detail: "Console.print(…values)" },
+      { text: "input", type: "method", detail: "Console.input(prompt?) → string" }
+    ],
+    Network: [
+      { text: "http", type: "namespace", detail: "System.io.Network.http" }
+    ],
+    http: [
+      { text: "fetch", type: "method", detail: "http.fetch(url, options?) — host builds only" }
+    ],
+    process: [
+      { text: "exit", type: "method", detail: "process.exit(code?)" },
+      { text: "args", type: "property", detail: "process.args → string[]" },
+      { text: "Environment", type: "namespace", detail: "process.Environment" }
+    ],
+    Environment: [
+      { text: "has", type: "method", detail: "Environment.has(name) → boolean" },
+      { text: "all", type: "method", detail: "Environment.all() → object" }
+    ],
+    Collections: [
+      { text: "Stack", type: "class", detail: "import System.utils.Collections.Stack" },
+      { text: "Queue", type: "class", detail: "import System.utils.Collections.Queue" },
+      { text: "HashMap", type: "class", detail: "import System.utils.Collections.HashMap" },
+      { text: "LinkedList", type: "class", detail: "import System.utils.Collections.LinkedList" },
+      { text: "List", type: "class", detail: "import System.utils.Collections.List" },
+      { text: "PriorityQueue", type: "class", detail: "import System.utils.Collections.PriorityQueue" },
+      { text: "Trie", type: "class", detail: "import System.utils.Collections.Trie" }
     ],
     JSON: [
       { text: "parse", type: "method", detail: "parse(text)" },
       { text: "toJSON", type: "method", detail: "toJSON(value, indent?)" }
-    ],
-    FileSystem: [
-      { text: "readText", type: "method", detail: "readText(path)" },
-      { text: "writeText", type: "method", detail: "writeText(path, text)" },
-      { text: "appendText", type: "method", detail: "appendText(path, text)" },
-      { text: "exists", type: "method", detail: "exists(path)" },
-      { text: "isFile", type: "method", detail: "isFile(path)" },
-      { text: "isDirectory", type: "method", detail: "isDirectory(path)" },
-      { text: "listDirectory", type: "method", detail: "listDirectory(path)" },
-      { text: "createDirectory", type: "method", detail: "createDirectory(path)" },
-      { text: "deleteFile", type: "method", detail: "deleteFile(path)" },
-      { text: "deleteDirectory", type: "method", detail: "deleteDirectory(path)" }
     ]
   },
 

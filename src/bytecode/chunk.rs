@@ -224,6 +224,13 @@ pub struct FunctionProto {
     pub end_lines: Vec<u32>,
     /// Source end-column for each entry of `code` (runtime-error caret).
     pub end_columns: Vec<u32>,
+    /// Source file for each entry of `code`: an index into `file_table`,
+    /// or `u32::MAX` when no file was recorded (synthetic instructions).
+    /// Spliced imports keep per-declaration file identity here so a
+    /// runtime fault names the file the code was written in.
+    pub file_ids: Vec<u32>,
+    /// Deduplicated source files referenced by `file_ids`.
+    pub file_table: Vec<Rc<str>>,
     pub constants: Vec<Constant>,
     /// Interned names referenced by global/property opcodes.
     pub names: Vec<String>,
@@ -325,6 +332,8 @@ impl FunctionProto {
             columns: Vec::new(),
             end_lines: Vec::new(),
             end_columns: Vec::new(),
+            file_ids: Vec::new(),
+            file_table: Vec::new(),
             constants: Vec::new(),
             names: Vec::new(),
             protos: Vec::new(),
@@ -347,7 +356,8 @@ impl FunctionProto {
     }
 
     /// Append `op` carrying the span from `(line, column)` to
-    /// `(end_line, end_column)` and return its index.
+    /// `(end_line, end_column)` and its source `file`, and return the
+    /// instruction's index.
     pub fn emit(
         &mut self,
         op: Op,
@@ -355,6 +365,7 @@ impl FunctionProto {
         column: u32,
         end_line: u32,
         end_column: u32,
+        file: Option<&str>,
     ) -> usize {
         let index = self.code.len();
         self.code.push(op);
@@ -362,7 +373,33 @@ impl FunctionProto {
         self.columns.push(column);
         self.end_lines.push(end_line);
         self.end_columns.push(end_column);
+        let file_id = self.intern_file(file);
+        self.file_ids.push(file_id);
         index
+    }
+
+    /// Intern `file` in this proto's file table and return its id
+    /// (`u32::MAX` for no file).
+    fn intern_file(&mut self, file: Option<&str>) -> u32 {
+        let Some(file) = file else {
+            return u32::MAX;
+        };
+        if let Some(index) = self.file_table.iter().position(|entry| entry.as_ref() == file) {
+            return table_index(index, "file");
+        }
+        self.file_table.push(Rc::from(file));
+        table_index(self.file_table.len() - 1, "file")
+    }
+
+    /// Source file of the instruction at `ip`, when one was recorded.
+    #[must_use]
+    pub fn file_at(&self, ip: usize) -> Option<&str> {
+        let id = *self.file_ids.get(ip)?;
+        if id == u32::MAX {
+            None
+        } else {
+            self.file_table.get(id as usize).map(|file| file.as_ref())
+        }
     }
 
     /// Intern `name` in this proto's name table and return its index.

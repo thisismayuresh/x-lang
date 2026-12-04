@@ -15,12 +15,106 @@ on its own (`vscode-xlang/package.json`).
 ## Current version
 
 - **`x-lang` crate — `0.2.0`** (`Cargo.toml`; the Python `x` CLI package
-  and `pyproject.toml` are gone — the `xrs` binary is not yet wired up)
+  and `pyproject.toml` are gone — the Rust `xrs` binary now implements
+  `run` / `check` / `format` / `version` / `help`)
 - **VS Code extension — `0.1.3`** (`vscode-xlang/package.json`; still
   spawns the Python language server)
 - In progress lands under **Unreleased** below.
 
 ## Unreleased
+
+### Language / interpreter
+
+- **HashMap read methods coerce keys like the reference.** Only `set`
+  validates a key's type; `get`, `has`, `remove`, `getOrDefault`,
+  `computeIf*`, and the `map`/`groupBy` callbacks now stringify the lookup
+  key with Python's `str()` instead of raising `Invalid key type …`. That
+  unlocks the reference's full key zoo — `null` → `"None"`, arrays/dicts/
+  ranges → their printed forms (`[1, 2]`, `{'a': 1}`, `range(0, 5)`),
+  instances → class + statics + fields (mutating a static strands the old
+  entry), builtins → their `BuiltinFunction(…)` text (a plain `"print"`
+  entry never collides with `print`), and exceptions split on the stamped
+  `stack` — fresh `Exception("x")` calls collide while caught ones miss.
+- **Bound methods compare like the reference.** `b1.twice === b2.twice` is
+  `true` for equal-content instances (the reference's `OverloadedFunction`
+  equality routes through the bound receiver), and bound methods used as
+  HashMap keys hash the same way.
+- **`range` stringify omits a default step.** `print(range(0, 5))` prints
+  `range(0, 5)` — not `range(0, 5, 1)` — matching the reference's text
+  (this is also the HashMap key form).
+- **Thrown exceptions carry `stack`, and throw locations follow the
+  reference's statement/expression rule.** A caught `throw` stamps
+  `at file:line:col` on the exception's `stack` (the first throw wins — a
+  rethrow keeps the original site); fresh `Exception("…")` calls and
+  factory natives start with an empty `stack`, and `.stack` reads `""` on
+  them rather than `null`. Location choice mirrors the reference's
+  `_set_location` walk: uncaught `throw foo()` underlines the call
+  expression while `throw 42` keeps the statement's span, and the stamped
+  `stack` agrees with the uncaught diagnostic.
+- **Falsy-null reads.** Reading a missing dictionary key with a plain
+  index (`freqMap["p"]`) returns `null` instead of raising, in both the
+  reference and the port; dot access (`obj.field`) stays strict and
+  raises, while sequences
+  stay strict: an out-of-range index, a non-integer array index, or
+  indexing `null` still raises (`Cannot access index … out of range…`,
+  `index must be an integer`, `null values are not indexable`). Optional
+  reads (`?[]`, `?.`) short-circuit to `undefined` — never `null` — and
+  `delete` still refuses a missing entry. Both READMEs gained a
+  “Reading keys, indices and fields” section for the three spellings.
+- **The full array-method set** — the twenty `Array.{name}` builtins of
+  the reference (`map`, `filter`, `reduce`, `forEach`, `find`, `some`,
+  `every`, `indexOf`, `contains`, `sort`, `reverse`, `slice`, `concat`,
+  `join`, `first`, `last`, `isEmpty`, `clear`, `push`, `pop`) now exist
+  on array values.
+  The twelve non-callback methods run as bound natives; the eight that
+  take callbacks (`map`/`filter`/`reduce`/`forEach`/`find`/`some`/
+  `every`/`sort`) re-enter the VM so user closures and overloads work,
+  are offered only the parameters they declare (a one-parameter
+  callback never sees the surplus index argument), and keep the
+  reference's error messages verbatim (`Array.map expects a callback
+  function`, `Array.reduce of an empty array requires an initial value`,
+  `Array.sort callback must return a number`, …). `sort()` without a
+  comparator uses the reference's natural order — numbers numerically,
+  then booleans, then strings, then printed forms — and is stable;
+  `reverse()` mutates in place and returns the same array; `slice`
+  counts negatives from the end; `join` turns `null`/`undefined` into
+  empty strings. The parity matrix (`tests/parity_matrix.rs`) is at
+  **100/100**.
+- **The three remaining parity gaps are fixed.** Static field
+  initialisers now run when the class is defined (`Counter.total = 0`
+  starts at `0`, a static declared without an initialiser reads back
+  as `null`). Reading a member off an enum type yields an enum member
+  wrapper — `print(Color.Green)` prints `Green`, `Color.Green == 1` is
+  false, `Color.Green == Color.Green` is true, `.value`/`.name` work,
+  and match/switch patterns compare member-to-member — exactly as the
+  reference does. Optional chaining on a non-null value no longer
+  underflows the stack: `s?.length`, `obj?.f?.()`, and `f?.(1)` all
+  evaluate, while the nullish short-circuit still yields `undefined`.
+- **The `System.utils.Collections` classes** — `HashMap`, `LinkedList`
+  (with the `List` alias), `Stack`, `Queue`, `PriorityQueue`, `Trie`, and
+  `Set` are constructible with `new` (imported as
+  `System.utils.Collections.X` or used from the short-name globals) and
+  used through instance methods, matching the reference: sequence
+  collections index like their data (`list[0]`, `map["key"]`, missing
+  keys read as `null`), `Set` rejects indexing, supports `in`, stringifies
+  as a sorted `{…}`, and keeps `_SetKey` identity/value membership;
+  `HashMap` coerces keys with Python's `str()` (`1.5` → `"1.5"`,
+  `true` → `"True"`); `PriorityQueue` accepts `"max"` or a comparator
+  function (comparators re-enter the VM during sift and `toArray`);
+  `LinkedList` inherits the callback array methods plus `groupBy`/
+  `partition`; `filter`/`map`/`reduce`/`computeIf*` swallow callback
+  failures like the reference's bare `except Exception`, while
+  `groupBy`/`partition` propagate them. The static style
+  (`Stack.create()`, `Stack.push(s, 1)`) raises the reference's error
+  messages verbatim. Covered by `tests/collections.rs` (39 cases,
+  goldens captured from the Python reference) and the
+  `examples/dsa_tests/*.x` goldens; one documented divergence —
+  `Set` iteration keeps insertion order where CPython walks its
+  hash table (Python's own tests only assert order-independent
+  results).
+- **Playground/WASM note** — `docs-site/xrs.wasm` was rebuilt for the
+  array methods, the collections, and the key/stack/throw-location
+  parity fixes; the browser playground runs the same implementation.
 
 ## 0.2.0 — Rust rewrite & WebAssembly playground (2026-12-01)
 
@@ -45,13 +139,35 @@ Branch: `feat/rust-compiler-and-wasm-playground`.
   merge, formatting, JSON encoding), the formatter pins
   (`tests/formatter.rs`), and a golden parse of every program under
   `examples/` (`tests/examples.rs`).
-- **Known gaps after the migration** — the `xrs` CLI binary
-  (`src/main.rs`) is a stub, so `x run` / `x check` / `x lint` and the
-  rest of the command surface below are not yet available from a terminal
+- **Known gaps after the migration** — the Rust `xrs` CLI implements
+  `run` (default for `x file.x`), `check`, `format`, `version`, and
+  `help`, but the rest of the command surface below (`lint`, `build`,
+  `compile`, `--watch`, `x.toml` config, `[scripts]`) is not yet wired up
   (run programs in the playground or through the test suite); the VS Code
   language server is still the Python script (see Editor / LSP); and the
   Rust crate has no type checker, so `check`-style type diagnostics are
   not yet reproduced outside the old Python pipeline.
+
+### CLI
+
+- **`xrs` is wired up** — `src/main.rs` implements `xrs [run] <file.x>
+  [args…]` (running a `.x` path is shorthand for `run`), `xrs check`
+  (lex + parse only, every recoverable error), `xrs format` (in-place
+  rewrite via `src/formatter.rs`; prints `already formatted` when the
+  text is unchanged), `xrs version`, and `xrs help`. Program arguments
+  after the file path seed the `args` string array (same as the
+  reference `x run file.x …`); `input()` reads process stdin when run
+  from a terminal (the playground still sees EOF). An integer returned
+  by `main` becomes the process exit code (0 when `main` is void);
+  errors print rustc-style on stderr and exit 1, bad usage exits 2.
+  A root-level `./x` launcher rebuilds `target/release/xrs` on demand
+  so `./x main.x` works straight from the project directory. Program
+  output is **streamed line-by-line to stdout as it is produced**
+  (`run_files_limited_stream` in `src/api.rs`), so an infinite generator
+  (e.g. `examples/aadhar`) shows rows live instead of buffering until
+  exit. Relative `FileSystem` paths resolve against the shell's working
+  directory — `const string CSV_FILE = "data.csv"` writes `./data.csv`
+  wherever you launch `x` from.
 
 ### Playground
 
@@ -69,6 +185,10 @@ Branch: `feat/rust-compiler-and-wasm-playground`.
   the Rust formatter (`src/formatter.rs`, a port of the reference
   token-stream printer) and replaces the buffer with the canonical source
   (or leaves it untouched and reports the error on a lex/parse failure).
+  **`System.io.FileSystem` is compiled out of `xrs.wasm`** (cfg-gated on
+  `target_arch = "wasm32")` in `src/builtins.rs`) — the browser sandbox has
+  no host filesystem, so the module is simply absent there; the CLI keeps
+  full file I/O. Playground completions no longer offer `FileSystem`.
 - **Migrating the playground from Pyodide to Rust made it dramatically
   faster.** Both runtimes were benchmarked head-to-head in Node on the same
   machine, loading the same X sources through the same JSON interface

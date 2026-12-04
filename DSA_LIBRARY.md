@@ -8,36 +8,23 @@ This document provides a comprehensive summary of the Data Structures and Algori
 
 ### Architecture
 
-The DSA library is implemented as built-in Python functions in the X interpreter (`xlang/interpreter.py`). Each data structure is exposed through a namespace under `System.utils.Collections`:
+The DSA library is implemented in the Rust runtime (`src/collections.rs`,
+dispatched by the bytecode VM). Each data structure is exposed through a namespace under `System.utils.Collections`:
 
 - `System.utils.Collections.HashMap`
-- `System.utils.Collections.LinkedList`
+- `System.utils.Collections.LinkedList` (also spelled `List`, a built-in alias)
 - `System.utils.Collections.Stack`
 - `System.utils.Collections.Queue`
 - `System.utils.Collections.PriorityQueue`
 - `System.utils.Collections.Trie`
+- `System.utils.Collections.Set`
 
 ### Configuration
 
-The collections feature is enabled by default in `xlang/config.py`:
-
-```python
-FEATURE_DEFAULTS = {
-    "collections": True,
-    # ... other features
-}
-```
-
-It can be disabled via command line:
-```sh
-x --feature collections=off file.x
-```
-
-Or in `x.toml`:
-```toml
-[features]
-collections = false
-```
+The collections are always available — the Rust CLI builds them in, and
+there is no `x.toml` feature loader yet, so the reference's
+`--feature collections=off` switch and `[features] collections = false`
+table entry are not honoured (features are always on).
 
 ## Data Structures
 
@@ -169,16 +156,20 @@ collections = false
 
 ### Error Handling
 
-All data structures implement robust error handling:
+All data structures validate their receiver and arguments and raise X
+runtime errors with the reference's wording:
 
-```python
-if not isinstance(hashmap, dict):
-    raise RuntimeErrorX("HashMap.set expects a HashMap instance")
+```x
+try {
+    new HashMap().set("k");
+} catch (e) {
+    print(e.message); // HashMap.set expects hashmap, key, and value arguments
+}
 ```
 
 - Type validation for all inputs
 - Clear, actionable error messages
-- X language-specific exceptions (not Python tracebacks)
+- X language exceptions (catchable in X, no host tracebacks)
 
 ### Documentation
 
@@ -198,6 +189,9 @@ Test files in `examples/dsa_tests/`:
 - `priorityqueue_test.x` - 6 comprehensive tests
 - `trie_test.x` - 9 comprehensive tests
 - `all_tests.x` - Quick smoke test for all structures
+
+The same outputs are asserted as goldens by `tests/collections.rs` (39
+tests) in the Rust port, captured from the reference implementation.
 
 ### Integration
 
@@ -254,30 +248,30 @@ The library integrates seamlessly with:
 
 ### Performance Improvements
 1. Use `collections.deque` for Queue (O(1) dequeue)
-2. Use `heapq` for PriorityQueue (O(log n) operations)
-3. Implement true linked structure for LinkedList
-4. Add caching for frequently accessed operations
+2. Implement true linked structure for LinkedList
+3. Add caching for frequently accessed operations
 
 ### Feature Additions
-1. Custom comparators for PriorityQueue
-2. Max-heap option for PriorityQueue
-3. Thread-safe variants
-4. Immutable/readonly variants
-5. Set data structure
-6. TreeSet/TreeMap (ordered collections)
-7. LinkedHashMap (insertion-order preserving)
-8. LRU Cache
-9. Bloom Filter
-10. Graph data structures
-11. Tree structures (BST, AVL, Red-Black)
-12. Union-Find (Disjoint Set)
-13. Advanced functional operations (groupBy, partition)
+1. Thread-safe variants
+2. Immutable/readonly variants
+3. TreeSet/TreeMap (ordered collections)
+4. LinkedHashMap (insertion-order preserving)
+5. LRU Cache
+6. Bloom Filter
+7. Graph data structures
+8. Tree structures (BST, AVL, Red-Black)
+9. Union-Find (Disjoint Set)
 
 ### API Improvements
 1. Serialization/deserialization
 2. More advanced Trie operations (wildcard search, regex)
 3. Batch operations
 4. Transaction support for multi-step operations
+
+Already delivered (kept out of the lists above): a true O(log n) binary
+heap for `PriorityQueue` (the reference uses Python's `heapq`; the port
+sifts), custom comparators, the `"max"` heap mode, the `Set` structure,
+and `groupBy`/`partition` on the sequence collections.
 
 ## Usage Examples
 

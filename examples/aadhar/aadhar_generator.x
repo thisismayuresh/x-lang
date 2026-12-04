@@ -4,6 +4,9 @@
 
 import System.utils.Math
 
+
+
+
 const integer[][] VERHOEFF_D = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
     [1, 2, 3, 4, 0, 6, 7, 8, 9, 5],
@@ -27,6 +30,7 @@ const integer[][] VERHOEFF_P = [
     [2, 7, 9, 3, 8, 0, 6, 4, 1, 5],
     [7, 0, 4, 6, 9, 1, 3, 2, 5, 8]
 ];
+
 
 boolean function isValidAadhar(string aadhar) {
     // /^\d{12}$/ — exactly twelve ASCII digits.
@@ -55,7 +59,7 @@ boolean function isValidAadhar(string aadhar) {
     return c == 0;
 }
 
-export string function getValidAadhar() {
+export async string function getValidAadhar() {
     let string aadhar = "";
     do {
         aadhar = "";

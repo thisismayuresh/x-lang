@@ -30,6 +30,7 @@ function requiredExports() {
     "xrs_reset",
     "xrs_set_entry",
     "xrs_add_file",
+    "xrs_set_config",
     "xrs_execute",
     "xrs_format",
     "xrs_result_len"
@@ -101,7 +102,7 @@ function takeResult(pointer) {
 
 /* ---- program execution ---- */
 
-function runProgram(files, entry) {
+function runProgram(files, entry, config) {
   wasm.xrs_reset();
   var staged = [];
   (files || []).forEach(function (file) {
@@ -113,6 +114,14 @@ function runProgram(files, entry) {
   var entryBuffer = allocString(entry || "main.x");
   wasm.xrs_set_entry(entryBuffer.pointer, entryBuffer.length);
   staged.push(entryBuffer);
+
+  // The panel's x.toml travels with every run; an absent/empty string
+  // clears back to the interpreter defaults. Parse failures come back
+  // from xrs_execute as an error block (file: x.toml), like the CLI's
+  // config-error report.
+  var configBuffer = allocString(String(config || ""));
+  wasm.xrs_set_config(configBuffer.pointer, configBuffer.length);
+  free(configBuffer);
 
   var started = performance.now();
   var pointer = wasm.xrs_execute();
@@ -160,7 +169,10 @@ self.addEventListener("message", async function (event) {
     if (data.type === "format") {
       post(id, { type: "result", result: formatSource(data.source, data.name) });
     } else {
-      post(id, { type: "result", result: runProgram(data.files, data.entry) });
+      post(id, {
+        type: "result",
+        result: runProgram(data.files, data.entry, data.config)
+      });
     }
   } catch (error) {
     post(id, {

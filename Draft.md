@@ -2027,9 +2027,10 @@ let string label = isReady ? "ready" : "waiting";
 ```
 
 Null-safe chains use `?.member`, `?.(arguments)`, and `?[index]`. An optional
-segment whose receiver is `null` short-circuits the remainder of that chain to
-`null`; safe indexing also returns `null` for an out-of-range sequence index or
-missing dictionary key. Invalid index types still report errors.
+segment whose receiver is `null` or `undefined` short-circuits the remainder
+of that chain to `undefined`; safe indexing also returns `undefined` for an
+out-of-range sequence index or missing dictionary key. Invalid index types
+still report errors.
 
 ```
 let name = user?.profile?.getName?.();
@@ -2037,9 +2038,9 @@ let first = users?[0];
 let maybeName = profiles?[0]?.name;
 ```
 
-Optional member access on a dictionary returns `null` when the property is
-absent. Optional calls do not evaluate their arguments when the callee is
-`null`.
+Optional member access on a dictionary returns `undefined` when the property
+is absent. Optional calls do not evaluate their arguments when the callee is
+`null` or `undefined`.
 
 The lexer recognizes `?[` as its own operator, distinct from a ternary `?`.
 Thus `condition ? [value] : fallback` remains a ternary expression.

@@ -35,8 +35,8 @@ build.
 | **`xrs.wasm`** | The `x-lang` crate (lexer → parser → compiler → VM) compiled to **WebAssembly** with `cargo build --release --target wasm32-unknown-unknown --lib`. Checked in at `docs-site/xrs.wasm`; exports the C-ABI (`xrs_alloc`, `xrs_execute`, `xrs_format`, …) that the worker calls. |
 | **ES-module Web Worker** | `docs-site/playground/worker.js` fetches and instantiates `xrs.wasm` off the main thread so an infinite loop can be terminated without freezing the tab. It is spawned as a **module** worker (`{ type: "module" }`). |
 | **Monaco editor** | Microsoft’s VS Code editor core, **vendored** under `docs-site/playground/monaco/` (no CDN). Light/dark (`vs` / `vs-dark`), X Monarch highlighting, auto-close brackets/quotes, completions. |
-| **Completions** | **Ctrl+Space** (or as you type): keywords, types, builtins, snippets **plus names declared across all open playground files** (variables, parameters, functions, classes/interfaces/enums, imports). After `.` the member list is picked from the receiver’s inferred type: catalog members (`let s = "hi"` → string methods, `let xs = [1]` → list methods), **user-declared enum members and class/interface fields** (`Gender.`, `IParticipantValue.` — including types imported from another file), and **object-literal keys** for `object`-inferred variables. Inside `import` the path completes: other open file names after `import `, that file’s exported declarations plus `*` after `import util.`, and exported-namespace members after `import util.Ns.`. Outside imports, `Ns.` offers a namespace’s declared members — including through a dotted `import util.Ns` binding, an `as` alias (`Shapes as S` → `S.`), and nested `A.B.` chains. Plain and type-position suggestions (after `: `, `extends`, `implements`, bare `let x = `, parameter annotations) scan **every open file**, so a type, function, import, or variable declared in another tab appears here too. Static catalog: `playground/completions.js`; declared-name/member scan and `importCompletions` in `playground.js`. |
-| **`x_lang::api`** | Thin Rust API (`run_files`, `format_source`, JSON encoding) in `src/api.rs`, exposed to the worker through the C-ABI in `src/wasm_api.rs`. It runs with the same default feature set as the crate — language features are configured through `x.toml` for the CLI, not toggled in the browser. |
+| **Completions** | **Ctrl+Space** (or as you type): keywords, types, builtins, snippets **plus names declared across all open playground files** (variables, parameters, functions, classes/interfaces/enums, imports). After `.` the member list is picked from the receiver’s inferred type: catalog members (`let s = "hi"` → string methods, `let xs = [1]` → list methods), **user-declared enum members and class/interface fields** (`Gender.`, `IParticipantValue.` — including types imported from another file), and **object-literal keys** for `object`-inferred variables. Inside an object-destructuring pattern (`let { | } = person`, `({ | } = person)`) the right-hand object/class field names are suggested (already-used keys are omitted), and typing at least `im` pins `import` above `implements`. Inside `import` the path completes: other open file names first after `import ` (sort order `0…`), then `System` and the static `System.…` paths (`System.io`, `System.utils.Math`, `System.concurrent.Lock`, … — `System.io.FileSystem` is omitted because the wasm build compiles it out), then that file’s exported declarations plus `*` last (`~~~`) after `import util.`, and exported-namespace members after `import util.Ns.`. Outside imports, `Ns.` offers a namespace’s declared members — including through a dotted `import util.Ns` binding, an `as` alias (`Shapes as S` → `S.`), and nested `A.B.` chains — and `System.` chains walk the member catalog at any depth (`System.io.Console.` → `print`, `input`; `System.process.` → `exit`, `args`, `Environment`). Known catalog names without a local declaration (`Console.`, `Math.`, `Stack.`) resolve straight to their member lists. Plain and type-position suggestions (after `: `, `extends`, `implements`, bare `let x = `, parameter annotations) scan **every open file**, so a type, function, import, or variable declared in another tab appears here too. Static catalog: `playground/completions.js`; declared-name/member scan and `importCompletions` in `playground.js`. |
+| **`x_lang::api`** | Thin Rust API (`run_files`, `format_source`, JSON encoding) in `src/api.rs`, exposed to the worker through the C-ABI in `src/wasm_api.rs`. By default it runs with the crate’s interpreter defaults; the playground’s **Config** panel edits a full `x.playground.toml` document as text, and the worker hands that string to `xrs_set_config` before every execute, so the browser parses and validates configuration with the same loader as the CLI (`config::config_from_str`) — including `strict_typing` enforcement via `run_files_with_config` → `src/strict_typing.rs` and the conservative static type pass in `src/type_checker.rs`. |
 
 ### How interpreter changes reach WASM
 
@@ -69,17 +69,59 @@ a rebuild always runs the new interpreter.
 - Drag the vertical splitter between the editor and the output pane.
 - Every launch starts clean on the **Hello, world** example — the playground
   no longer restores a previous session from `localStorage`. **Reset** at any
-  time returns to the same starter program.
+  time returns to the same starter program. (Only the Config dialog’s
+  `x.playground.toml` text persists across reloads, under
+  `x-playground-config`.)
+- **Config** (toolbar) opens a **modal dialog for the full
+  `x.playground.toml` document** — a monospace textarea with a **Preset**
+  picker (Default, Strict typing, All feature gates off) and
+  **Save**/**Cancel** buttons, seeded with the minimal `[features]`
+  document (`strict_typing = false`). Pick a preset or edit the text
+  directly — flip `strict_typing = true` to require explicit types on
+  every declaration — then **Save** (kept in `localStorage`; **Cancel**,
+  **×**, `Esc`, or clicking the backdrop reverts unsaved edits). The
+  saved text is sent with the next
+  **Run**. Save reports `Config saved — …` (and calls out `strict typing
+  on`), so the next run’s setting is visible without opening the dialog.
+  The worker passes the saved text to `xrs_set_config` on every run, and
+  the Rust side parses/validates it with the CLI’s loader. A malformed
+  document is refused and reported as an error block pointing at
+  `x.toml:line:col`; `strict_typing = true` runs the same enforcement
+  pass as the CLI (`src/strict_typing.rs`) and reports missing return
+  types, parameter types and variable types with the reference’s exact
+  messages and `= help:` lines. With `type_checker` on (the default),
+  `src/type_checker.rs` also rejects definite initializer, return,
+  assignment, and call-argument mismatches. The whole schema is editable — e.g. add
+  a `[run]` `args = [...]` section to seed the program’s `args` global
+  exactly like `x run`. Disabled features are enforced when the
+  worker parses the staged files (`Language feature '…' is disabled in
+  x.toml`). The seed matches the interpreter defaults, so an untouched
+  panel changes nothing.
 - Error lines get Monaco **markers** (squiggles) plus a rustc-style
   diagnostic in the output pane.
+- Windows narrower than 820px get a dismissible **wider-window** notice;
+  the layout still stacks and remains usable after “Continue anyway”.
 - The strip under the output pane is reserved for **fatal errors** (WASM
   boot failure, worker crash). Ordinary program errors stay in the
   `#errors` box above it, rendered like the CLI’s rustc-style blocks:
   `-->` location, the offending source line, a `^^^` caret, and any
-  `= note:` / `= help:` follow-ups the checker produced.
+  `= note:` / `= help:` follow-ups the checker produced — **coloured the
+  way the CLI colours a TTY**: bold red `error` label and caret run,
+  bold blue `-->`/`|` gutter, bold cyan line number, red trailing
+  message, cyan `= note:` and green `= help:` (all contrast-checked
+  ≥ 4.5:1 on the red block in both themes). The three
+  surfaces are colour-coded in both themes: plain program output on the
+  neutral green-tinted console background, `#errors` on its own
+  red-tinted block, and the fatal bar as a heavier red strip with a
+  solid accent edge and a bold `Fatal —` prefix so it never reads like
+  an ordinary diagnostic.
 
-Network and OS threads are not available inside the WebAssembly sandbox,
-so `System.io.Network` and thread demos will not run in the browser.
+Network, OS threads, and the **host filesystem** are not available inside
+the WebAssembly sandbox: `System.io.Network` and thread demos will not run
+in the browser, and `System.io.FileSystem` is compiled out of `xrs.wasm`
+entirely (the `filesystem` feature is off, matching the reference
+playground). A program that imports it fails at bind time with the usual
+`has no member 'FileSystem'` diagnostic. Use the CLI for file I/O.
 
 ### Serving the playground locally
 
@@ -131,11 +173,17 @@ cargo build --release
 cargo test --release
 ```
 
-The `xrs` CLI binary (`src/main.rs`) is not yet wired up; until it is, run
-programs in the [browser playground](playground.html) or through the test
-suite. The command reference below describes the intended CLI surface. The
-former Python package (`pyproject.toml`, `xlang/`) has been removed — there
-is nothing to `pip install`.
+The `xrs` CLI binary (`src/main.rs`) runs X programs from the terminal;
+an `./x` launcher at the repository root rebuilds it when `src/` changes
+and forwards its arguments (`./x main.x a b`, `./x check main.x`,
+`./x format main.x`, `./x version`, `./x help`). Bare `x` works once the
+repo is on your `PATH`. The command reference below is the full intended
+CLI surface; `lint`, `build`, `compile`, and `--watch`
+are **not yet implemented** in the Rust binary — the `x.toml`
+configuration surface is: discovery, `--config <path>`, `--no-config`,
+and `[scripts]`. The former Python package
+(`pyproject.toml`, `xlang/`) has been removed — there is nothing to
+`pip install`.
 
 ## Command-line interface
 
@@ -245,9 +293,10 @@ primitive_aliases = true
 
 Resolution runs in three layers, later ones winning:
 
-1. **Interpreter defaults** (the values the WASM playground and a bare
-   `x run` use): most features are on; the experimental `url_imports`,
-   `package_manager` and `strict_typing` are off, as is `primitive_aliases`.
+1. **Interpreter defaults** (the values a bare `x run` and the
+   playground’s Config panel start from): most features are on; the
+   experimental `url_imports`, `package_manager` and `strict_typing` are
+   off, as is `primitive_aliases`.
 2. **`[features]` in `x.toml`**, discovered upward from the working directory
    (or the source file's directory), overrides those defaults.
 3. **`--feature NAME=on|off`** on the command line overrides TOML. Repeat the
@@ -268,8 +317,12 @@ error: Language feature 'classes' is disabled in x.toml
 
 `--no-config` ignores `x.toml` entirely (defaults only) and
 `--config path/to/file.toml` selects a specific file, so a single project can
-keep several feature profiles. The browser playground is intentionally not a
-place to toggle features: it always runs the interpreter's default set.
+keep several feature profiles. The browser playground starts from the
+interpreter defaults and can override them by editing its full
+**`x.playground.toml`** document in the **Config** panel; that text is
+parsed with the same loader, disabled features are enforced while the
+worker parses the staged files, and `strict_typing = true` runs the same
+enforcement pass (`src/strict_typing.rs`) the CLI runs.
 
 The repository's [x.toml](./x.toml) demonstrates the schema:
 
@@ -894,6 +947,58 @@ the array is initialised, passed to a typed parameter, or written through
 program runs. Iterate arrays with [`for ... of`](#loops); `delete(values[1])`
 splices an element out and the array shrinks.
 
+Methods on arrays:
+
+- **Query** — `length`, `isEmpty()`, `first()`/`last()` (`null` when
+  empty), `indexOf(value)` (strict equality, `-1` when missing), and
+  `contains(value)`.
+- **Transform** — `map(callback)` and `filter(callback)` build a new
+  array, `reduce(callback, initial?)` folds to one value (an empty array
+  without an initial value is an error), `slice(start?, end?)` copies a
+  range with negatives counting from the end, and `concat(other)`
+  appends another array.
+- **In place** — `push(value)`/`pop()` append and remove (`pop` on an
+  empty array is an error), `clear()` empties, `reverse()` reverses and
+  returns the same array, and `sort()` orders naturally (numbers, then
+  booleans, then strings) or by a comparator that returns a
+  negative/zero/positive number and must return a number.
+- **Iterate** — `forEach(callback)` runs for side effects, `find`
+  returns the first truthy match or `null`, `some`/`every` test
+  existence/universality, and `join(separator?)` stringifies elements
+  with `,` by default (`null`/`undefined` become empty strings).
+
+Callbacks receive `(value, index)`; `reduce` receives
+`(accumulator, value, index)`; `sort`'s comparator receives
+`(left, right)`. A callback that declares fewer parameters is offered
+only what it declares, so `(n) => n * 2` works where the index would
+otherwise be a surplus argument.
+
+```x array-methods.x
+function main() {
+    let numbers = [3, 1, 2];
+    numbers.push(4);
+    print(numbers.sort().join(","));
+    print(numbers.map((n) => n * 2).filter((n) => n > 4));
+    print(numbers.reduce((total, n) => total + n, 0));
+    print(numbers.indexOf(3), numbers.contains(9));
+    print(numbers.first(), numbers.last(), numbers.isEmpty());
+    print(numbers.slice(1, 3).concat([99]).join("-"));
+    numbers.reverse();
+    numbers.clear();
+    print(numbers.length);
+}
+```
+
+```output
+1,2,3,4
+[6, 8]
+10
+2 false
+1 4 false
+2-3-99
+0
+```
+
 ## Objects
 
 Object literals use curly braces with identifier, string, or integer/float
@@ -983,13 +1088,16 @@ literals also support shorthand keys (`{id, status}`) and spread
 ## Optional chaining and ternary expressions
 
 Use `?.member`, `?.(arguments)`, and `?[index]` to stop a chain and return
-`null` when the value at that point is `null`. Optional member access also
-returns `null` for a missing dictionary property. Optional indexing returns
-`null` for an out-of-range sequence index or a missing dictionary key. For
+`undefined` when the value at that point is `null` or `undefined`. Optional
+member access also returns `undefined` for a missing dictionary property.
+Optional indexing returns `undefined` for an out-of-range sequence index or
+a missing dictionary key. For
 example, `users?[0]` is X's optional-index syntax; it does not require
 JavaScript's `users?.[0]` punctuation. A non-null value of the wrong kind and
 an invalid index type still report an error. Normal `users[0]` access remains
-strict and continues to report invalid indexes.
+strict and continues to report invalid indexes (and reads a missing
+dictionary key as `null` — see
+[Reading keys, indices and fields](#reading-keys-indices-and-fields)).
 
 ```x
 let users = ["Alice", "Bob"];
@@ -998,10 +1106,10 @@ let missing = null;
 let callback = null;
 
 print(users?[0]); // Alice
-print(typeOf(users?[5])); // object (the result is null)
+print(typeOf(users?[5])); // object (the result is undefined)
 print(profile?[0]?.name); // Ada
-print(typeOf(missing?.profile?.name)); // object (the result is null)
-print(callback?.()); // null; callback is not called
+print(typeOf(missing?.profile?.name)); // object (the result is undefined)
+print(callback?.()); // undefined; callback is not called
 
 let first = true ? users?[0] : "no user";
 ```
@@ -3079,6 +3187,25 @@ function main() {
 }
 ```
 
+### Reading keys, indices and fields
+
+Every read has three spellings with three strictness levels:
+
+- **`object.field` (dot) is strict.** An instance field or dictionary
+  property that is not there raises — `'Box' has no member 'label'`,
+  `Object has no field 'p'` — instead of quietly reading `null`.
+- **`container[index]` (plain index) reads a missing dictionary key as
+  `null`** — the falsy-null rule, so `freqMap["p"]` on a map without `"p"`
+  prints `null`. Sequences stay strict: an out-of-range array index raises
+  `Cannot access index 5: out of range for array of length 2`, a
+  non-integer index on an array raises `index must be an integer`, and
+  indexing `null` itself raises
+  `null values are not indexable`.
+- **`container?[index]` and `value?.field` (optional) short-circuit to
+  `undefined`** — never `null` — when the value at that point is
+  `null`/`undefined`, the member is missing, or the index is absent. See
+  [Optional chaining and ternary expressions](#optional-chaining-and-ternary-expressions).
+
 ### Deleting keys, indices and fields
 
 `delete(target)` removes exactly one entry and returns `true`. It is a
@@ -3115,16 +3242,21 @@ false
 | `array[index]`                 | Splices the element out — the array shrinks and later elements shift left. Negative indices work. |
 | `instance.field`               | Removes the field from that instance only; visibility rules still apply.                          |
 
-Delete is as strict as reading, which is what makes a deleted value report an
-error instead of quietly coming back:
+Delete never no-ops: a missing entry is an error even where the matching
+read would be lenient (a plain index of a missing dictionary key reads
+`null`, but deleting it raises), which is what makes a deleted value
+report instead of quietly coming back:
 
-- deleting a key, index, or field that is not there raises the error its read
-  would raise — `Cannot delete key p: object has no such key`,
+- deleting a key, index, or field that is not there raises
+  (`Cannot delete key p: object has no such key`,
   `Cannot delete index 3: out of range for array of length 2`,
-  `'Box' has no member 'label'` — so a second `delete(freqMap.p)` is
-  reported rather than allowed to do nothing;
-- reading something that was deleted raises the same errors
-  (`Object has no field 'p'`, `'Box' has no member 'label'`, out of range);
+  `'Box' has no member 'label'`) — so a second `delete(freqMap.p)` is
+  reported rather than allowed to do nothing, even though reading that
+  missing key plainly returns `null`;
+- reading a deleted entry follows the reading rules above — a dot read
+  raises (`Object has no field 'p'`, `'Box' has no member 'label'`), an
+  out-of-range index raises, and a plain index of the removed dictionary
+  key reads `null` like any missing key;
 - `delete` takes exactly one key or index expression: `delete(x)`, `delete(5)`,
   and `delete(f())` report `delete expects an object key or array index`, and
   `delete()` / `delete(a, b)` report the argument count;
@@ -3231,10 +3363,13 @@ Import the built-in file system class using the X module path:
 import System.io.FileSystem
 ```
 
-`System.io.FileSystem` is currently a built-in module supplied by the Python
+`System.io.FileSystem` is a built-in module supplied by the language
 runtime; it does not require a `System/io/FileSystem.x` file in the project.
 Paths are interpreted relative to the process working directory unless they
-are absolute. Text operations use UTF-8.
+are absolute (so `const string CSV_FILE = "data.csv"` writes `./data.csv`
+in whichever directory you launch `x` from — not next to the source file).
+Text operations use UTF-8. **CLI only:** the browser playground compiles
+`FileSystem` out of `xrs.wasm`, so it is unavailable in the sandbox.
 
 | Method            | Signature                                      | Behavior                                                                                  |
 | ----------------- | ---------------------------------------------- | ----------------------------------------------------------------------------------------- |
@@ -3785,6 +3920,17 @@ value
 | `reduce`           | `reduce(initial, reducer)`         | Reduces entries to single value              |
 | `putAll`           | `putAll(other)`                    | Copies all entries from other into this map  |
 
+**Keys:** `set` accepts only string, number, and boolean keys and stores
+them stringified, so `5` and `"5"` are one entry. Every other method —
+`get`, `has`, `remove`, `getOrDefault`, `computeIf*`, `map`, `groupBy`, …
+— never rejects a key: it applies Python's `str()` and looks that text up.
+`null` reads `"None"`, an array reads its printed form (`[1, 2]`), a range
+reads `range(0, 5)`, an instance key carries its class, statics, and fields
+(changing a static re-keys it), and a builtin uses its full
+`BuiltinFunction(…)` text — so `map.get(print)` never matches a plain
+`"print"` entry. Caught exceptions are told apart from fresh ones by their
+stamped `stack`.
+
 ### LinkedList
 
 ### LinkedList / List
@@ -3939,6 +4085,70 @@ print(pq.dequeue())  // 5
 | `clear`   | `clear()`        | Clears queue                   |
 | `toArray` | `toArray()`      | Converts to array              |
 
+### Set
+
+A hash set with value semantics for primitives and identity semantics for
+objects and arrays (equal-content literals added twice are two members;
+the same instance added twice stays one entry):
+
+```x
+import System.utils.Collections
+
+let Set<string> names = new Collections.Set()
+names.add("pear")
+names.add("apple")
+names.add("pear")            // duplicate — one entry
+
+print(names.size())          // 2
+print(names.has("fig"))      // false
+print(names.remove("apple")) // true
+print(names)                 // {pear}
+
+let Set<string> more = new Collections.Set()
+more.add("apple")
+more.add("fig")
+print(names.union(more).toArray())        // [apple, fig, pear] — sorted
+print(names.intersection(more).toArray()) // []
+print(names.difference(more).toArray())   // [pear]
+
+print("pear" in names)       // true — `in` is Set's membership operator
+```
+
+```output
+2
+false
+true
+{pear}
+[apple, fig, pear]
+[]
+[pear]
+true
+```
+
+**Set Methods:**
+
+| Method       | Signature       | Description                            |
+| ------------ | --------------- | -------------------------------------- |
+| `add`        | `add(value)`    | Adds a value (duplicates are ignored)  |
+| `has`        | `has(value)`    | Tests membership                       |
+| `remove`     | `remove(value)` | Removes a value; `true` when it was there |
+| `size`       | `size()`        | Returns member count                   |
+| `isEmpty`    | `isEmpty()`     | Checks if empty                        |
+| `clear`      | `clear()`       | Removes every member                   |
+| `toArray`    | `toArray()`     | Members as a sorted array              |
+| `union`      | `union(other)`  | New set with the members of both       |
+| `intersection` | `intersection(other)` | Members present in both sets      |
+| `difference` | `difference(other)` | Members of this set not in `other`  |
+
+`new Set()` starts empty and `new Set([1, 2])` seeds from an array — a
+non-iterable constructor argument rejects with
+`Set.create initial value must be iterable`. Indexing
+refuses (`Cannot access index 0: object values are not indexable`) — the
+set-like data lives behind `add`/`has`/`toArray`, and `for (let v in set)`
+iterates the members. The port keeps insertion order where CPython walks
+its hash table, so multi-member iteration order can differ from the
+reference (documented divergence; `toArray()` is sorted and comparable).
+
 ### Trie
 
 Prefix tree for efficient string operations:
@@ -4007,13 +4217,13 @@ This checklist covers both what is implemented and what remains. Items added or 
 
 #### Core API styles **[new]** ✅
 
-- [x] OOP instance style — `new Stack()` returns an instance; methods called as `stack.push(x)` (the only style — static calls are removed)
+- [x] OOP instance style — `new Stack()` returns an instance; methods called as `stack.push(x)` (the only style — static calls raise an error, e.g. `'Stack' is a class — construct with 'new Stack()'`)
 - [x] Inline import — `import System.utils.Collections.Stack` binds `Stack` directly
 - [x] Namespace import — `import System.utils.Collections` then `new Collections.Stack()`
 - [x] Full path without import — `new System.utils.Collections.Stack()` always works
 - [x] `List` as a built-in alias for `LinkedList` — `new List()` and `new LinkedList()` are identical
 - [x] Generic type annotations — `let List<Student> students = new List<Student>()` (hint only, not statically enforced yet)
-- [x] Short names globally available — `Stack`, `Queue`, `HashMap`, `LinkedList`, `List`, `PriorityQueue`, `Trie` without any import
+- [x] Short names globally available — `Stack`, `Queue`, `HashMap`, `LinkedList`, `List`, `PriorityQueue`, `Trie`, `Set` without any import
 - [x] Re-importing an already-bound name does not crash — `import System.utils.Collections.Stack` is safe even when `Stack` is already in scope
 
 #### HashMap ✅
@@ -4068,12 +4278,12 @@ This checklist covers both what is implemented and what remains. Items added or 
 #### PriorityQueue ✅
 
 - [x] OOP dot-call style **[new]**
-- [x] Automatic ordering (min-heap via sort)
+- [x] Automatic ordering — true binary heap (sift-up on enqueue, sift-down on dequeue)
 - [x] Peek at minimum element
 - [x] `size`, `isEmpty`, `clear`, `toArray`
-- [ ] True O(log n) binary heap — current implementation uses `list.sort()`, giving O(n log n) enqueue
-- [ ] Custom comparator support
-- [ ] Max-heap option
+- [x] True O(log n) binary heap — the reference uses Python's `heapq`; the port sifts directly (no sort-based enqueue)
+- [x] Custom comparator support — `new PriorityQueue((a, b) => a.length - b.length)` re-enters the VM during sift
+- [x] Max-heap option — `new PriorityQueue("max")`
 
 #### Trie ✅
 
@@ -4104,9 +4314,9 @@ This checklist covers both what is implemented and what remains. Items added or 
 ### Remaining Work (Collections)
 
 - [x] **Iterator protocol** — `for (Student s of students)` iterates the instance directly and the checker types `s` as `Student`
-- [ ] **True binary heap** for PriorityQueue — current sort-based approach is O(n log n) per enqueue
-- [ ] **Custom comparator** for PriorityQueue — `new PriorityQueue((a, b) => a.priority - b.priority)`
-- [ ] **Max-heap** option for PriorityQueue
+- [x] **True binary heap** for PriorityQueue — sift-up/sift-down, O(log n) enqueue (mirrors the reference's `heapq`)
+- [x] **Custom comparator** for PriorityQueue — `new PriorityQueue((a, b) => a.priority - b.priority)`
+- [x] **Max-heap** option for PriorityQueue — `new PriorityQueue("max")`
 - [x] **Static type enforcement** for generics — type parameters substitute and mismatched arguments are reported
 - [ ] **Immutable/frozen variants**
 - [ ] **`fromJSON()` reachable from X** for the extended collections (TreeMap/TreeSet/LinkedHashMap/LRUCache) — currently only callable from the Python embedding API
@@ -4574,11 +4784,15 @@ Implemented and currently demonstrated features:
 - [x] Fully-qualified catch types over importable `System.Throwable...`
       exception paths, and `JSON.stringify`-style `System.utils.JSON.toJSON`.
 
-The interpreter executes code dynamically, and `x check`, `x build`, and
-`x run` all run the static type checker first: declared types, interface
-conformance, definite assignment, and `strict_typing` rules become
-compile-time diagnostics printed before any statement executes. Runtime
-failures still stop execution at the point of failure.
+The interpreter executes code dynamically. `x run` applies the ported
+pre-execution checks first: the conservative static type pass in
+`src/type_checker.rs` rejects definite annotation/initializer, return,
+assignment, and call-argument mismatches, while `strict_typing` requires
+explicit annotations. The reference's full checker (generics, interface
+conformance, definite assignment, overloads) is not ported yet, so
+`x check` remains a lex/parse check and `x run` can still accept type
+errors the reference would reject. Runtime failures still stop execution
+at the point of failure.
 
 ### Diagnostics
 
@@ -4645,7 +4859,8 @@ colours.
 X is a local scripting language: an X program can do anything the user
 running it can do (read and write files through `System.io.FileSystem`, make
 network requests, spawn threads). Treat running untrusted X code like running
-an untrusted binary — use the browser playground (WebAssembly sandbox) or a
+an untrusted binary — use the browser playground (WebAssembly sandbox: no
+`FileSystem`, no network, no OS threads are compiled into `xrs.wasm`) or a
 container for untrusted input. Within that model the interpreter itself is
 hardened, and the test suite pins each property:
 
@@ -4737,8 +4952,8 @@ remaining implementation goals and documented constraints:
 
 ### Collections (see full list in [Collections Implementation Status](#collections-implementation-status))
 
-- [ ] True O(log n) binary heap for PriorityQueue
-- [ ] Custom comparator and max-heap for PriorityQueue
+- [x] True O(log n) binary heap for PriorityQueue
+- [x] Custom comparator and max-heap for PriorityQueue
 - [ ] TreeMap/TreeSet, LinkedHashMap, LRU Cache
 - [ ] Thread-safe collection wrappers
 - [ ] Serialization round-trip (`toJSON` / `fromJSON`)
@@ -4808,19 +5023,19 @@ be relied upon.
 ## Editor support (VS Code)
 
 A bundled extension in [`vscode-xlang/`](./vscode-xlang/) provides syntax
-highlighting, real-time type checking, completions, hover, go-to-definition and
-Find All References for `.x` files. It is installed as `xlang.xlang@0.1.0` and
+highlighting, diagnostics, completions, hover, go-to-definition and Find All
+References for `.x` files. It is installed as `xlang.xlang@0.1.5` and
 activates automatically when you open any `.x` file — no manual step, and
-nothing to re-do after a reboot.
+nothing to re-do after a reboot. Reload the VS Code window after upgrading so
+the bundled `xlsp` binary is restarted.
 
-Editor diagnostics are produced by the same `Lexer` → `Parser` →
-`TypeChecker` pipeline used by `x check`, and the server reads `x.toml` the
-same way, so the squiggles in the editor and the command-line output match.
-The document is loaded through `ModuleLoader`, so interfaces and classes
-brought in through `import` are visible — a class implementing an interface
-declared in another file no longer reports a false
-`implements unknown interface` error. The checker also rejects a value
-returned from a `void` function or method — previously that slipped through.
+Editor diagnostics come from the Rust `xlsp` server (`src/lsp/`): lexer and
+parser errors always show, compiler errors show on a clean parse, and the
+`strict_typing` walk runs when both `xlang.enableTypeChecking` and
+`xlang.strictTyping` are on. The conservative `src/type_checker.rs` pass is
+currently wired into `xrs run`/the playground, not the LSP. The server loads
+the document through the module loader, so classes and interfaces brought in
+through `import` are visible to completion and diagnostics.
 
 Go-to-definition (Ctrl+Click / F12) resolves functions, methods,
 constructors, parameters, fields, variables and enum members inside the
