@@ -433,8 +433,8 @@ fn create_aliases_and_initializers() {
 
 // ── examples/dsa_tests goldens (captured from the reference) ────────────
 
-fn run_example(path: &str, expected: &[&str]) {
-    let full = format!("{path}");
+fn run_example(name: &str, expected: &[&str]) {
+    let full = format!("{}/examples/dsa_tests/{name}", env!("CARGO_MANIFEST_DIR"));
     let source = std::fs::read_to_string(&full)
         .unwrap_or_else(|error| panic!("read {full}: {error}"));
     let result = run_files(
@@ -450,7 +450,7 @@ fn run_example(path: &str, expected: &[&str]) {
 #[test]
 fn dsa_all_tests() {
     run_example(
-        "/home/admin/Downloads/Personal/X-Rust/examples/dsa_tests/all_tests.x",
+        "all_tests.x",
         &[
     "=== Running All DSA Tests ===\n",
     "--- HashMap ---",
@@ -509,7 +509,7 @@ fn dsa_all_tests() {
 #[test]
 fn dsa_hashmap_test() {
     run_example(
-        "/home/admin/Downloads/Personal/X-Rust/examples/dsa_tests/hashmap_test.x",
+        "hashmap_test.x",
         &[
     "=== HashMap Tests ===",
     "\nTest 1: Basic operations",
@@ -560,7 +560,7 @@ fn dsa_hashmap_test() {
 #[test]
 fn dsa_import_test() {
     run_example(
-        "/home/admin/Downloads/Personal/X-Rust/examples/dsa_tests/import_test.x",
+        "import_test.x",
         &[
     "=== Testing Import Syntax ===",
     "HashMap with import: value",
@@ -575,7 +575,7 @@ fn dsa_import_test() {
 #[test]
 fn dsa_linkedlist_test() {
     run_example(
-        "/home/admin/Downloads/Personal/X-Rust/examples/dsa_tests/linkedlist_test.x",
+        "linkedlist_test.x",
         &[
     "=== LinkedList Tests ===",
     "\nTest 1: Basic operations",
@@ -630,7 +630,7 @@ fn dsa_linkedlist_test() {
 #[test]
 fn dsa_new_syntax_test() {
     run_example(
-        "/home/admin/Downloads/Personal/X-Rust/examples/dsa_tests/new_syntax_test.x",
+        "new_syntax_test.x",
         &[
     "=== Testing new Syntax ===",
     "Stack with new: second",
@@ -646,7 +646,7 @@ fn dsa_new_syntax_test() {
 #[test]
 fn dsa_priorityqueue_test() {
     run_example(
-        "/home/admin/Downloads/Personal/X-Rust/examples/dsa_tests/priorityqueue_test.x",
+        "priorityqueue_test.x",
         &[
     "=== PriorityQueue Tests ===",
     "\nTest 1: Basic operations with numbers",
@@ -689,7 +689,7 @@ fn dsa_priorityqueue_test() {
 #[test]
 fn dsa_queue_test() {
     run_example(
-        "/home/admin/Downloads/Personal/X-Rust/examples/dsa_tests/queue_test.x",
+        "queue_test.x",
         &[
     "=== Queue Tests ===",
     "\nTest 1: Basic operations",
@@ -726,7 +726,7 @@ fn dsa_queue_test() {
 #[test]
 fn dsa_stack_test() {
     run_example(
-        "/home/admin/Downloads/Personal/X-Rust/examples/dsa_tests/stack_test.x",
+        "stack_test.x",
         &[
     "=== Stack Tests ===",
     "\nTest 1: Basic operations",
@@ -763,7 +763,7 @@ fn dsa_stack_test() {
 #[test]
 fn dsa_trie_test() {
     run_example(
-        "/home/admin/Downloads/Personal/X-Rust/examples/dsa_tests/trie_test.x",
+        "trie_test.x",
         &[
     "=== Trie Tests ===",
     "\nTest 1: Basic insert and search",
