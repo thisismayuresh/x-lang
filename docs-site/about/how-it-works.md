@@ -115,7 +115,8 @@ Monaco (no CDN at runtime):
 2. The worker `fetch`es **`xrs.wasm`** — this repository's Rust
    lexer/parser/compiler/VM (`src/`) built as a WebAssembly library — and
    instantiates it with `WebAssembly.instantiate`. It verifies the C-ABI
-   exports (`xrs_alloc`, `xrs_execute`, `xrs_format`, …) before reporting
+   exports (`xrs_alloc`, `xrs_set_config`, `xrs_execute`, `xrs_format`, …)
+   before reporting
    ready. After changing anything under `src/`:
 
    ```sh
@@ -125,17 +126,46 @@ Monaco (no CDN at runtime):
 
    The worker fetches the binary with `cache: "no-store"`, so a reload
    after a rebuild always runs the new interpreter.
-3. **Run** (or Ctrl+Enter) posts the editor’s files to the worker, which
-   stages them through `xrs_add_file`/`xrs_set_entry` and calls
-   `xrs_execute`. The result is JSON from `x_lang::api::run_files`
-   (`src/api.rs`): printed lines, typed errors with line/file/column,
-   `notes`/`helps` follow-ups and the caret’s end span
-   (`endLine`/`endColumn`), and a duration measured in the worker.
-   `playground.js` renders each error exactly like the CLI
-   (`src/diagnostics.rs`): a rustc-style block with the `-->` location,
-   the offending source line, a `^^^` caret, and `= note:` / `= help:`
-   lines. It runs with the crate’s default feature set — features come
-   from `x.toml` for the CLI, never from a browser control. A 15s
+3. **Run** (or Ctrl+Enter) posts the editor’s files **and the Config
+   panel’s `x.playground.toml` text** to the worker, which stages the files
+   through `xrs_add_file`/`xrs_set_entry`, hands the configuration text
+   to `xrs_set_config`, and calls `xrs_execute`. The result is JSON from
+   `x_lang::api::run_files_with_config` (`src/api.rs`): printed lines, typed errors
+   with line/file/column, `notes`/`helps` follow-ups and the caret’s end
+   span (`endLine`/`endColumn`), and a duration measured in the worker.
+   `playground.js` builds each error as HTML spans, mirroring the CLI’s
+   `render_block` (`src/main.rs`) character for character: a rustc-style
+   block with the `-->` location, the offending source line, a `^^^`
+   caret, and `= note:` / `= help:` lines — **coloured the way the CLI
+   colours a TTY**: bold red `error` label and caret run, bold blue
+   `-->`/`|` gutter, bold cyan line number, red trailing message, cyan
+   `= note:` and green `= help:` (contrast-checked ≥ 4.5:1 on the
+   red-tinted `#errors` block in both themes). Configuration follows the
+   CLI’s loader (`config::config_from_str` in `src/config.rs`, compiled
+   into the wasm — no filesystem on the browser side): disabled
+   `[features]` are enforced while the staged files are parsed
+   (`Language feature '…' is disabled in x.toml`), a malformed document
+   is refused and reported as an error block pointing at
+   `x.toml:line:col`, and `strict_typing = true` runs the enforcement
+   pass (`src/strict_typing.rs`, the port of the reference’s
+   `_check_strict_typing` walk) before compilation — the same messages,
+   spans, `= help:` lines and `found N type error(s)` footer the CLI
+   prints. With `type_checker` on (the default), `src/type_checker.rs`
+   also runs a conservative pass over initializers, returns, assignments,
+   and call arguments, so definite mismatches fail before execution. The Config dialog is a **modal** with a **Preset picker**
+   (Default / Strict typing / All feature gates off) and **Save** /
+   **Cancel** buttons around the full `x.playground.toml` textarea;
+   Save persists the document under `x-playground-config`, Cancel (or
+   `Esc` / backdrop click) reverts unsaved edits, and the saved text
+   travels with the next run. Saving reports `Config saved — …` in the
+   toolbar status, and `strict_typing = true` is echoed as “strict typing
+   on” so it is obvious the run will enforce it. While the toolbar status
+   is busy (e.g. `Loading WebAssembly runtime…`) it shows a small **CSS
+   ring spinner** with a whitish head, vertically centred with the text in
+   both themes. The topbar grows and wraps instead of clipping its dense
+   toolbar on narrow windows; below 820px a dismissible dialog recommends
+   widening the window (the stacked layout still works via “Continue
+   anyway”). A 15s
    timeout restarts the worker if the program hangs. **Format** (Ctrl+S)
    calls `xrs_format`, which runs the Rust formatter
    (`src/formatter.rs` — a faithful port of the reference token-stream
@@ -146,7 +176,10 @@ Monaco (no CDN at runtime):
    same program (see the README’s playground section for the exact
    merge rules). Fatal infrastructure failures (WASM boot, worker
    crash) render in the
-   **fatal bar** under the output pane; program errors stay in `#errors`.
+   **fatal bar** under the output pane — a heavier, accent-edged red
+   strip labelled `Fatal —`; program errors stay in `#errors`, which
+   sits on its own red-tinted block below the neutral console
+   background that carries plain output.
 4. The editor is **Monaco** (VS Code’s editor core), vendored under
    `playground/monaco/` with the AMD loader — no CDN. An X Monarch
    tokenizer + language configuration provide highlighting and auto-close.
@@ -154,16 +187,26 @@ Monaco (no CDN at runtime):
    plus simple type inference (`inferVarType`) and declared-name/member
    scan (`collectDeclarations`) in `playground.js` — enum members,
    class/interface fields, and object-literal keys complete after `.`,
-   drawing on every open file so imported types work too. Namespaces are
+   drawing on every open file so imported types work too. Inside
+   `let { | } = person` (and assignment patterns) the target's object or
+   class field names are suggested, and a 2+ character `im` prefix ranks
+   `import` above `implements`. Namespaces are
    scanned with their bodies: `Ns.` offers the namespace's declared
    members (also via dotted imports, `as` aliases, and nested `A.B.`
    chains). The plain and type-position pools (after `:`, `extends`,
    `implements`, in parameter annotations) also scan every open file —
    cross-file types, functions, imports, and variables complete in
-   whichever file you type. Inside an
+   whichever file you type.    Inside an
    `import` statement the path itself completes (`importCompletions`):
-   other open file names, then the target file's exports plus `*`, then
-   the members of one of its exported namespaces. Up to five
+   other open file names first (sort order `0…`), then `System` and the
+   static `System.…` paths (`System.io`, `System.utils.Math`,
+   `System.concurrent.Lock`, … — `System.io.FileSystem` is omitted
+   because the wasm build compiles it out), then the target file's
+   exports plus `*` last (`~~~`). Known catalog names without a local
+   declaration (`Console.`, `Math.`, `Stack.`) resolve straight to
+   their member lists, and `System.` chains walk the member catalog at
+   any depth (`System.io.Console.` → `print`, `input`).
+   Up to five
    files live as
    Monaco models under a virtual `playground/` folder; the splitter
    between panes is draggable. Error lines use Monaco markers
@@ -173,9 +216,12 @@ See the main README section
 [Browser playground (WebAssembly)](../README.md) for the full technology
 stack and how interpreter edits are republished to WASM.
 
-Sandbox notes: there is no network or OS-thread support inside the
-WebAssembly build, so
-`System.io.Network` and thread demos will not run in the browser.
+Sandbox notes: there is no network, OS-thread, or host-filesystem support
+inside the
+WebAssembly build, so `System.io.Network`, thread demos, and
+`System.io.FileSystem` will not run in the browser (`FileSystem` is
+compiled out of `xrs.wasm` entirely — import it and you get the usual
+`has no member` error).
 
 ## Editing rules
 

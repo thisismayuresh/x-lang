@@ -42,6 +42,12 @@ pub struct Native {
     /// Display name (`"[function print]"`, overload messages, …).
     pub name: Rc<str>,
     pub func: NativeFn,
+    /// Set for bound array methods whose implementation must re-enter the
+    /// VM (callbacks): the interpreter intercepts calls before `func`.
+    pub array_method: Option<ArrayMethodBinding>,
+    /// Set for bound collection instance methods (`stack.push`): the
+    /// interpreter dispatches on the receiver's kind and method name.
+    pub collection_method: Option<CollectionMethodBinding>,
 }
 
 impl Native {
@@ -53,8 +59,43 @@ impl Native {
         Self {
             name: Rc::from(name.into().into_boxed_str()),
             func: Rc::new(func),
+            array_method: None,
+            collection_method: None,
         }
     }
+}
+
+/// Which VM-dispatched array method a bound native implements.
+///
+/// These eight need to call back into the VM (user closures), which a
+/// plain [`NativeFn`] cannot do; the interpreter routes them through
+/// `Vm::array_method_call`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayMethodKind {
+    Map,
+    Filter,
+    Reduce,
+    ForEach,
+    Find,
+    Some,
+    Every,
+    Sort,
+}
+
+/// A bound array-method receiver: the method kind plus the array the
+/// method was fetched from (`a.map` → receiver `a`).
+#[derive(Clone)]
+pub struct ArrayMethodBinding {
+    pub kind: ArrayMethodKind,
+    pub items: Rc<RefCell<Vec<Value>>>,
+}
+
+/// A bound collection instance method: the instance fetched from plus the
+/// method name (`stack.push` → receiver `stack`, method `"push"`).
+#[derive(Clone)]
+pub struct CollectionMethodBinding {
+    pub instance: Rc<crate::collections::CollectionValue>,
+    pub method: Rc<str>,
 }
 
 impl std::fmt::Debug for Native {
@@ -133,7 +174,7 @@ impl PartialEq for Closure {
         match (&self.bound_this, &other.bound_this) {
             (None, None) => {}
             (Some(a), Some(b)) => {
-                if !super::ops::strict_equal(a, b) {
+                if !receiver_equal(a, b) {
                     return false;
                 }
             }
@@ -145,6 +186,31 @@ impl PartialEq for Closure {
             _ => false,
         }
     }
+}
+
+/// Bound-receiver comparison for closures: `===` on instances is
+/// identity, but the reference's `XFunction` dataclass compares
+/// `bound_this` with the `XInstance` dataclass rule (same class, equal
+/// field contents) — `b1.m === b2.m` is true for equal-field instances.
+fn receiver_equal(left: &Value, right: &Value) -> bool {
+    if super::ops::strict_equal(left, right) {
+        return true;
+    }
+    match (left, right) {
+        (Value::Instance(a), Value::Instance(b)) => {
+            Rc::ptr_eq(&a.class, &b.class) && fields_equal(&a.fields.borrow(), &b.fields.borrow())
+        }
+        _ => false,
+    }
+}
+
+/// The reference's dict equality for instance fields: same entries
+/// regardless of insertion order, values compared with X `==`.
+fn fields_equal(left: &ObjectMap, right: &ObjectMap) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .all(|(key, value)| right.get(key).is_some_and(|other| super::ops::loose_equal(value, other)))
 }
 
 /// A same-name function overload group (the reference's list of
@@ -399,7 +465,11 @@ pub struct ExceptionValue {
     pub message: String,
     pub cause: Option<Value>,
     /// Single `at file:line:column` frame attached at throw time.
-    pub stack: Option<String>,
+    ///
+    /// [`RefCell`] so the throw-site stamp mutates through every shared
+    /// handle, like the reference's in-place `ThrownValue` stamping
+    /// (`let e = RuntimeException("y"); throw e;` — `e.stack` fills in).
+    pub stack: RefCell<Option<String>>,
 }
 
 impl ExceptionValue {
@@ -409,7 +479,7 @@ impl ExceptionValue {
             name: name.into(),
             message: message.into(),
             cause: None,
-            stack: None,
+            stack: RefCell::new(None),
         }
     }
 }

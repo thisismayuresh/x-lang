@@ -14,3 +14,6 @@ dist/
 node_modules/
 docs-site/about/project-ideas.md
 data.csv
+Todo.md
+vscode-xlang/server/xlsp
+vscode-xlang/server/xlsp.exe

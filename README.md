@@ -22,10 +22,31 @@ cargo build --release
 cargo test --release
 ```
 
-The `xrs` CLI binary (`src/main.rs`) is not yet wired up; until it is, run
-programs in the [browser playground](https://thisismayuresh.github.io/x-lang/playground.html)
-or through the test suite. The command reference below describes the
-intended CLI surface.
+The `xrs` CLI binary (`src/main.rs`) runs X programs from the terminal.
+The repo also ships an `./x` launcher at the root that rebuilds
+`target/release/xrs` when `src/` is newer and then forwards its arguments:
+
+```sh
+./x path/to/main.x [arguments...]   # or: cargo run --release -- path/to/main.x
+./x run path/to/main.x a b          # explicit `run`; args land in `args[]`
+./x check path/to/main.x            # lex + parse only
+./x format path/to/main.x           # rewrite in place with canonical style
+./x version
+./x help
+```
+
+To use the bare `x` name, put the repo on your `PATH`
+(`PATH=$PWD:$PATH`) or alias it (`alias x=$PWD/x`). Running `x file.x` is
+shorthand for `x run file.x`. The process exit code comes from an integer
+`main` returns (0 when `main` is void); errors print rustc-style
+(`error[kind]: message` + ` --> file:line:column`) on stderr and exit 1.
+
+The command reference below is the full intended CLI surface; `lint`,
+`build`, `compile`, and `--watch` are **not yet implemented** in the
+Rust `xrs` binary — those still describe the reference Python CLI
+(removed in 0.2.0) and the roadmap. The configuration surface is
+implemented: `x.toml` discovery, `--config <path>`, `--no-config`, and
+`[scripts]` (see Project configuration below).
 
 ## Command-line interface
 
@@ -280,6 +301,14 @@ Implemented and currently demonstrated features:
   It is declared in Python as `Object.delete`, is available unqualified with
   no import, returns `true`, and reports a target that is not there with the
   same error reading it would raise.
+- [x] Array methods — `length`, `add`, `push`, `pop`, `map`, `filter`,
+  `reduce`, `forEach`, `find`, `some`, `every`, `indexOf`, `contains`,
+  `sort` (natural order or a numeric comparator), `reverse`, `slice`,
+  `concat`, `join`, `first`, `last`, `isEmpty`, and `clear` — matching
+  the reference's `Array.{name}` builtins: callbacks receive
+  `(value, index)` and are offered only the parameters they declare,
+  `reduce` takes an optional initial value, `sort` is stable, and the
+  error messages are the reference's verbatim.
 - [x] Standalone functions, typed parameters, inferred/explicit return types,
   first-class function references, generic declaration/call syntax (with
   type-parameter substitution and inference at call sites, receiver, `new`,
@@ -362,11 +391,15 @@ Implemented and currently demonstrated features:
 - [x] Fully-qualified catch types over importable `System.Throwable...`
   exception paths, and `JSON.stringify`-style `System.utils.JSON.toJSON`.
 
-The interpreter executes code dynamically, and `x check`, `x build`, and
-`x run` all run the static type checker first: declared types, interface
-conformance, definite assignment, and `strict_typing` rules become
-compile-time diagnostics printed before any statement executes. Runtime
-failures still stop execution at the point of failure.
+The interpreter executes code dynamically. `x run` applies the ported
+pre-execution checks first: the conservative static type pass in
+`src/type_checker.rs` rejects definite annotation/initializer, return,
+assignment, and call-argument mismatches, while `strict_typing` requires
+explicit annotations. The reference's full checker (generics, interface
+conformance, definite assignment, overloads) is not ported yet, so
+`x check` remains a lex/parse check and `x run` can still accept type
+errors the reference would reject. Runtime failures still stop execution
+at the point of failure.
 
 ### Diagnostics
 
@@ -684,6 +717,25 @@ runtime the annotation performs the same structural check as
 matching types). TypeScript compilation emits an index signature:
 `interface Participants { [key: number]: { name: string; ... }; }`.
 
+### Reading keys, indices and fields
+
+Every read has three spellings with three strictness levels:
+
+- **`object.field` (dot) is strict.** An instance field or dictionary
+  property that is not there raises — `'Box' has no member 'label'`,
+  `Object has no field 'p'` — instead of quietly reading `null`.
+- **`container[index]` (plain index) reads a missing dictionary key as
+  `null`** — the falsy-null rule, so `freqMap["p"]` on a map without `"p"`
+  prints `null`. Sequences stay strict: an out-of-range array index raises
+  `Cannot access index 5: out of range for array of length 2`, a
+  non-integer index on an array raises `index must be an integer`, and
+  indexing `null` itself raises
+  `null values are not indexable`.
+- **`container?[index]` and `value?.field` (optional) short-circuit to
+  `undefined`** — never `null` — when the value at that point is
+  `null`/`undefined`, the member is missing, or the index is absent. See
+  [Optional chaining and ternary expressions](#optional-chaining-and-ternary-expressions).
+
 ### Deleting keys, indices and fields
 
 `delete(target)` removes exactly one entry and returns `true`. It is a
@@ -716,16 +768,21 @@ delete(box.label);          // that instance loses the field
 | `array[index]` | Splices the element out — the array shrinks and later elements shift left. Negative indices work. |
 | `instance.field` | Removes the field from that instance only; visibility rules still apply. |
 
-Delete is as strict as reading, which is what makes a deleted value report an
-error instead of quietly coming back:
+Delete never no-ops: a missing entry is an error even where the matching
+read would be lenient (a plain index of a missing dictionary key reads
+`null`, but deleting it raises), which is what makes a deleted value
+report instead of quietly coming back:
 
-- deleting a key, index, or field that is not there raises the error its read
-  would raise — `Cannot delete key p: object has no such key`,
+- deleting a key, index, or field that is not there raises
+  (`Cannot delete key p: object has no such key`,
   `Cannot delete index 3: out of range for array of length 2`,
-  `'Box' has no member 'label'` — so a second `delete(freqMap.p)` is
-  reported rather than allowed to do nothing;
-- reading something that was deleted raises the same errors
-  (`Object has no field 'p'`, `'Box' has no member 'label'`, out of range);
+  `'Box' has no member 'label'`) — so a second `delete(freqMap.p)` is
+  reported rather than allowed to do nothing, even though reading that
+  missing key plainly returns `null`;
+- reading a deleted entry follows the reading rules above — a dot read
+  raises (`Object has no field 'p'`, `'Box' has no member 'label'`), an
+  out-of-range index raises, and a plain index of the removed dictionary
+  key reads `null` like any missing key;
 - `delete` takes exactly one key or index expression: `delete(x)`, `delete(5)`,
   and `delete(f())` report `delete expects an object key or array index`, and
   `delete()` / `delete(a, b)` report the argument count;
@@ -748,13 +805,16 @@ print(counts); // {}
 ## Optional chaining and ternary expressions
 
 Use `?.member`, `?.(arguments)`, and `?[index]` to stop a chain and return
-`null` when the value at that point is `null`. Optional member access also
-returns `null` for a missing dictionary property. Optional indexing returns
-`null` for an out-of-range sequence index or a missing dictionary key. For
+`undefined` when the value at that point is `null` or `undefined`. Optional
+member access also returns `undefined` for a missing dictionary property.
+Optional indexing returns `undefined` for an out-of-range sequence index or
+a missing dictionary key. For
 example, `users?[0]` is X's optional-index syntax; it does not require
 JavaScript's `users?.[0]` punctuation. A non-null value of the wrong kind and
 an invalid index type still report an error. Normal `users[0]` access remains
-strict and continues to report invalid indexes.
+strict and continues to report invalid indexes (and reads a missing
+dictionary key as `null` — see
+[Reading keys, indices and fields](#reading-keys-indices-and-fields)).
 
 ```x
 let users = ["Alice", "Bob"];
@@ -763,10 +823,10 @@ let missing = null;
 let callback = null;
 
 print(users?[0]); // Alice
-print(typeOf(users?[5])); // object (the result is null)
+print(typeOf(users?[5])); // object (the result is undefined)
 print(profile?[0]?.name); // Maya
-print(typeOf(missing?.profile?.name)); // object (the result is null)
-print(callback?.()); // null; callback is not called
+print(typeOf(missing?.profile?.name)); // object (the result is undefined)
+print(callback?.()); // undefined; callback is not called
 
 let first = true ? users?[0] : "no user";
 ```
@@ -1244,10 +1304,13 @@ Import the built-in file system class using the X module path:
 import System.io.FileSystem
 ```
 
-`System.io.FileSystem` is currently a built-in module supplied by the Python
+`System.io.FileSystem` is a built-in module supplied by the language
 runtime; it does not require a `System/io/FileSystem.x` file in the project.
 Paths are interpreted relative to the process working directory unless they
-are absolute. Text operations use UTF-8.
+are absolute (so `const string CSV_FILE = "data.csv"` writes `./data.csv`
+in whichever directory you launch `x` from — not next to the source file).
+Text operations use UTF-8. **CLI only:** the browser playground compiles
+`FileSystem` out of `xrs.wasm`, so it is unavailable in the sandbox.
 
 | Method | Signature | Behavior |
 | --- | --- | --- |
@@ -1703,6 +1766,17 @@ map.set("key", "value")
 | `reduce` | `reduce(initial, reducer)` | Reduces entries to single value |
 | `putAll` | `putAll(other)` | Copies all entries from other into this map |
 
+**Keys:** `set` accepts only string, number, and boolean keys and stores
+them stringified, so `5` and `"5"` are one entry. Every other method —
+`get`, `has`, `remove`, `getOrDefault`, `computeIf*`, `map`, `groupBy`, …
+— never rejects a key: it applies Python's `str()` and looks that text up.
+`null` reads `"None"`, an array reads its printed form (`[1, 2]`), a range
+reads `range(0, 5)`, an instance key carries its class, statics, and fields
+(changing a static re-keys it), and a builtin uses its full
+`BuiltinFunction(…)` text — so `map.get(print)` never matches a plain
+`"print"` entry. Caught exceptions are told apart from fresh ones by their
+stamped `stack`.
+
 ### LinkedList
 
 ### LinkedList / List
@@ -1828,6 +1902,59 @@ print(pq.dequeue())  // 5
 | `clear` | `clear()` | Clears queue |
 | `toArray` | `toArray()` | Converts to array |
 
+### Set
+
+A hash set with value semantics for primitives and identity semantics for
+objects and arrays (equal-content literals added twice are two members;
+the same instance added twice stays one entry):
+
+```x
+import System.utils.Collections
+
+let Set<string> names = new Collections.Set()
+names.add("pear")
+names.add("apple")
+names.add("pear")            // duplicate — one entry
+
+print(names.size())          // 2
+print(names.has("fig"))      // false
+print(names.remove("apple")) // true
+print(names)                 // {pear}
+
+let Set<string> more = new Collections.Set()
+more.add("apple")
+more.add("fig")
+print(names.union(more).toArray())        // [apple, fig, pear] — sorted
+print(names.intersection(more).toArray()) // []
+print(names.difference(more).toArray())   // [pear]
+
+print("pear" in names)       // true — `in` is Set's membership operator
+```
+
+**Set Methods:**
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `add` | `add(value)` | Adds a value (duplicates are ignored) |
+| `has` | `has(value)` | Tests membership |
+| `remove` | `remove(value)` | Removes a value; `true` when it was there |
+| `size` | `size()` | Returns member count |
+| `isEmpty` | `isEmpty()` | Checks if empty |
+| `clear` | `clear()` | Removes every member |
+| `toArray` | `toArray()` | Members as a sorted array |
+| `union` | `union(other)` | New set with the members of both |
+| `intersection` | `intersection(other)` | Members present in both sets |
+| `difference` | `difference(other)` | Members of this set not in `other` |
+
+`new Set()` starts empty and `new Set([1, 2])` seeds from an array — a
+non-iterable constructor argument rejects with
+`Set.create initial value must be iterable`. Indexing
+refuses (`Cannot access index 0: object values are not indexable`) — the
+set-like data lives behind `add`/`has`/`toArray`, and `for (let v in set)`
+iterates the members. The port keeps insertion order where CPython walks
+its hash table, so multi-member iteration order can differ from the
+reference (documented divergence; `toArray()` is sorted and comparable).
+
 ### Trie
 
 Prefix tree for efficient string operations:
@@ -1886,13 +2013,13 @@ x run examples/dsa_tests/trie_test.x
 This checklist covers both what is implemented and what remains. Items added or fixed in the current session are marked **[new]**.
 
 #### Core API styles **[new]** ✅
-- [x] OOP instance style — `new Stack()` returns an instance; methods called as `stack.push(x)` (the only style — static calls are removed)
+- [x] OOP instance style — `new Stack()` returns an instance; methods called as `stack.push(x)` (the only style — static calls raise an error, e.g. `'Stack' is a class — construct with 'new Stack()'`)
 - [x] Inline import — `import System.utils.Collections.Stack` binds `Stack` directly
 - [x] Namespace import — `import System.utils.Collections` then `new Collections.Stack()`
 - [x] Full path without import — `new System.utils.Collections.Stack()` always works
 - [x] `List` as a built-in alias for `LinkedList` — `new List()` and `new LinkedList()` are identical
 - [x] Generic type annotations — `let List<Student> students = new List<Student>()` (hint only, not statically enforced yet)
-- [x] Short names globally available — `Stack`, `Queue`, `HashMap`, `LinkedList`, `List`, `PriorityQueue`, `Trie` without any import
+- [x] Short names globally available — `Stack`, `Queue`, `HashMap`, `LinkedList`, `List`, `PriorityQueue`, `Trie`, `Set` without any import
 - [x] Re-importing an already-bound name does not crash — `import System.utils.Collections.Stack` is safe even when `Stack` is already in scope
 
 #### HashMap ✅
@@ -1942,12 +2069,12 @@ This checklist covers both what is implemented and what remains. Items added or 
 
 #### PriorityQueue ✅
 - [x] OOP dot-call style **[new]**
-- [x] Automatic ordering (min-heap via sort)
+- [x] Automatic ordering — true binary heap (sift-up on enqueue, sift-down on dequeue)
 - [x] Peek at minimum element
 - [x] `size`, `isEmpty`, `clear`, `toArray`
-- [ ] True O(log n) binary heap — current implementation uses `list.sort()`, giving O(n log n) enqueue
-- [ ] Custom comparator support
-- [ ] Max-heap option
+- [x] True O(log n) binary heap — the reference uses Python's `heapq`; the port sifts directly (no sort-based enqueue)
+- [x] Custom comparator support — `new PriorityQueue((a, b) => a.length - b.length)` re-enters the VM during sift
+- [x] Max-heap option — `new PriorityQueue("max")`
 
 #### Trie ✅
 - [x] OOP dot-call style **[new]**
@@ -1977,9 +2104,9 @@ This checklist covers both what is implemented and what remains. Items added or 
 ### Remaining Work (Collections)
 
 - [x] **Iterator protocol** — `for (Student s of students)` iterates the instance directly and the checker types `s` as `Student`
-- [ ] **True binary heap** for PriorityQueue — current sort-based approach is O(n log n) per enqueue
-- [ ] **Custom comparator** for PriorityQueue — `new PriorityQueue((a, b) => a.priority - b.priority)`
-- [ ] **Max-heap** option for PriorityQueue
+- [x] **True binary heap** for PriorityQueue — sift-up/sift-down, O(log n) enqueue (mirrors the reference's `heapq`)
+- [x] **Custom comparator** for PriorityQueue — `new PriorityQueue((a, b) => a.priority - b.priority)`
+- [x] **Max-heap** option for PriorityQueue — `new PriorityQueue("max")`
 - [x] **Static type enforcement** for generics — type parameters substitute and mismatched arguments are reported
 - [ ] **Immutable/frozen variants**
 - [ ] **`fromJSON()` reachable from X** for the extended collections (TreeMap/TreeSet/LinkedHashMap/LRUCache) — currently only callable from the Python embedding API
@@ -3157,7 +3284,8 @@ indexing for some characters.
 X is a local scripting language: an X program can do anything the user
 running it can do (read and write files through `System.io.FileSystem`, make
 network requests, spawn threads). Treat running untrusted X code like running
-an untrusted binary — use the browser playground (WebAssembly sandbox) or a
+an untrusted binary — use the browser playground (WebAssembly sandbox: no
+`FileSystem`, no network, no OS threads are compiled into `xrs.wasm`) or a
 container for untrusted input. Within that model the interpreter itself is
 hardened, and the test suite pins each property:
 
@@ -3317,56 +3445,57 @@ be relied upon.
 
 ## Editor support (VS Code)
 
-> **Migration status:** the language implementation (`src/` — lexer, parser,
-> compiler, VM, formatter) is Rust, and the browser playground runs it via
-> WebAssembly. The VS Code extension's language server is **still the Python
-> script** `vscode-xlang/server/server.py`; a Rust port has been assessed
-> (see the changelog's Editor / LSP entry) but not started. TextMate
-> syntax highlighting in the extension is grammar-only and unaffected.
+The language implementation (`src/` — lexer, parser, compiler, VM, formatter)
+is Rust, and the browser playground runs it via WebAssembly. The VS Code
+extension's language server is **also Rust now**: the `xlsp` binary built
+from this repository (`cargo build --release --bin xlsp`, sources under
+`src/lsp/`, entry `src/bin/xlsp.rs`) speaks LSP over stdio. The old Python
+server (`vscode-xlang/server/server.py`, pygls) is legacy and no longer
+used. TextMate syntax highlighting in the extension is grammar-only and
+unaffected.
 
 A bundled extension in [`vscode-xlang/`](./vscode-xlang/) provides syntax
-highlighting, real-time type checking, completions, hover, go-to-definition and
-Find All References for `.x` files. It is installed as `xlang.xlang@0.1.0` and
-activates automatically when you open any `.x` file — no manual step, and
-nothing to re-do after a reboot.
+highlighting, real-time diagnostics, completions, hover, go-to-definition,
+Find All References and formatting for `.x` files. Install it as
+`xlang.xlang` and it activates automatically when you open any `.x` file —
+no manual step, and nothing to re-do after a reboot.
 
-Editor diagnostics are produced by the same `Lexer` → `Parser` →
-`TypeChecker` pipeline used by `x check`, and the server reads `x.toml` the
-same way, so the squiggles in the editor and the command-line output match.
-The document is loaded through `ModuleLoader`, so interfaces and classes
-brought in through `import` are visible — a class implementing an interface
-declared in another file no longer reports a false
-`implements unknown interface` error. The checker also rejects a value
-returned from a `void` function or method — previously that slipped through.
+Editor diagnostics come from the same `Lexer` → `Parser` → `compiler::compile`
+pipeline behind `x check`, with error recovery so one bad line does not hide
+the rest of the file; the strict type checker
+(`strict_typing::check`) joins in when `xlang.enableTypeChecking` and
+`xlang.strictTyping` are both enabled. Analysis is single-file: imports are
+not chased across buffers.
 
-Go-to-definition (Ctrl+Click / F12) resolves functions, methods,
-constructors, parameters, fields, variables and enum members inside the
-current file, not just type names, and crosses direct `import` statements:
-Ctrl+Click on an imported interface jumps to its `export interface` line in
-the declaring file. Find All References lists every whole-word use of the
-clicked name in the current document.
+Completions cover keywords, built-ins and snippets (the static catalog
+shared with the playground), every declaration in the current document, and
+type-aware `receiver.` members — after `let p = new Point();` the popup for
+`p.` lists `Point`'s fields and methods, and `new HashMap()` gets the real
+instance methods from the shared catalog. After `import ` the popup offers
+the standard library paths and sibling `.x` module basenames. Hover shows
+declaration details; Go to Definition and Find All References resolve within
+the current file; `textDocument/formatting` runs the repository's formatter.
 
-Completions are type-aware: every `let`/`const` binding is offered with its
-type in the popup (inferred from the initializer when un-annotated), and after
-`let p = new Point();` the popup for `p.` lists only `Point`'s fields and
-methods. The same holds for built-in types — `s.` on a `string` offers
-`toUpperCase`/`trim`/`split`, `names.` on an array offers `push`/`map`/`filter`,
-and `obj.` on an object offers `keys`/`values`/`entries` — so the popup follows
-the declared or inferred type of the receiver, not just classes. Import paths
-after `import System.` are filtered to what exists on disk.
-
-The extension's server is a Python script the editor spawns at startup. After
-editing [`vscode-xlang/server/server.py`](./vscode-xlang/server/server.py) the
-running editor still has the old copy, so repackage and reinstall it, then
-reload the window:
+The extension spawns `xlsp` at startup. Resolution order for the binary:
+`xlang.serverPath` setting → bundled `server/xlsp` → workspace
+`target/release/xlsp` → `target/debug/xlsp` → `vscode-xlang/server/xlsp` →
+the repository target one level above the extension → `PATH`. After editing
+the server or the extension, rebuild, bundle the native server, repackage
+and reload:
 
 ```sh
+cargo build --release --bin xlsp
 cd vscode-xlang
+npm run bundle-server          # copies target/release/xlsp -> server/xlsp
 npm run compile
 npx --yes @vscode/vsce package --allow-missing-repository --skip-license \
-    -o /tmp/opencode/xlang-0.1.0.vsix
-code --install-extension /tmp/opencode/xlang-0.1.0.vsix
+    -o /tmp/opencode/xlang-0.1.5.vsix
+code --install-extension /tmp/opencode/xlang-0.1.5.vsix --force
 ```
+
+The packaged `.vsix` embeds the platform-specific `xlsp`, so a fresh install
+works without a toolchain; build/bundle on each target OS (or set
+`xlang.serverPath` / put `xlsp` on `PATH`).
 
 Then `Ctrl/Cmd+Shift+P` → **Developer: Reload Window**. The reload is what
 makes VS Code drop the old server process and start the new one; without it
@@ -3375,10 +3504,9 @@ skip packaging entirely: open `vscode-xlang/` and press `F5` to launch an
 Extension Development Host against the source tree.
 
 See **[`vscode-xlang/README.md`](./vscode-xlang/README.md)** for the full
-report: architecture, every defect that was fixed, what was installed where,
-how to rebuild it, and the current limitations (go-to-definition resolves
-direct imports but does no scope analysis; Find All References is
-single-file and word-based).
+report: architecture, how the grammar and the server fit together, how to
+rebuild them, and the current limitations (single-file analysis, no
+`x.toml` discovery, no code actions, word-based Find All References).
 
 **[`INTROSPECTION.md`](./INTROSPECTION.md)** documents the proposed next step:
 the interpreter, the typechecker and the LSP each carry their own handwritten

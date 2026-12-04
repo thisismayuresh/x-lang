@@ -38,7 +38,6 @@ exports.deactivate = deactivate;
 const vscode = __importStar(require("vscode"));
 const path = __importStar(require("path"));
 const fs = __importStar(require("fs"));
-const child_process_1 = require("child_process");
 const node_1 = require("vscode-languageclient/node");
 let client;
 let outputChannel;
@@ -46,55 +45,48 @@ function log(message) {
     outputChannel?.appendLine(message);
     console.log(`[xlang] ${message}`);
 }
-function canImport(python, module) {
+function isFile(candidate) {
     try {
-        const result = (0, child_process_1.spawnSync)(python, ['-c', `import ${module}`], {
-            timeout: 5000,
-            windowsHide: true
-        });
-        return result.status === 0;
+        return fs.statSync(candidate).isFile();
     }
     catch {
         return false;
     }
 }
-function isExecutable(candidate) {
-    if (candidate.includes(path.sep) || path.isAbsolute(candidate)) {
-        return fs.existsSync(candidate);
-    }
-    return true;
-}
-function resolvePython(workspaceFolders) {
-    const configured = (vscode.workspace.getConfiguration('xlang').get('pythonPath') ?? '').trim();
-    if (configured) {
-        return configured;
-    }
-    const candidates = [];
-    for (const folder of workspaceFolders ?? []) {
-        const root = folder.uri.fsPath;
-        candidates.push(path.join(root, '.venv', 'bin', 'python'));
-        candidates.push(path.join(root, 'venv', 'bin', 'python'));
-        candidates.push(path.join(root, '.venv', 'Scripts', 'python.exe'));
-        candidates.push(path.join(root, 'venv', 'Scripts', 'python.exe'));
-    }
-    candidates.push('python3', 'python');
-    for (const candidate of candidates) {
-        if (!isExecutable(candidate)) {
-            continue;
-        }
-        if (canImport(candidate, 'pygls')) {
-            return candidate;
-        }
-    }
-    const firstExisting = candidates.find(c => c.includes(path.sep) && fs.existsSync(c));
-    return firstExisting ?? 'python3';
-}
-function resolveServerModule(context) {
+/**
+ * Resolve the `xlsp` server binary. Order:
+ *   1. `xlang.serverPath` setting
+ *   2. bundled `server/xlsp` inside the installed extension (the packaged
+ *      copy, so a fresh install works without a toolchain)
+ *   3. workspace `target/{release,debug}/xlsp` (building this repo)
+ *   4. workspace `vscode-xlang/server/xlsp`
+ *   5. extension parent `target/{release,debug}/xlsp` (F5 development host)
+ *   6. `xlsp` on PATH
+ */
+function resolveServerBinary(context) {
     const configured = (vscode.workspace.getConfiguration('xlang').get('serverPath') ?? '').trim();
     if (configured) {
         return configured;
     }
-    return context.asAbsolutePath(path.join('server', 'server.py'));
+    const exe = process.platform === 'win32' ? 'xlsp.exe' : 'xlsp';
+    const candidates = [context.asAbsolutePath(path.join('server', exe))];
+    for (const folder of vscode.workspace.workspaceFolders ?? []) {
+        const root = folder.uri.fsPath;
+        candidates.push(path.join(root, 'target', 'release', exe));
+        candidates.push(path.join(root, 'target', 'debug', exe));
+        candidates.push(path.join(root, 'vscode-xlang', 'server', exe));
+    }
+    // F5 launches the extension from `<repo>/vscode-xlang`, so the built
+    // binaries sit one directory up.
+    const repoRoot = path.dirname(context.extensionPath);
+    candidates.push(path.join(repoRoot, 'target', 'release', exe));
+    candidates.push(path.join(repoRoot, 'target', 'debug', exe));
+    for (const candidate of candidates) {
+        if (isFile(candidate)) {
+            return candidate;
+        }
+    }
+    return exe; // PATH lookup — spawn fails with a clear error if missing
 }
 function readSettings() {
     const config = vscode.workspace.getConfiguration('xlang');
@@ -103,48 +95,19 @@ function readSettings() {
         strictTyping: config.get('strictTyping', false)
     };
 }
-function buildServerEnv(workspaceFolders) {
-    const env = { ...process.env };
-    const roots = (workspaceFolders ?? []).map(folder => folder.uri.fsPath);
-    if (roots.length > 0) {
-        env.PYTHONPATH = env.PYTHONPATH
-            ? [...roots, env.PYTHONPATH].join(path.delimiter)
-            : roots.join(path.delimiter);
-    }
-    return env;
-}
-function activate(context) {
-    outputChannel = vscode.window.createOutputChannel('X Language', { log: true });
-    log('X Language extension activated');
-    const serverModule = resolveServerModule(context);
-    if (!fs.existsSync(serverModule)) {
-        vscode.window.showErrorMessage(`X Language server not found at ${serverModule}`);
-        return;
-    }
-    const workspaceFolders = vscode.workspace.workspaceFolders;
-    const python = resolvePython(workspaceFolders);
-    log(`Using interpreter: ${python}`);
-    log(`Using server: ${serverModule}`);
-    if (!canImport(python, 'pygls')) {
-        const message = `The Python interpreter used by X Language (${python}) is missing pygls. ` +
-            'Install it (pip install pygls lsprotocol) or set "xlang.pythonPath".';
-        log(message);
-        vscode.window.showWarningMessage(message);
-    }
-    const env = buildServerEnv(workspaceFolders);
-    const cwd = workspaceFolders?.[0]?.uri.fsPath;
+function startClient(context) {
+    const serverBinary = resolveServerBinary(context);
+    log(`Using server: ${serverBinary}`);
     const serverOptions = {
         run: {
-            command: python,
-            args: [serverModule],
-            transport: node_1.TransportKind.stdio,
-            options: { env, cwd }
+            command: serverBinary,
+            args: [],
+            transport: node_1.TransportKind.stdio
         },
         debug: {
-            command: python,
-            args: [serverModule],
-            transport: node_1.TransportKind.stdio,
-            options: { env, cwd }
+            command: serverBinary,
+            args: [],
+            transport: node_1.TransportKind.stdio
         }
     };
     const clientOptions = {
@@ -159,15 +122,24 @@ function activate(context) {
     client.start().then(() => log('X Language Server started'), (error) => {
         const message = error instanceof Error ? error.message : String(error);
         log(`X Language Server failed to start: ${message}`);
-        vscode.window.showErrorMessage(`X Language Server failed to start. See the "X Language" output channel for details.`);
+        vscode.window.showErrorMessage(`X Language Server failed to start (${serverBinary}). ` +
+            'Build it with "cargo build --release --bin xlsp", set "xlang.serverPath", ' +
+            'or see the "X Language" output channel for details.');
     });
+}
+function activate(context) {
+    outputChannel = vscode.window.createOutputChannel('X Language', { log: true });
+    log('X Language extension activated');
+    startClient(context);
     context.subscriptions.push(vscode.commands.registerCommand('xlang.restartServer', async () => {
-        if (!client) {
-            return;
-        }
         try {
-            await client.stop();
-            await client.start();
+            if (client) {
+                await client.stop();
+                client = undefined;
+            }
+            // Re-resolve the binary so a changed `xlang.serverPath`
+            // is picked up, not just the old process restarted.
+            startClient(context);
             vscode.window.showInformationMessage('X Language Server restarted');
         }
         catch (error) {
@@ -187,7 +159,7 @@ function activate(context) {
     }));
     context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => {
         if (e.affectsConfiguration('xlang')) {
-            if (e.affectsConfiguration('xlang.pythonPath') || e.affectsConfiguration('xlang.serverPath')) {
+            if (e.affectsConfiguration('xlang.serverPath')) {
                 void vscode.window.showInformationMessage('Restart the X Language Server to apply the new path.');
                 return;
             }

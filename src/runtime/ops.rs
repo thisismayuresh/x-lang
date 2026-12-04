@@ -55,6 +55,8 @@ pub fn strict_equal(left: &Value, right: &Value) -> bool {
         (Value::Native(a), Value::Native(b)) => a.name == b.name,
         (Value::Class(a), Value::Class(b)) => Rc::ptr_eq(a, b),
         (Value::Instance(a), Value::Instance(b)) => Rc::ptr_eq(a, b),
+        (Value::Collection(a), Value::Collection(b)) => Rc::ptr_eq(a, b),
+        (Value::CollectionClass(a), Value::CollectionClass(b)) => Rc::ptr_eq(a, b),
         (Value::Namespace(a), Value::Namespace(b)) => Rc::ptr_eq(a, b),
         (Value::Enum(a), Value::Enum(b)) => Rc::ptr_eq(a, b),
         (Value::Exception(a), Value::Exception(b)) => a == b,
@@ -171,6 +173,15 @@ pub fn string_to_number(text: &str) -> Option<Value> {
 
 // ── stringification ─────────────────────────────────────────────────────
 
+/// Python's `repr` for `range`: step `1` is omitted (`range(0, 5)`).
+pub fn range_repr(start: i64, stop: i64, step: i64) -> String {
+    if step == 1 {
+        format!("range({start}, {stop})")
+    } else {
+        format!("range({start}, {stop}, {step})")
+    }
+}
+
 /// Render any value the way Python's `str()` (and therefore X `print`)
 /// does.
 pub fn stringify(value: &Value) -> String {
@@ -216,7 +227,35 @@ fn stringify_within(value: &Value, seen: &mut Vec<usize>) -> String {
             format!("{{{}}}", rendered.join(", "))
         }
         Value::Instance(instance) => format!("[object {}]", instance.class.name),
+        Value::Collection(collection) => {
+            if collection.kind == crate::collections::CollectionKind::Set {
+                // Python stringifies a set as `{…}` sorted by `str`.
+                let pointer = Rc::as_ptr(collection) as usize;
+                if seen.contains(&pointer) {
+                    return "[Circular]".to_string();
+                }
+                seen.push(pointer);
+                let data = collection.data.borrow();
+                let mut values = match &*data {
+                    Value::Array(items) => items.borrow().clone(),
+                    _ => Vec::new(),
+                };
+                values.sort_by(|a, b| {
+                    crate::collections::py_str(a).cmp(&crate::collections::py_str(b))
+                });
+                let rendered: Vec<String> = values
+                    .iter()
+                    .map(|item| stringify_within(item, seen))
+                    .collect();
+                seen.pop();
+                format!("{{{}}}", rendered.join(", "))
+            } else {
+                let inner = collection.data.borrow().clone();
+                stringify_within(&inner, seen)
+            }
+        }
         Value::Class(class) => format!("[class {}]", class.name),
+        Value::CollectionClass(class) => format!("[class {}]", class.kind.name()),
         Value::EnumMember(member) => member.name().to_string(),
         Value::Enum(definition) => format!("[enum {}]", definition.name),
         Value::Exception(exception) => exception.message.clone(),
@@ -241,9 +280,7 @@ fn stringify_within(value: &Value, seen: &mut Vec<usize>) -> String {
         Value::Function(closure) => format!("[function {}]", closure.proto.name),
         Value::Overloaded(group) => format!("[function {}]", group.name),
         Value::Native(native) => format!("[function {}]", native.name),
-        Value::Range(start, stop, step) => {
-            format!("range({start}, {stop}, {step})")
-        }
+        Value::Range(start, stop, step) => range_repr(*start, *stop, *step),
         Value::Iterator(_) => "<iterator>".to_string(),
         Value::Super(super_value) => {
             format!("[object {}]", super_value.parent_class.name)
@@ -349,11 +386,30 @@ pub fn type_of(value: &Value) -> String {
         }
         Value::Native(_) | Value::Class(_) => "function".to_string(),
         Value::Array(_) => "Array".to_string(),
+        Value::Collection(collection) => collection.kind.name().to_string(),
         Value::Exception(exception) => exception.name.clone(),
         Value::Instance(instance) => instance.class.name.clone(),
         // `null`, `undefined`, super references, object literals, enums,
         // enum members, namespaces, and ranges all fall through here in
         // Python.
+        _ => "object".to_string(),
+    }
+}
+
+/// The reference's `_value_type_name`: the *error-message* spelling of a
+/// value's kind (`integer`, `float`, `null`, `undefined`, …). Deliberately
+/// different from [`type_of`] — `typeOf(1)` is `number`, but an error that
+/// names the value says `integer`.
+pub fn value_type_name(value: &Value) -> String {
+    match value {
+        Value::Undefined | Value::Unbound => "undefined".to_string(),
+        Value::Null => "null".to_string(),
+        Value::Bool(_) => "boolean".to_string(),
+        Value::Int(_) => "integer".to_string(),
+        Value::Float(_) => "float".to_string(),
+        Value::Str(_) => "string".to_string(),
+        Value::Array(_) => "array".to_string(),
+        Value::Instance(instance) => instance.class.name.clone(),
         _ => "object".to_string(),
     }
 }
@@ -562,16 +618,37 @@ pub fn contains(left: &Value, right: &Value) -> Result<bool, XError> {
             Value::Str(needle) => Ok(haystack.contains(needle.as_ref())),
             _ => Err(type_error("in")),
         },
-        Value::Object(map) => match ObjectKey::from_index(left) {
-            Some(key) => Ok(map.borrow().contains(&key)),
-            None => match left {
+        Value::Object(map) => {
+            let key = match left {
                 // Unhashable in Python: arrays and plain objects raise.
-                Value::Array(_) | Value::Object(_) => Err(type_error("in")),
-                // Hashable but never an object-literal key.
-                _ => Ok(false),
-            },
-        },
+                Value::Array(_) | Value::Object(_) => return Err(type_error("in")),
+                // Python dict membership: `True in {1: v}` is true
+                // because `True == 1` and they share a hash slot.
+                Value::Bool(flag) => ObjectKey::Int(i64::from(*flag)),
+                other => match ObjectKey::from_index(other) {
+                    Some(key) => key,
+                    // Hashable but never an object-literal key.
+                    None => return Ok(false),
+                },
+            };
+            Ok(map.borrow().contains(&key))
+        }
         Value::Super(super_value) => contains(left, &super_value.instance),
+        Value::Collection(collection) => {
+            if collection.kind != crate::collections::CollectionKind::Set {
+                // Only set instances support `in`; other collection kinds
+                // fall through to the reference's `left in right` TypeError.
+                return Err(type_error("in"));
+            }
+            let data = collection.data.borrow();
+            let Value::Array(items) = &*data else {
+                return Err(type_error("in"));
+            };
+            Ok(items
+                .borrow()
+                .iter()
+                .any(|item| crate::collections::set_key_eq(left, item)))
+        }
         Value::Range(start, stop, step) => match left.as_numeric().and_then(Numeric::as_int) {
             Some(number) => Ok(match step.cmp(&0) {
                 std::cmp::Ordering::Greater => number >= *start && number < *stop,

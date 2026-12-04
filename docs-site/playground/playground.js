@@ -18,6 +18,7 @@
   var activeRunId = 0;
   var runTimer = null;
   var bootMessageId = "boot";
+  var lastRunStrict = false;
   var project = { files: [{ name: DEFAULT_ENTRY, content: "" }], active: 0 };
   var suppressChange = false;
 
@@ -369,9 +370,67 @@
 
   /* ---------- status / output / markers ---------- */
 
+  // The React `Spinner` component uses an SVG (SVG has no conic gradient)
+  // and builds the fading tail from `steps` stacked arcs of increasing
+  // length and decreasing opacity. Reproduce it exactly here: layer m
+  // (1..steps) covers tailAngle * m / steps degrees with opacity 1 / m,
+  // so the combined opacity fades linearly from the opaque head to the
+  // transparent tail. Whitesmoke colour, flex-centred next to the label.
+  var statusSpinnerHtml = null;
+
+  function spinnerMarkup() {
+    var viewBox = 100;
+    var center = viewBox / 2;
+    var thickness = 10;
+    var radius = center - thickness / 2;
+    var circumference = 2 * Math.PI * radius;
+    var tailAngle = 270;
+    var steps = 48;
+    var reduceMotion = false;
+    try {
+      reduceMotion = window.matchMedia &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    } catch (ignore) { /* no matchMedia */ }
+    var arcs = [];
+    for (var m = 1; m <= steps; m += 1) {
+      var angle = (tailAngle * m) / steps;
+      var dash = (circumference * angle) / 360;
+      arcs.push(
+        '<circle r="' + radius + '" fill="none" stroke="currentColor" ' +
+        'stroke-width="' + thickness + '" ' +
+        'stroke-dasharray="' + dash.toFixed(4) + " " + circumference.toFixed(4) + '" ' +
+        'opacity="' + (1 / m).toFixed(4) + '" ' +
+        'transform="rotate(' + (-angle).toFixed(3) + ')"/>'
+      );
+    }
+    return '<span class="status-spinner" aria-hidden="true">' +
+      '<svg width="18" height="18" viewBox="0 0 ' + viewBox + " " + viewBox + '" ' +
+      'focusable="false" aria-hidden="true">' +
+      '<circle cx="' + center + '" cy="' + center + '" r="' + radius + '" ' +
+      'fill="none" stroke="currentColor" stroke-width="' + thickness + '" opacity="0.1"/>' +
+      '<g><animateTransform attributeName="transform" type="rotate" ' +
+      'from="0 ' + center + " " + center + '" to="360 ' + center + " " + center + '" ' +
+      'dur="' + (reduceMotion ? 2 : 1) + 's" repeatCount="indefinite"/>' +
+      '<g transform="translate(' + center + " " + center + ')">' +
+      arcs.join("") +
+      '<circle cx="' + radius + '" cy="0" r="' + thickness / 2 + '" fill="currentColor"/>' +
+      "</g></g></svg></span>";
+  }
+
   function setStatus(text, tone) {
-    els.status.textContent = text;
-    els.status.setAttribute("data-tone", tone || "idle");
+    var status = els.status;
+    if (statusSpinnerHtml === null) {
+      statusSpinnerHtml = spinnerMarkup();
+    }
+    status.textContent = "";
+    if ((tone || "idle") === "busy" && statusSpinnerHtml) {
+      status.insertAdjacentHTML("beforeend", statusSpinnerHtml);
+    }
+    var label = document.createElement("span");
+    label.id = "run-status-text";
+    label.textContent = text;
+    status.appendChild(label);
+    status.setAttribute("data-tone", tone || "idle");
   }
 
   function clearLinters() {
@@ -384,21 +443,39 @@
     }
   }
 
-  function markErrorLine(line) {
-    if (!line || line < 1 || !editor) {
+  function markError(error) {
+    if (!error || error.line == null || !editor) {
       return;
     }
     var model = editor.getModel();
-    if (!model || line > model.getLineCount()) {
+    if (!model || error.line < 1 || error.line > model.getLineCount()) {
       return;
     }
-    var maxCol = model.getLineMaxColumn(line);
+    var line = error.line;
+    var lineMax = model.getLineMaxColumn(line);
+    var startCol;
+    var endCol; // Monaco columns are exclusive; error ends are inclusive.
+    if (error.column == null) {
+      startCol = 1;
+      endCol = lineMax;
+    } else {
+      startCol = Math.max(1, error.column);
+      if (error.endLine === line && typeof error.endColumn === "number" &&
+          error.endColumn >= startCol) {
+        endCol = Math.min(lineMax, error.endColumn + 1);
+      } else {
+        endCol = startCol + 1;
+      }
+    }
+    if (endCol <= startCol) {
+      endCol = startCol + 1;
+    }
     monaco.editor.setModelMarkers(model, "x", [{
       startLineNumber: line,
       endLineNumber: line,
-      startColumn: 1,
-      endColumn: maxCol,
-      message: "Error on this line",
+      startColumn: startCol,
+      endColumn: endCol,
+      message: error.message || "Error",
       severity: monaco.MarkerSeverity.Error
     }]);
   }
@@ -425,30 +502,75 @@
     return out;
   }
 
+  /* HTML-escape user-supplied text (messages, file names, source lines)
+     before it goes into #errors as markup. */
+  function esc(text) {
+    return String(text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  /* Wrap a plain (unstructured) message in the CLI's bold-red label
+     colour — worker failures, timeouts, format errors. */
+  function diagPlain(text) {
+    return '<span class="diag-plain">' + esc(text) + "</span>";
+  }
+
   function hintLines(notes, helps, gutter) {
     var lines = [];
-    var prefix = gutter ? gutter + " " : "";
-    var continuation = gutter ? gutter + "   " : "  ";
-    [["note", notes], ["help", helps]].forEach(function (pair) {
-      (pair[1] || []).forEach(function (item) {
-        String(item).split("\n").forEach(function (text, index) {
-          if (index === 0) {
-            lines.push(text ? prefix + "= " + pair[0] + ": " + text
-                            : prefix + "= " + pair[0] + ":");
-          } else {
-            lines.push(text ? continuation + text : continuation.replace(/ +$/, ""));
-          }
+    var prefix = gutter ? esc(gutter) + " " : "";
+    var continuation = gutter ? esc(gutter) + "   " : "  ";
+    [["note", notes || [], "diag-note-label", "diag-note"],
+     ["help", helps || [], "diag-help-label", "diag-help"]].forEach(
+      function (pair) {
+        var kind = pair[0];
+        var items = pair[1];
+        var label = '<span class="' + pair[2] + '">' +
+          esc("= " + kind + ":") + "</span>";
+        items.forEach(function (item) {
+          String(item).split("\n").forEach(function (text, index) {
+            if (index === 0) {
+              lines.push(text
+                ? prefix + label + ' <span class="' + pair[3] + '">' +
+                  esc(text) + "</span>"
+                : prefix + label);
+            } else {
+              lines.push(text
+                ? continuation + '<span class="' + pair[3] + '">' +
+                  esc(text) + "</span>"
+                : continuation.replace(/ +$/, ""));
+            }
+          });
         });
-      });
-    });
+      }
+    );
     return lines;
   }
 
+  /* One rustc-style block, mirroring `render_block` in src/main.rs:
+     bold-red `error` label, bold-blue `-->`/`|` gutter, bold-cyan line
+     number, bold-red caret run with a red trailing message, and
+     cyan `= note:` / green `= help:` follow-ups. Returns HTML; every
+     dynamic fragment goes through esc(). */
   function renderDiagnostic(error) {
     var name = error.file || activeFile().name;
     var sourceText = fileContentFor(error.file);
     var sourceLines = sourceText ? sourceText.split("\n") : [];
-    var lines = ["error: " + error.message];
+    var messageLines = String(error.message == null ? "" : error.message)
+      .split("\n");
+    var label = '<span class="diag-label">error</span>';
+    var lines = [
+      messageLines[0]
+        ? label + ": " + esc(messageLines[0])
+        : label + ":"
+    ];
+    // Continuation lines indent under the label ("error" + ": ").
+    var headerIndent = " ".repeat(7);
+    for (var m = 1; m < messageLines.length; m++) {
+      lines.push(headerIndent + esc(messageLines[m]));
+    }
     var gutter = "";
     if (error.line != null) {
       gutter = " ".repeat(String(error.line).length);
@@ -456,27 +578,48 @@
       if (error.column != null) {
         location += ":" + error.column;
       }
-      lines.push(gutter + "--> " + location);
+      lines.push(esc(gutter) +
+        '<span class="diag-marker">--></span> ' + esc(location));
     } else {
-      lines.push("--> " + name);
+      lines.push('<span class="diag-marker">--></span> ' + esc(name));
     }
-    if (error.line != null && error.line >= 1 && error.line <= sourceLines.length) {
+    if (error.line != null && error.line >= 1 &&
+        error.line <= sourceLines.length) {
       var rawLine = sourceLines[error.line - 1];
       var column = Math.max(1, error.column || 1);
-      var endColumn = (error.endLine === error.line && error.endColumn != null)
-        ? Math.max(column + 1, error.endColumn)
-        : column + 1;
+      // End columns are inclusive (the reference's convention); a span
+      // that leaves the line collapses to one caret.
+      var endInclusive = column;
+      if (error.endLine === error.line && typeof error.endColumn === "number" &&
+          error.endColumn >= column) {
+        endInclusive = error.endColumn;
+      }
       var caretStart = expandTabs(rawLine.slice(0, column - 1)).length;
       var caretLength = Math.max(
         1,
-        expandTabs(rawLine.slice(column - 1, endColumn - 1)).length
+        expandTabs(rawLine.slice(column - 1, endInclusive)).length
       );
-      lines.push(gutter + " |");
-      lines.push(String(error.line) + " | " + expandTabs(rawLine));
+      var pipe = '<span class="diag-marker">|</span>';
+      lines.push(esc(gutter) + " " + pipe);
       lines.push(
-        gutter + " | " +
-        " ".repeat(caretStart) + "^".repeat(caretLength) + " " + error.message
+        '<span class="diag-lineno">' + esc(String(error.line)) + "</span> " +
+        pipe + " " + esc(expandTabs(rawLine))
       );
+      var base = esc(gutter) + " " + pipe + " " +
+        " ".repeat(caretStart);
+      var caret = '<span class="diag-caret">' +
+        "^".repeat(caretLength) + "</span>";
+      var first = messageLines[0] || "";
+      lines.push(
+        base + caret +
+        (first ? ' <span class="diag-msg">' + esc(first) + "</span>" : "")
+      );
+      for (var c = 1; c < messageLines.length; c++) {
+        var rest = messageLines[c];
+        lines.push(rest
+          ? base + '  <span class="diag-msg">' + esc(rest) + "</span>"
+          : (base + "  ").replace(/ +$/, ""));
+      }
     }
     return lines
       .concat(hintLines(error.notes, error.helps, gutter))
@@ -489,26 +632,31 @@
 
     if (result.output && result.output.length) {
       els.output.textContent = result.output.join("\n");
+      els.output.classList.remove("output-pane-empty");
     } else if (result.ok) {
       els.output.textContent = "(no output)";
+      els.output.classList.add("output-pane-empty");
+    } else {
+      els.output.classList.remove("output-pane-empty");
     }
 
     clearLinters();
     if (result.errors && result.errors.length) {
       var blocks = result.errors.map(function (error) {
         if (!error.file || error.file === activeFile().name) {
-          markErrorLine(error.line);
+          markError(error);
         }
         return renderDiagnostic(error);
       });
-      els.errors.textContent = blocks.join("\n\n");
+      els.errors.innerHTML = blocks.join("\n\n");
     }
 
     var ms = typeof result.durationMs === "number" ? result.durationMs : null;
+    var strictNote = lastRunStrict ? " (strict typing)" : "";
     if (result.ok) {
-      setStatus(ms != null ? "Finished in " + ms + " ms" : "Finished", "ok");
+      setStatus((ms != null ? "Finished in " + ms + " ms" : "Finished") + strictNote, "ok");
     } else {
-      setStatus(ms != null ? "Failed in " + ms + " ms" : "Failed", "error");
+      setStatus((ms != null ? "Failed in " + ms + " ms" : "Failed") + strictNote, "error");
     }
   }
 
@@ -519,8 +667,10 @@
       worker.terminate();
     }
     workerReady = false;
+    // Cache-bust per page load: worker.js changes (config protocol,
+    // C-ABI stages) must not be shadowed by a previously cached module.
     worker = new Worker(
-      "playground/worker.js?v=" + encodeURIComponent(window.X_PLAYGROUND_BUILD || String(Date.now())),
+      "playground/worker.js?v=" + String(Date.now()),
       { type: "module" }
     );
     worker.addEventListener("message", function (event) {
@@ -529,7 +679,8 @@
         if (data.type === "ready") {
           workerReady = true;
           clearFatal();
-          setStatus("Ready — press Run (Ctrl+Enter)", "idle");
+          updateConfigIndicator();
+          setStatus(idleStatus(), "idle");
           els.run.disabled = false;
         } else if (data.type === "error") {
           setStatus("Runtime failed to load", "error");
@@ -565,7 +716,7 @@
         }
       } else if (data.type === "error") {
         setStatus("Runner error", "error");
-        els.errors.textContent = data.message || String(data);
+        els.errors.innerHTML = diagPlain(data.message || String(data));
       }
     });
     worker.addEventListener("error", function (event) {
@@ -595,13 +746,17 @@
     if (els.format) {
       els.format.removeAttribute("data-busy");
     }
-    setStatus(workerReady ? "Running…" : "Loading WebAssembly runtime…", "busy");
+    var runConfig = configText();
+    lastRunStrict = configStrictEnabled(runConfig);
+    var running = workerReady ? "Running…" : "Loading WebAssembly runtime…";
+    setStatus(running + (lastRunStrict ? " (strict typing)" : ""), "busy");
 
     worker.postMessage({
       type: "run",
       id: activeRunId,
       files: collectFilesForRun(),
-      entry: entryFileName()
+      entry: entryFileName(),
+      config: runConfig
     });
 
     runTimer = setTimeout(function () {
@@ -609,8 +764,9 @@
         return;
       }
       setStatus("Stopped after " + RUN_TIMEOUT_MS / 1000 + "s (possible infinite loop)", "error");
-      els.errors.textContent =
-        "Execution timed out. The program was terminated so the page stays responsive.";
+      els.errors.innerHTML = diagPlain(
+        "Execution timed out. The program was terminated so the page stays responsive."
+      );
       els.output.textContent = "";
       spawnWorker();
       els.run.disabled = false;
@@ -623,7 +779,9 @@
     }
     if (!result || result.ok === false) {
       setStatus("Format failed", "error");
-      els.errors.textContent = (result && result.error) || "Could not format this file.";
+      els.errors.innerHTML = diagPlain(
+        (result && result.error) || "Could not format this file."
+      );
       return;
     }
     var formatted = result.source;
@@ -664,6 +822,237 @@
       source: activeFile().content || "",
       name: activeFile().name
     });
+  }
+
+  /* ---------- x.playground.toml modal ---------- */
+
+  // The dialog edits the full x.playground.toml document as plain text:
+  // what is in the textarea when Save is pressed travels to the worker as
+  // the run's config string (parsed there by `config_from_str`, the same
+  // loader `x run` uses) and persists for future sessions. Cancel (also
+  // Esc / backdrop click / ×) reverts to the last saved document. Seed
+  // with the one feature key the playground exposes today; the
+  // interpreter defaults cover everything else.
+  var CONFIG_STORAGE_KEY = "x-playground-config";
+  var CONFIG_SEED = "[features]\nstrict_typing = false\n";
+
+  // Preconfigured documents behind the modal's Preset picker.
+  var CONFIG_PRESETS = {
+    "default": CONFIG_SEED,
+    "strict": "[features]\nstrict_typing = true\n",
+    "gates": [
+      "[features]",
+      "strict_typing = false",
+      "spread = false",
+      "switch = false",
+      "pattern_matching = false",
+      "classes = false",
+      "arrow_functions = false",
+      ""
+    ].join("\n")
+  };
+
+  function configText() {
+    var editor = $("config-editor");
+    return editor ? editor.value : CONFIG_SEED;
+  }
+
+  // True when the `[features]` table sets `strict_typing = true`. Parsed
+  // line-by-line (rather than a loose regex) so the key only counts inside
+  // `[features]`, not under another table or in a comment.
+  function configStrictEnabled(text) {
+    var inFeatures = false;
+    var lines = String(text || "").split(/\r?\n/);
+    for (var i = 0; i < lines.length; i += 1) {
+      var line = lines[i].trim();
+      if (!line || line.charAt(0) === "#") {
+        continue;
+      }
+      var section = line.match(/^\[([^\]]+)\]/);
+      if (section) {
+        inFeatures = section[1].trim() === "features";
+        continue;
+      }
+      if (!inFeatures) {
+        continue;
+      }
+      var key = line.match(/^strict_typing\s*=\s*(true|false)\b/);
+      if (key) {
+        return key[1] === "true";
+      }
+    }
+    return false;
+  }
+
+  function updateConfigIndicator() {
+    var strict = configStrictEnabled(configText());
+    var toggle = $("config-toggle");
+    if (toggle) {
+      toggle.setAttribute("data-strict", strict ? "true" : "false");
+      toggle.title = strict
+        ? "Config — strict typing is ON for the next Run"
+        : "Edit x.playground.toml — applied to the next Run";
+    }
+    var badge = $("config-strict-badge");
+    if (badge) {
+      badge.hidden = !strict;
+    }
+  }
+
+  function idleStatus() {
+    return configStrictEnabled(configText())
+      ? "Ready — strict typing on — press Run (Ctrl+Enter)"
+      : "Ready — press Run (Ctrl+Enter)";
+  }
+
+  function saveConfigState() {
+    try {
+      localStorage.setItem(CONFIG_STORAGE_KEY, configText());
+    } catch (ignore) { /* private mode etc. */ }
+  }
+
+  function loadConfigState() {
+    try {
+      var raw = localStorage.getItem(CONFIG_STORAGE_KEY);
+      if (!raw) {
+        return null;
+      }
+      // Migrate the pre-textarea checkbox state (a JSON blob) to the
+      // minimal document, keeping only the feature the panel still owns.
+      if (raw.charAt(0) === "{") {
+        var legacy = JSON.parse(raw);
+        var strictOn = !!(legacy.features && legacy.features.strict_typing);
+        return "[features]\nstrict_typing = " + (strictOn ? "true" : "false") + "\n";
+      }
+      return raw;
+    } catch (ignore) {
+      return null;
+    }
+  }
+
+  function initViewportGate() {
+    var gate = $("viewport-gate");
+    var button = $("viewport-continue");
+    if (!gate || !button) {
+      return;
+    }
+    function dismissed() {
+      try {
+        return sessionStorage.getItem("x-playground-wide-ok") === "1";
+      } catch (error) {
+        return false;
+      }
+    }
+    function apply() {
+      gate.hidden = dismissed() || window.innerWidth >= 820;
+    }
+    button.addEventListener("click", function () {
+      try {
+        sessionStorage.setItem("x-playground-wide-ok", "1");
+      } catch (error) { /* ignore */ }
+      gate.hidden = true;
+    });
+    window.addEventListener("resize", apply);
+    apply();
+  }
+
+  function initConfigPanel() {
+    var toggle = $("config-toggle");
+    var modal = $("config-modal");
+    var editor = $("config-editor");
+    var preset = $("config-preset");
+    if (!toggle || !modal || !editor) {
+      return;
+    }
+    editor.value = loadConfigState() || CONFIG_SEED;
+    updateConfigIndicator();
+
+    function setOpen(open) {
+      modal.hidden = !open;
+      if (open) {
+        updateConfigIndicator();
+        editor.focus();
+      }
+    }
+
+    // Cancel = revert the textarea to the last saved document (Save /
+    // Save & Run are the only things that persist, so unsaved edits never
+    // leak into a Run that happens after the dialog is dismissed).
+    function close(revert) {
+      if (revert) {
+        editor.value = loadConfigState() || CONFIG_SEED;
+      }
+      setOpen(false);
+      toggle.focus();
+    }
+
+    function savedStatus() {
+      return configStrictEnabled(configText())
+        ? "Config saved — strict typing on. Press Run (Ctrl+Enter)."
+        : "Config saved — press Run (Ctrl+Enter).";
+    }
+
+    toggle.addEventListener("click", function () {
+      setOpen(modal.hidden);
+    });
+    editor.addEventListener("input", updateConfigIndicator);
+    var closeBtn = $("config-close");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", function () {
+        close(true);
+      });
+    }
+    var cancelBtn = $("config-cancel");
+    if (cancelBtn) {
+      cancelBtn.addEventListener("click", function () {
+        close(true);
+      });
+    }
+    var saveBtn = $("config-save");
+    if (saveBtn) {
+      saveBtn.addEventListener("click", function () {
+        saveConfigState();
+        close(false);
+        updateConfigIndicator();
+        setStatus(savedStatus(), "idle");
+      });
+    }
+    // Applying and running in one step removes the common "did Save take
+    // effect?" doubt: the strict errors (if any) appear immediately.
+    var applyRunBtn = $("config-apply-run");
+    if (applyRunBtn) {
+      applyRunBtn.addEventListener("click", function () {
+        saveConfigState();
+        close(false);
+        updateConfigIndicator();
+        run();
+      });
+    }
+    // Clicking the backdrop (the modal root itself, not the dialog)
+    // cancels, like a conventional dialog.
+    modal.addEventListener("mousedown", function (event) {
+      if (event.target === modal) {
+        close(true);
+      }
+    });
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && !modal.hidden) {
+        close(true);
+      }
+    });
+    if (preset) {
+      preset.addEventListener("change", function () {
+        var text = CONFIG_PRESETS[preset.value];
+        if (text) {
+          editor.value = text;
+        }
+        // Reset so the same preset can be re-applied; the textarea
+        // shows what was loaded and Cancel still reverts everything.
+        preset.value = "";
+        updateConfigIndicator();
+        editor.focus();
+      });
+    }
   }
 
   /* ---------- splitter ---------- */
@@ -910,6 +1299,54 @@
     return keys;
   }
 
+  // `let { | } = person;` / `({ | } = person);` — suggest the fields or
+  // object-literal keys of the binding on the right of the pattern.
+  function destructuringCompletions(linePrefix, line, content) {
+    var brace = linePrefix.lastIndexOf("{");
+    if (brace < 0 || linePrefix.slice(brace + 1).indexOf("}") !== -1) {
+      return null;
+    }
+    var before = linePrefix.slice(0, brace).replace(/\s+$/, "");
+    var keyword = /(?:^|\s)(?:let|const|var)$/.test(before);
+    if (!keyword && !/[,(]\s*$/.test(before)) {
+      return null;
+    }
+    var rest = line.slice(linePrefix.length).replace(/^\s+/, "");
+    rest = rest.replace(/^}\s*/, "").replace(/^\)\s*/, "").replace(/^=\s*/, "");
+    var target = /^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)/.exec(rest);
+    if (!target) {
+      return null;
+    }
+    var used = {};
+    linePrefix.slice(brace + 1).split(",").forEach(function (piece) {
+      var name = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(piece);
+      if (name && piece.indexOf("...") === -1) {
+        used[name[1]] = true;
+      }
+    });
+    var all = allProjectContent();
+    var root = target[1].split(".")[0];
+    var inferred = inferVarType(all, root);
+    var keys = objectLiteralKeys(all, root);
+    if (!keys.length && inferred && inferred !== "object") {
+      var decls = collectDeclarations(all);
+      var owner = decls.typeMembers[inferred];
+      if (owner && owner.members) {
+        keys = owner.members;
+      }
+    }
+    var seen = {};
+    var items = [];
+    keys.forEach(function (key) {
+      if (!key || used[key] || seen[key]) {
+        return;
+      }
+      seen[key] = true;
+      items.push({ text: key, type: "property", detail: "field" });
+    });
+    return items.length ? items : null;
+  }
+
   // All open playground files, so a type imported from another tab
   // still completes after `.`.
   function allProjectContent() {
@@ -1021,6 +1458,25 @@
     return items;
   }
 
+  /* Importable standard-library paths offered inside `import System.…`.
+     `System.io.FileSystem` is absent: the playground runs the wasm build,
+     where the FileSystem namespace is compiled out. */
+  var SYSTEM_IMPORT_PATHS = [
+    "System.io",
+    "System.utils",
+    "System.process",
+    "System.concurrent",
+    "System.io.Console",
+    "System.io.Network",
+    "System.io.Network.http",
+    "System.utils.Math",
+    "System.utils.JSON",
+    "System.utils.Collections",
+    "System.concurrent.Async",
+    "System.concurrent.Lock",
+    "System.concurrent.Thread"
+  ];
+
   function importCompletions(pathSoFar, model) {
     var parts = pathSoFar.split(".");
     var partial = parts[parts.length - 1];
@@ -1042,11 +1498,50 @@
         items.push({
           text: name.replace(/\.x$/, ""),
           type: "namespace",
-          detail: "playground file " + name
+          detail: "playground file " + name,
+          sortText: "0" + name
         });
+      });
+      items.push({
+        text: "System",
+        type: "namespace",
+        detail: "standard library root",
+        sortText: "1System"
       });
     } else {
       var head = parts[0];
+      if (head === "System") {
+        // `import System.` / `import System.utils.M…` — one static segment
+        // per completed depth, matching the typed prefix exactly.
+        var typed = parts.slice(1, parts.length - 1);
+        var depth = typed.length + 1;
+        var picked = {};
+        var order = [];
+        SYSTEM_IMPORT_PATHS.forEach(function (candidatePath) {
+          var segs = candidatePath.split(".").slice(1);
+          if (segs.length < depth) {
+            return;
+          }
+          if (segs.slice(0, depth - 1).join("\u0000") !== typed.join("\u0000")) {
+            return;
+          }
+          var seg = segs[depth - 1];
+          if (picked[seg]) {
+            return;
+          }
+          picked[seg] = candidatePath;
+          order.push(seg);
+        });
+        items = order.map(function (seg) {
+          return {
+            text: seg,
+            type: "namespace",
+            detail: "import " + picked[seg],
+            sortText: "1" + seg
+          };
+        });
+        return prefixFilter(dedupeItems(items), partial);
+      }
       var targetName = null;
       Object.keys(models).forEach(function (name) {
         if (
@@ -1065,7 +1560,8 @@
           items.push({
             text: "*",
             type: "namespace",
-            detail: "wildcard import from " + targetName
+            detail: "wildcard import from " + targetName,
+            sortText: "~~~"
           });
         } else if (parts.length === 3) {
           items = exportedDeclItems(content, parts[1], targetName);
@@ -1104,25 +1600,25 @@
         addAll(members.System);
         return items;
       }
-      if (second === "utils" && chain.length === 2) {
-        addAll(members.utils);
+      // Dotted catalog key first (`System.utils.` → `utils`), then the
+      // last segment alone (`System.io.Console.` → `Console`), then the
+      // second segment, then the shared members.
+      var sysKey = chain.slice(1).join(".");
+      if (members[sysKey]) {
+        addAll(members[sysKey]);
         return items;
       }
-      if (second === "utils" && chain[2]) {
-        addAll(members[chain[2]]);
+      var lastPart = chain[chain.length - 1];
+      if (members[lastPart]) {
+        addAll(members[lastPart]);
         addAll(members["*"]);
         return items;
       }
-      if (second === "io" && chain.length === 2) {
-        addAll(members.io);
-        return items;
-      }
-      if (second === "io" && chain[2]) {
-        addAll(members[chain[2]]);
+      if (members[second]) {
+        addAll(members[second]);
         addAll(members["*"]);
         return items;
       }
-      addAll(members[second]);
       addAll(members["*"]);
       return items;
     }
@@ -1160,6 +1656,11 @@
           (!members[inferred] && !decls.typeMembers[inferred]))
       ) {
         inferred = lookup;
+      }
+      // Known catalog names without a local declaration — `Console.`,
+      // `Math.`, `Stack.` — resolve straight to their member list.
+      if (!inferred && members[head]) {
+        inferred = head;
       }
       if (inferred === "string") {
         addAll(members.string);
@@ -1333,7 +1834,8 @@
           classMembers.push(methodMatch[1]);
           return;
         }
-        var fieldMatch = /^.*\s([A-Za-z_][A-Za-z0-9_]*)$/.exec(text);
+        var fieldText = text.replace(/=.*$/, "").trim();
+        var fieldMatch = /^.*\s([A-Za-z_][A-Za-z0-9_]*)$/.exec(fieldText);
         if (fieldMatch) {
           classMembers.push(fieldMatch[1]);
         }
@@ -1460,6 +1962,9 @@
       result.detail = item.detail;
       result.documentation = { value: item.detail };
     }
+    if (item.sortText) {
+      result.sortText = item.sortText;
+    }
     if (item.snippet) {
       result.insertTextRules = monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet;
     }
@@ -1489,6 +1994,13 @@
       return importCompletions(importPath[1], model).map(function (item) {
         return toCompletion(item, range);
       });
+    }
+
+    var destructured = destructuringCompletions(
+      linePrefix, model.getLineContent(position.lineNumber), content
+    );
+    if (destructured) {
+      return destructured.map(function (item) { return toCompletion(item, range); });
     }
 
     if (chain.length || /\.\s*[A-Za-z0-9_]*$/.test(linePrefix)) {
@@ -1526,6 +2038,16 @@
           .concat(projectDecls.types)
           .concat(projectDecls.variables);
         list = prefixFilter(dedupeItems(pool), wordPrefix);
+        if (
+          wordPrefix.length >= 2 &&
+          "import".indexOf(wordPrefix.toLowerCase()) === 0
+        ) {
+          list.forEach(function (item) {
+            if (item.text === "import") {
+              item.sortText = "0import";
+            }
+          });
+        }
       }
     }
 
@@ -1725,6 +2247,8 @@
 
     initThemeToggle();
     initSplitter();
+    initViewportGate();
+    initConfigPanel();
 
     setStatus("Loading editor…", "busy");
 

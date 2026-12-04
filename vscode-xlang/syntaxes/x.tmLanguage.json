@@ -13,8 +13,7 @@
     { "include": "#strings" },
     { "include": "#numbers" },
     { "include": "#operators" },
-    { "include": "#decorators" },
-    { "include": "#interpolation" }
+    { "include": "#decorators" }
   ],
   "repository": {
     "comments": {
@@ -112,7 +111,6 @@
           "begin": "\"",
           "end": "\"",
           "patterns": [
-            { "include": "#interpolation" },
             { "include": "#escape-sequences" }
           ]
         },
@@ -129,6 +127,10 @@
           "begin": "`",
           "end": "`",
           "patterns": [
+            {
+              "name": "constant.character.escape.x",
+              "match": "\\{\\{|\\}\\}"
+            },
             { "include": "#interpolation" },
             { "include": "#escape-sequences" }
           ]
@@ -147,7 +149,7 @@
       "patterns": [
         {
           "name": "template.expression.begin.x",
-          "begin": "\\$\\{",
+          "begin": "\\{",
           "end": "\\}",
           "patterns": [
             { "include": "#keywords" },
@@ -155,7 +157,8 @@
             { "include": "#functions" },
             { "include": "#strings" },
             { "include": "#numbers" },
-            { "include": "#operators" }
+            { "include": "#operators" },
+            { "include": "#interpolation" }
           ]
         }
       ]

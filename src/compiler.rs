@@ -167,26 +167,34 @@ impl Unit {
     }
 
     /// Reserve an unnamed temporary slot above the declared ones.
+    /// A slot recycled from a popped scope may still carry that scope's
+    /// name in `slot_names`; clear it so `SetLocal` treats the temp as
+    /// unnamed instead of tripping the use-before-init check.
     fn alloc_temp(&mut self) -> u16 {
         let slot = self.temp_top;
         self.temp_top += 1;
         self.max_slots = self.max_slots.max(self.temp_top);
+        let index = slot as usize;
+        if index < self.proto.slot_names.len() {
+            self.proto.slot_names[index].clear();
+        }
         slot
     }
 
-    fn emit(&mut self, op: Op, span: Span) -> usize {
+    fn emit(&mut self, op: Op, span: Span, file: Option<&str>) -> usize {
         self.proto.emit(
             op,
             span.start.line,
             span.start.column,
             span.end.line,
             span.end.column,
+            file,
         )
     }
 
     /// Emit a jump with a placeholder target and return its index.
-    fn emit_jump(&mut self, make: fn(u32) -> Op, span: Span) -> usize {
-        self.emit(make(0), span)
+    fn emit_jump(&mut self, make: fn(u32) -> Op, span: Span, file: Option<&str>) -> usize {
+        self.emit(make(0), span, file)
     }
 
     fn patch(&mut self, index: usize) {
@@ -255,6 +263,111 @@ fn u8_count(value: usize) -> u8 {
     u8::try_from(value).expect("count fits u8")
 }
 
+/// The span a `throw` of `expression` should carry.
+///
+/// The reference annotates a `ThrownValue` with the interpreter's
+/// *current* location: every statement points at itself when it starts,
+/// and expression evaluation overwrites that only for the node kinds
+/// that call `_set_location` (identifiers, unary/binary operators,
+/// assignments, calls, member/index reads, import calls).  A thrown
+/// literal or `new` expression therefore keeps the statement's span,
+/// while `throw foo()` underlines the call — this picks the matching
+/// span statically so both the uncaught diagnostic and the stamped
+/// `error.stack` agree with the reference.
+fn throw_location(expression: &Expr, statement: Span) -> Span {
+    last_expression_location(expression).unwrap_or(statement)
+}
+
+/// Span of the last location update a successful evaluation of
+/// `expression` performs, mirroring the reference's `_set_location`
+/// call sites in evaluation order.
+fn last_expression_location(expression: &Expr) -> Option<Span> {
+    match &expression.kind {
+        ExprKind::Identifier(_)
+        | ExprKind::Unary { .. }
+        | ExprKind::Assignment(_)
+        | ExprKind::Call { .. }
+        | ExprKind::Member { .. }
+        | ExprKind::Index { .. }
+        | ExprKind::ImportCall(_) => Some(expression.span),
+        // Short-circuiting operators return before their own update, so
+        // the winner is whichever operand actually ran.  Prefer the right
+        // side — the path both operands reach — and fall back to the left.
+        ExprKind::Binary { op, left, right }
+            if matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::NullishCoalesce) =>
+        {
+            last_expression_location(right).or_else(|| last_expression_location(left))
+        }
+        ExprKind::Binary { .. } => Some(expression.span),
+        // Only the selected arm evaluates; statically prefer the true arm.
+        ExprKind::Conditional(conditional) => {
+            last_expression_location(&conditional.when_true)
+                .or_else(|| last_expression_location(&conditional.when_false))
+        }
+        ExprKind::Spread(inner) | ExprKind::Await(inner) => last_expression_location(inner),
+        ExprKind::Array(ArrayLiteral { items }) => last_subexpression(items.iter()),
+        ExprKind::Object(ObjectLiteral { entries }) => {
+            last_subexpression(entries.iter().map(|entry| &entry.value))
+        }
+        ExprKind::Template(parts) => last_subexpression(parts.iter().filter_map(|part| {
+            match part {
+                TemplatePart::Expression(part) => Some(part),
+                TemplatePart::Text(_) => None,
+            }
+        })),
+        ExprKind::New { arguments, .. } => last_subexpression(arguments.iter()),
+        ExprKind::OptionalChain(OptionalChain { object, segments }) => {
+            let mut location = last_expression_location(object);
+            for segment in segments {
+                let span = match &segment.kind {
+                    SegmentKind::Member(_) => None,
+                    SegmentKind::Index(index) => last_expression_location(index),
+                    SegmentKind::Call(arguments) => last_subexpression(arguments.iter()),
+                };
+                if span.is_some() {
+                    location = span;
+                }
+            }
+            location
+        }
+        // Arm selection is a runtime choice; approximate with every arm's
+        // guard and expression body in source order (block bodies run
+        // statements, which the reference updates per statement — a
+        // `throw match` with blocks is too dynamic to pin down here).
+        ExprKind::Match(match_expression) => {
+            let mut location = last_expression_location(&match_expression.value);
+            for arm in &match_expression.arms {
+                for update in arm
+                    .guard
+                    .iter()
+                    .chain(match &arm.body {
+                        MatchArmBody::Expression(body) => Some(body),
+                        MatchArmBody::Block(_) => None,
+                    })
+                {
+                    if let Some(span) = last_expression_location(update) {
+                        location = Some(span);
+                    }
+                }
+            }
+            location
+        }
+        ExprKind::This { .. } | ExprKind::Function(_) | ExprKind::Literal(_) => None,
+    }
+}
+
+/// Latest update among `expressions` evaluated in order; `None` when
+/// none of them perform one.
+fn last_subexpression<'a>(expressions: impl Iterator<Item = &'a Expr>) -> Option<Span> {
+    let mut location = None;
+    for expression in expressions {
+        if let Some(span) = last_expression_location(expression) {
+            location = Some(span);
+        }
+    }
+    location
+}
+
 /// The whole compilation: a stack of units and the set of global names
 /// the program itself has bound so far. Used for class-parent deferral
 /// (the reference's module environment holds only program declarations —
@@ -274,6 +387,17 @@ struct Compiler {
     namespaces: Vec<NamespaceLevel>,
     /// Slot of the namespace object while compiling its members.
     namespace_temp: u16,
+    /// File of the declaration currently being compiled; stamped onto
+    /// every instruction emitted and onto diagnostics, so spliced
+    /// imports report the file their code came from.
+    current_file: Option<Rc<str>>,
+    /// The span the reference's `_set_location` currently points at,
+    /// mirrored in evaluation order (statements, identifiers, member and
+    /// index reads, assignments, calls, …). Optional chains never
+    /// re-locate, so their ops are stamped with this location instead of
+    /// the node's own span — a literal base (`5?[0]`) reports whatever
+    /// location preceded it, exactly like the reference.
+    loc_span: Span,
 }
 
 /// One open namespace: its dotted path from the root plus the member
@@ -291,6 +415,8 @@ impl Compiler {
             const_globals: HashSet::new(),
             namespaces: Vec::new(),
             namespace_temp: 0,
+            current_file: None,
+            loc_span: Span::at(0, 0),
         }
     }
 
@@ -312,11 +438,13 @@ impl Compiler {
     // ── emit helpers ────────────────────────────────────────────────
 
     fn emit(&mut self, op: Op, span: Span) -> usize {
-        self.unit().emit(op, span)
+        let file = self.current_file.clone();
+        self.unit().emit(op, span, file.as_deref())
     }
 
     fn emit_jump(&mut self, make: fn(u32) -> Op, span: Span) -> usize {
-        self.unit().emit_jump(make, span)
+        let file = self.current_file.clone();
+        self.unit().emit_jump(make, span, file.as_deref())
     }
 
     fn patch(&mut self, index: usize) {
@@ -468,7 +596,7 @@ impl Compiler {
                     // Park the value, walk to the namespace holding the
                     // member, then write through it.
                     let temp = self.unit().alloc_temp();
-                    self.emit(Op::SetLocal(temp), span);
+                    self.emit(Op::SetTemp(temp), span);
                     self.emit(Op::Pop, span);
                     let first = self.name_index(&path[0]);
                     self.emit(Op::GetGlobal(first), span);
@@ -526,7 +654,7 @@ impl Compiler {
                 let upvalue = self.ensure_capture(bind_depth, slot);
                 let temp = self.unit().alloc_temp();
                 self.emit(Op::GetUpvalue(upvalue), span);
-                self.emit(Op::SetLocal(temp), span);
+                self.emit(Op::SetTemp(temp), span);
                 self.emit(Op::Pop, span);
                 Some(temp)
             }
@@ -592,6 +720,8 @@ impl Compiler {
 
     fn compile_statement(&mut self, statement: &Stmt) -> Result<(), Diagnostic> {
         let span = statement.span;
+        // The reference locates every statement before running it.
+        self.loc_span = span;
         match &statement.kind {
             StmtKind::Expression(expression) => {
                 self.compile_expression(expression)?;
@@ -627,8 +757,11 @@ impl Compiler {
             StmtKind::Break => self.compile_break(span)?,
             StmtKind::Continue => self.compile_continue(span)?,
             StmtKind::Throw { value } => {
+                // Match the reference's statement-vs-expression location
+                // choice so uncaught diagnostics and `error.stack` agree.
+                let location = throw_location(value, span);
                 self.compile_expression(value)?;
-                self.emit(Op::Throw, span);
+                self.emit(Op::Throw, location);
             }
             StmtKind::Try(statement) => self.compile_try(statement, span)?,
         }
@@ -878,7 +1011,7 @@ impl Compiler {
                 self.emit(Op::Null, span);
             }
         }
-        self.emit(Op::SetLocal(temp), span);
+        self.emit(Op::SetTemp(temp), span);
         self.emit(Op::Pop, span);
         let end = self.unit().cleanups.len();
         for index in (0..end).rev() {
@@ -904,7 +1037,7 @@ impl Compiler {
                 }
             }
             let temp = self.unit().alloc_temp();
-            self.emit(Op::SetLocal(temp), span);
+            self.emit(Op::SetTemp(temp), span);
             self.emit(Op::Pop, span);
             if self.unit_ref().scopes.is_empty() {
                 // Root: the pattern's names become globals, declared from
@@ -1013,11 +1146,11 @@ impl Compiler {
         self.compile_expression(expression)?;
         let mark = self.unit().temp_top;
         let value_slot = self.unit().alloc_temp();
-        self.emit(Op::SetLocal(value_slot), span);
+        self.emit(Op::SetTemp(value_slot), span);
         self.emit(Op::Pop, span);
         let matched = self.unit().alloc_temp();
         self.emit(Op::False, span);
-        self.emit(Op::SetLocal(matched), span);
+        self.emit(Op::SetTemp(matched), span);
         self.emit(Op::Pop, span);
         for case in cases {
             // Once a clause has matched, every later clause body runs
@@ -1030,7 +1163,7 @@ impl Compiler {
                 self.emit(Op::SwitchEq, span);
                 let to_next = self.emit_jump(Op::JumpIfFalse, span);
                 self.emit(Op::True, span);
-                self.emit(Op::SetLocal(matched), span);
+                self.emit(Op::SetTemp(matched), span);
                 self.emit(Op::Pop, span);
                 self.patch(to_body);
                 self.compile_statements(&case.body)?;
@@ -1040,7 +1173,7 @@ impl Compiler {
                 // once something has, the JumpIfTrue above sends
                 // execution straight to its body (fall-through).
                 self.emit(Op::True, span);
-                self.emit(Op::SetLocal(matched), span);
+                self.emit(Op::SetTemp(matched), span);
                 self.emit(Op::Pop, span);
                 self.patch(to_body);
                 self.compile_statements(&case.body)?;
@@ -1286,7 +1419,7 @@ impl Compiler {
                 }
             }
             let slot = self.unit().alloc_temp();
-            self.emit(Op::SetLocal(slot), span);
+            self.emit(Op::SetTemp(slot), span);
             self.emit(Op::Pop, span);
             let member_name_index = self.name_index(&member.name);
             members.push((member_name_index, slot));
@@ -1361,14 +1494,14 @@ impl Compiler {
         self.emit(Op::Closure(proto_index), span);
         if !decorators.is_empty() {
             let temp = self.unit().alloc_temp();
-            self.emit(Op::SetLocal(temp), span);
+            self.emit(Op::SetTemp(temp), span);
             self.emit(Op::Pop, span);
             for decorator in decorators.iter().rev() {
                 self.compile_expression(decorator)?;
                 self.emit(Op::GetLocal(temp), span);
                 self.emit(Op::Call(1), span);
                 self.emit(Op::AssertFunction(name_index), span);
-                self.emit(Op::SetLocal(temp), span);
+                self.emit(Op::SetTemp(temp), span);
                 self.emit(Op::Pop, span);
             }
             self.emit(Op::GetLocal(temp), span);
@@ -1408,9 +1541,13 @@ impl Compiler {
         let mut unit = Unit::new(name);
         unit.proto.is_arrow = is_arrow;
         unit.proto.is_method = hidden.this || hidden.context;
+        // Defining a function never runs its body, so the reference's
+        // location survives the nested unit untouched.
+        let saved_location = self.loc_span;
         self.units.push(unit);
         let outcome = self.compile_function_contents(parameters, body, span, hidden);
         let mut unit = self.units.pop().expect("function unit");
+        self.loc_span = saved_location;
         outcome?;
         unit.proto.max_slots = unit.max_slots;
         Ok(unit.proto)
@@ -1551,7 +1688,7 @@ impl Compiler {
             let method_index = self.push_proto(method);
             self.emit(Op::Closure(method_index), span);
             let temp = self.unit().alloc_temp();
-            self.emit(Op::SetLocal(temp), span);
+            self.emit(Op::SetTemp(temp), span);
             self.emit(Op::Pop, span);
             for decorator in decorators.iter().rev() {
                 self.compile_expression(decorator)?;
@@ -1559,7 +1696,7 @@ impl Compiler {
                 self.emit(Op::Call(1), span);
                 let name_index = self.name_index(name);
                 self.emit(Op::AssertFunction(name_index), span);
-                self.emit(Op::SetLocal(temp), span);
+                self.emit(Op::SetTemp(temp), span);
                 self.emit(Op::Pop, span);
             }
             self.emit(Op::GetLocal(temp), span);
@@ -1607,7 +1744,7 @@ impl Compiler {
             crate::ast::ForMode::In => Op::MakeIterator(1),
         };
         self.emit(op, span);
-        self.emit(Op::SetLocal(iterator), span);
+        self.emit(Op::SetTemp(iterator), span);
         self.emit(Op::Pop, span);
 
         self.unit().push_scope();
@@ -1639,7 +1776,7 @@ impl Compiler {
         self.emit(Op::IteratorNext, span);
         if let (Some(pattern), Some(bindings)) = (pattern, bindings) {
             let value = self.unit().alloc_temp();
-            self.emit(Op::SetLocal(value), span);
+            self.emit(Op::SetTemp(value), span);
             self.emit(Op::Pop, span);
             let index = self.compile_pattern(pattern, &bindings, span)?;
             self.emit(Op::Destructure(index, value), span);
@@ -1690,6 +1827,18 @@ impl Compiler {
         });
         match &statement.initializer {
             Some(crate::ast::ClassicForInit::Variable(declaration)) => {
+                // The initializer scope is empty (no pre-scan of a
+                // classic-for head): declare the binding here so it takes
+                // a local slot instead of falling through to a global
+                // define — which would collide on the next `let` loop var.
+                if let Some(pattern) = &declaration.pattern {
+                    for name in pattern_binding_names(pattern) {
+                        self.unit().declare(&name, declaration.constant);
+                    }
+                } else {
+                    self.unit()
+                        .declare(&declaration.name, declaration.constant);
+                }
                 self.compile_variable_declaration(declaration, span)?;
             }
             Some(crate::ast::ClassicForInit::Expression(expression)) => {
@@ -1934,6 +2083,7 @@ impl Compiler {
                 Ok(())
             }
             ExprKind::Identifier(name) => {
+                self.loc_span = span;
                 self.emit_read(name, span);
                 Ok(())
             }
@@ -1964,6 +2114,9 @@ impl Compiler {
             } => self.compile_call(callee, arguments, span),
             ExprKind::Member { object, name } => {
                 self.compile_expression(object)?;
+                // The reference locates the member expression right
+                // before the read itself.
+                self.loc_span = span;
                 let context = self.emit_context_setup(span);
                 let name_index = self.name_index(name);
                 match context {
@@ -1975,6 +2128,7 @@ impl Compiler {
             ExprKind::Index { object, index } => {
                 self.compile_expression(object)?;
                 self.compile_expression(index)?;
+                self.loc_span = span;
                 self.emit(Op::GetIndex, span);
                 Ok(())
             }
@@ -2120,7 +2274,11 @@ impl Compiler {
         if op.is_update() {
             return self.compile_update(op, operand, span);
         }
+        // The reference locates the unary expression before evaluating
+        // the operand and once more before applying the operator.
+        self.loc_span = span;
         self.compile_expression(operand)?;
+        self.loc_span = span;
         let opcode = match op {
             UnaryOp::Not => Op::Not,
             UnaryOp::Negate => Op::Neg,
@@ -2148,6 +2306,9 @@ impl Compiler {
             -1
         };
         let postfix = op.is_postfix();
+        // The reference locates the update expression before reading the
+        // target; the target's own reads may re-locate again, as below.
+        self.loc_span = span;
         let mark = self.unit().temp_top;
         match &operand.kind {
             ExprKind::Identifier(name) => {
@@ -2172,12 +2333,12 @@ impl Compiler {
                     None => self.emit(Op::GetProperty(name_index), span),
                 };
                 let old = self.unit().alloc_temp();
-                self.emit(Op::SetLocal(old), span);
+                self.emit(Op::SetTemp(old), span);
                 self.emit(Op::Pop, span);
                 self.emit(Op::GetLocal(old), span);
                 self.emit(Op::Update(delta), span);
                 let new = self.unit().alloc_temp();
-                self.emit(Op::SetLocal(new), span);
+                self.emit(Op::SetTemp(new), span);
                 self.emit(Op::Pop, span);
                 // Write side: guard, then re-evaluate the object.
                 self.emit_const_guard(operand, "member", span);
@@ -2199,12 +2360,12 @@ impl Compiler {
                 self.compile_expression(index)?;
                 self.emit(Op::GetIndex, span);
                 let old = self.unit().alloc_temp();
-                self.emit(Op::SetLocal(old), span);
+                self.emit(Op::SetTemp(old), span);
                 self.emit(Op::Pop, span);
                 self.emit(Op::GetLocal(old), span);
                 self.emit(Op::Update(delta), span);
                 let new = self.unit().alloc_temp();
-                self.emit(Op::SetLocal(new), span);
+                self.emit(Op::SetTemp(new), span);
                 self.emit(Op::Pop, span);
                 // Write side: guard, then re-evaluate object and index.
                 self.emit_const_guard(operand, "element", span);
@@ -2266,6 +2427,10 @@ impl Compiler {
             _ => {
                 self.compile_expression(left)?;
                 self.compile_expression(right)?;
+                // The reference locates the binary expression after both
+                // operands evaluate and before applying the operator
+                // (short-circuit operators never re-locate).
+                self.loc_span = span;
                 let opcode = match op {
                     BinaryOp::Add => Op::Add,
                     BinaryOp::Sub => Op::Sub,
@@ -2313,7 +2478,7 @@ impl Compiler {
                 }
                 self.compile_expression(&assignment.value)?;
                 let temp = self.unit().alloc_temp();
-                self.emit(Op::SetLocal(temp), span);
+                self.emit(Op::SetTemp(temp), span);
                 self.emit(Op::Pop, span);
                 let mut bindings = HashMap::new();
                 let mut order = Vec::new();
@@ -2335,6 +2500,9 @@ impl Compiler {
                 }
                 self.emit(Op::GetLocal(temp), span);
                 self.unit().temp_top = temp;
+                // The reference re-locates to the assignment after its
+                // value; destructuring never re-locates afterwards.
+                self.loc_span = span;
                 Ok(())
             }
             AssignmentTarget::Expr(target) => {
@@ -2364,6 +2532,9 @@ impl Compiler {
         match &target.kind {
             ExprKind::Identifier(name) => {
                 self.compile_expression(&assignment.value)?;
+                // The reference re-locates to the assignment right after
+                // the value evaluates; identifier writes never re-locate.
+                self.loc_span = span;
                 if let Some(opcode) = compound {
                     self.emit_read(name, span);
                     self.emit(opcode, span);
@@ -2378,7 +2549,7 @@ impl Compiler {
                         // Value first, then guard, then the object.
                         self.compile_expression(&assignment.value)?;
                         let temp = self.unit().alloc_temp();
-                        self.emit(Op::SetLocal(temp), span);
+                        self.emit(Op::SetTemp(temp), span);
                         self.emit(Op::Pop, span);
                         self.emit_const_guard(target, "member", span);
                         self.compile_expression(object)?;
@@ -2408,7 +2579,7 @@ impl Compiler {
                         }
                         self.emit(opcode, span);
                         let temp = self.unit().alloc_temp();
-                        self.emit(Op::SetLocal(temp), span);
+                        self.emit(Op::SetTemp(temp), span);
                         self.emit(Op::Pop, span);
                         self.emit_const_guard(target, "member", span);
                         self.compile_expression(object)?;
@@ -2431,7 +2602,7 @@ impl Compiler {
                     None => {
                         self.compile_expression(&assignment.value)?;
                         let temp = self.unit().alloc_temp();
-                        self.emit(Op::SetLocal(temp), span);
+                        self.emit(Op::SetTemp(temp), span);
                         self.emit(Op::Pop, span);
                         self.emit_const_guard(target, "element", span);
                         self.compile_expression(object)?;
@@ -2446,7 +2617,7 @@ impl Compiler {
                         self.emit(Op::GetIndex, span);
                         self.emit(opcode, span);
                         let temp = self.unit().alloc_temp();
-                        self.emit(Op::SetLocal(temp), span);
+                        self.emit(Op::SetTemp(temp), span);
                         self.emit(Op::Pop, span);
                         self.emit_const_guard(target, "element", span);
                         self.compile_expression(object)?;
@@ -2476,16 +2647,37 @@ impl Compiler {
         // resolves the callee first so a missing key does not lose the
         // container), and only when the callee really is the builtin.
         if self.is_builtin_delete_callee(callee) {
+            self.loc_span = span;
             return self.compile_delete_call(arguments, span);
         }
         self.compile_expression(callee)?;
-        self.compile_call_arguments(arguments, span)
+        self.compile_call_arguments(arguments, span)?;
+        // The reference locates the call after its arguments evaluate —
+        // a chain built on this call then reports from there.
+        self.loc_span = span;
+        Ok(())
     }
 
     /// Push the evaluated arguments and invoke the callee on top of
     /// them. Spread arguments (or more than 255 of them) go through an
     /// intermediate array and `CallSpread`.
     fn compile_call_arguments(&mut self, arguments: &[Expr], span: Span) -> Result<(), Diagnostic> {
+        match self.compile_argument_values(arguments, span)? {
+            Some(argc) => self.emit(Op::Call(argc), span),
+            None => self.emit(Op::CallSpread, span),
+        };
+        Ok(())
+    }
+
+    /// Push a call's argument values without emitting the call op.
+    /// Returns `Some(argc)` for the fixed-argc form, or `None` when the
+    /// spread array form was built and the caller must emit
+    /// [`Op::CallSpread`].
+    fn compile_argument_values(
+        &mut self,
+        arguments: &[Expr],
+        span: Span,
+    ) -> Result<Option<u8>, Diagnostic> {
         let has_spread = arguments
             .iter()
             .any(|argument| matches!(argument.kind, ExprKind::Spread(_)));
@@ -2500,15 +2692,13 @@ impl Compiler {
                     self.emit(Op::ArrayElement, span);
                 }
             }
-            self.emit(Op::CallSpread, span);
-            return Ok(());
+            return Ok(None);
         }
         for argument in arguments {
             self.compile_expression(argument)?;
         }
         let argc = u8::try_from(arguments.len()).expect("argc fits u8");
-        self.emit(Op::Call(argc), span);
-        Ok(())
+        Ok(Some(argc))
     }
 
     /// Whether `callee` resolves to the `delete` builtin — either the
@@ -2543,17 +2733,19 @@ impl Compiler {
             return Ok(());
         }
         let target = &arguments[0];
+        // The reference points `delete` diagnostics at the target
+        // expression, not the whole `delete(...)` call.
         match &target.kind {
             ExprKind::Member { object, name } => {
                 self.compile_expression(object)?;
-                let context = self.emit_context_setup(span).unwrap_or(NO_CONTEXT);
+                let context = self.emit_context_setup(target.span).unwrap_or(NO_CONTEXT);
                 let name_index = self.name_index(name);
-                self.emit(Op::DeleteMember(name_index, context), span);
+                self.emit(Op::DeleteMember(name_index, context), target.span);
             }
             ExprKind::Index { object, index } => {
                 self.compile_expression(object)?;
                 self.compile_expression(index)?;
-                self.emit(Op::DeleteIndex, span);
+                self.emit(Op::DeleteIndex, target.span);
             }
             _ => {
                 self.emit_throw_error(
@@ -2577,12 +2769,22 @@ impl Compiler {
         span: Span,
     ) -> Result<(), Diagnostic> {
         self.compile_expression(&chain.object)?;
+        // The reference never re-locates during chain evaluation, so the
+        // chain's own ops carry `loc_span` — the location the base
+        // evaluation left behind — rather than the base node's span: an
+        // identifier base reports the identifier, a literal base reports
+        // whatever preceded the chain (its enclosing call callee or the
+        // statement).
         let mark = self.unit().temp_top;
         let temp = self.unit().alloc_temp();
-        self.emit(Op::SetLocal(temp), span);
+        self.emit(Op::SetTemp(temp), span);
         self.emit(Op::Pop, span);
         let mut end_jumps = Vec::new();
         for segment in &chain.segments {
+            // The location at this segment's start: the reference raises
+            // the nullish error before evaluating the segment's index
+            // expression or call arguments.
+            let segment_span = self.loc_span;
             self.emit(Op::GetLocal(temp), span);
             self.emit(Op::Dup, span);
             let to_nullish = self.emit_jump(Op::JumpIfNullish, span);
@@ -2591,32 +2793,45 @@ impl Compiler {
                 SegmentKind::Member(name) => {
                     let name_index = self.name_index(name);
                     if segment.optional {
-                        let context = self.emit_context_setup(span).unwrap_or(NO_CONTEXT);
-                        self.emit(Op::GetOptionalMember(name_index, context), span);
+                        let context = self
+                            .emit_context_setup(segment_span)
+                            .unwrap_or(NO_CONTEXT);
+                        self.emit(Op::GetOptionalMember(name_index, context), segment_span);
                     } else {
-                        match self.emit_context_setup(span) {
+                        match self.emit_context_setup(segment_span) {
                             Some(context) => {
-                                self.emit(Op::GetPropertyCtx(name_index, context), span);
+                                self.emit(Op::GetPropertyCtx(name_index, context), segment_span);
                             }
                             None => {
-                                self.emit(Op::GetProperty(name_index), span);
+                                self.emit(Op::GetProperty(name_index), segment_span);
                             }
                         }
                     }
                 }
                 SegmentKind::Index(index) => {
                     self.compile_expression(index)?;
+                    // The read runs after the index expression evaluates,
+                    // which may have re-located (identifiers, calls, …).
+                    let read_span = self.loc_span;
                     if segment.optional {
-                        self.emit(Op::GetIndexOpt, span);
+                        self.emit(Op::GetIndexOpt, read_span);
                     } else {
-                        self.emit(Op::GetIndex, span);
+                        self.emit(Op::GetIndex, read_span);
                     }
                 }
                 SegmentKind::Call(arguments) => {
-                    self.compile_call_arguments(arguments, span)?;
+                    // The arguments evaluate first (each keeping its own
+                    // locations); the call op then reports from wherever
+                    // they left the reference's location.
+                    let call = self.compile_argument_values(arguments, segment_span)?;
+                    let call_span = self.loc_span;
+                    match call {
+                        Some(argc) => self.emit(Op::Call(argc), call_span),
+                        None => self.emit(Op::CallSpread, call_span),
+                    };
                 }
             }
-            self.emit(Op::SetLocal(temp), span);
+            self.emit(Op::SetTemp(temp), span);
             self.emit(Op::Pop, span);
             // An absent optional index ends the chain entirely; a
             // present `undefined` keeps chaining, as in the reference.
@@ -2627,12 +2842,16 @@ impl Compiler {
                 let to_end = self.emit_jump(Op::JumpIfTrue, span);
                 end_jumps.push(to_end);
             }
+            // The not-nullish path already consumed the duplicated base;
+            // jump past this link's nullish handler, which expects the
+            // base still on the stack.
+            let to_resume = self.emit_jump(Op::Jump, span);
             // Nullish base of this link.
             self.patch(to_nullish);
             if segment.optional {
                 self.emit(Op::Pop, span);
                 self.emit(Op::Undefined, span);
-                self.emit(Op::SetLocal(temp), span);
+                self.emit(Op::SetTemp(temp), span);
                 self.emit(Op::Pop, span);
                 end_jumps.push(self.emit_jump(Op::Jump, span));
             } else {
@@ -2644,16 +2863,18 @@ impl Compiler {
                 self.emit_throw_error(
                     "RuntimeException",
                     "Cannot continue optional chain from null",
-                    span,
+                    segment_span,
                 );
                 self.patch(to_undefined);
                 self.emit(Op::Pop, span);
                 self.emit_throw_error(
                     "RuntimeException",
                     "Cannot continue optional chain from undefined",
-                    span,
+                    segment_span,
                 );
             }
+            let resume = self.here();
+            self.patch_to(to_resume, resume);
         }
         let end = self.here();
         for jump in end_jumps {
@@ -2717,7 +2938,7 @@ impl Compiler {
         self.compile_expression(&expression.value)?;
         let mark = self.unit().temp_top;
         let value_slot = self.unit().alloc_temp();
-        self.emit(Op::SetLocal(value_slot), span);
+        self.emit(Op::SetTemp(value_slot), span);
         self.emit(Op::Pop, span);
         let base = self.unit().temp_top;
         let mut end_jumps = Vec::new();
@@ -2775,6 +2996,9 @@ impl Compiler {
     /// alias or the path's last segment) when anything binds it,
     /// otherwise walk the dotted path from the root.
     fn compile_import_call(&mut self, call: &ImportCall, span: Span) -> Result<(), Diagnostic> {
+        // The reference locates the import call before resolving it and
+        // again after its arguments evaluate.
+        self.loc_span = span;
         let local = call.alias.clone().unwrap_or_else(|| {
             call.path
                 .rsplit('.')
@@ -2795,7 +3019,99 @@ impl Compiler {
                 self.emit(Op::GetProperty(index), span);
             }
         }
-        self.compile_call_arguments(&call.arguments, span)
+        self.compile_call_arguments(&call.arguments, span)?;
+        self.loc_span = span;
+        Ok(())
+    }
+
+    /// Bind a `System.*` stdlib import to its local name.
+    ///
+    /// Resolves the dotted path from the `System` global and rebinds the
+    /// last segment (or the alias) so `import System.io.Console` makes
+    /// `Console` available. Short names of `System.Throwable*` branches are
+    /// skipped without an alias: the builtin constructors already occupy
+    /// those globals (Python's keep-builtin rule), and the namespace stays
+    /// reachable through the full `System.Throwable...` path.
+    fn compile_stdlib_import(
+        &mut self,
+        target: &crate::ast::ImportTarget,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if target.path != "System" && !target.path.starts_with("System.") {
+            return Ok(()); // local-file import: bound in the decl pass
+        }
+        if target.path == "System" {
+            // `import System` needs no binding — System is already global.
+            return Ok(());
+        }
+        // Exception-hierarchy branches without an alias keep the builtin
+        // constructor in the short-name slot (full path still resolves).
+        if target.path.starts_with("System.Throwable") && target.alias.is_none() {
+            return Ok(());
+        }
+        self.emit_import_binding(&target.path, target.alias.as_deref(), span)
+    }
+
+    /// Emit one flat import binding: walk `path` from its root global and
+    /// rebind the last segment (or `alias`). The loader has already
+    /// stripped module-file prefixes, so `MyNamespace.greet` roots at a
+    /// top-level namespace; `bound` records the local so later
+    /// declarations (class parents, statements) resolve it.
+    fn emit_import_binding(
+        &mut self,
+        path: &str,
+        alias: Option<&str>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let local = alias.map_or_else(
+            || path.rsplit('.').next().unwrap_or(path).to_string(),
+            str::to_string,
+        );
+        let parts: Vec<&str> = path.split('.').collect();
+        // Walk the dotted chain onto the stack.
+        let first = self.name_index(parts[0]);
+        self.emit(Op::GetGlobal(first), span);
+        for part in &parts[1..] {
+            let index = self.name_index(part);
+            self.emit(Op::GetProperty(index), span);
+        }
+        let local_index = self.name_index(&local);
+        self.emit(Op::RebindGlobal(local_index), span);
+        self.bound.insert(local);
+        Ok(())
+    }
+
+    /// Emit the flat bindings of non-`System` file-import targets whose
+    /// dotted root either sits in `namespace_roots` (when
+    /// `rooted_in_namespaces`) or does not — the two passes of
+    /// `compile_root_inner`. `System` targets are bound by the statement
+    /// pass's `compile_stdlib_import`, unchanged.
+    fn compile_file_import_bindings(
+        &mut self,
+        declarations: &[Decl],
+        namespace_roots: &HashSet<&str>,
+        rooted_in_namespaces: bool,
+    ) -> Result<(), Diagnostic> {
+        for declaration in declarations {
+            self.current_file = declaration.source_name.clone().map(Rc::from);
+            let DeclKind::Import(import) = &declaration.kind else {
+                continue;
+            };
+            for target in &import.targets {
+                if target.path == "System" || target.path.starts_with("System.") {
+                    continue;
+                }
+                let root = target.path.split('.').next().unwrap_or("");
+                if namespace_roots.contains(root) == rooted_in_namespaces {
+                    self.emit_import_binding(
+                        &target.path,
+                        target.alias.as_deref(),
+                        declaration.span,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     // ── classes ────────────────────────────────────────────────────
@@ -2823,7 +3139,7 @@ impl Compiler {
                     self.emit(Op::GetProperty(index), span);
                 }
                 let slot = self.unit().alloc_temp();
-                self.emit(Op::SetLocal(slot), span);
+                self.emit(Op::SetTemp(slot), span);
                 self.emit(Op::Pop, span);
                 Some(slot)
             }
@@ -2928,7 +3244,7 @@ impl Compiler {
         self.emit(Op::Class(class_index), span);
         if !declaration.decorators.is_empty() {
             let temp = self.unit().alloc_temp();
-            self.emit(Op::SetLocal(temp), span);
+            self.emit(Op::SetTemp(temp), span);
             self.emit(Op::Pop, span);
             let name_index = self.name_index(&declaration.name);
             for decorator in declaration.decorators.iter().rev() {
@@ -2936,7 +3252,7 @@ impl Compiler {
                 self.emit(Op::GetLocal(temp), span);
                 self.emit(Op::Call(1), span);
                 self.emit(Op::AssertClass(name_index), span);
-                self.emit(Op::SetLocal(temp), span);
+                self.emit(Op::SetTemp(temp), span);
                 self.emit(Op::Pop, span);
             }
             self.emit(Op::GetLocal(temp), span);
@@ -2994,7 +3310,15 @@ impl Compiler {
         span: Span,
     ) -> Result<(), Diagnostic> {
         let mark = self.unit().temp_top;
-        self.emit(Op::Null, span);
+        // Top-level namespaces chain onto the global scope marker; a
+        // nested `namespace` chains onto the enclosing namespace value so
+        // it becomes a member of its parent (the reference nests them —
+        // `Outer.Inner` resolves, a bare `Inner` does not).
+        if self.namespaces.is_empty() {
+            self.emit(Op::Null, span);
+        } else {
+            self.emit(Op::GetLocal(self.namespace_temp), span);
+        }
         let decl_index = self.name_index(&declaration.name);
         let parts = declaration
             .name
@@ -3006,7 +3330,7 @@ impl Compiler {
             self.emit(Op::NamespacePart(part_index, decl_index), span);
         }
         let temp = self.unit().alloc_temp();
-        self.emit(Op::SetLocal(temp), span);
+        self.emit(Op::SetTemp(temp), span);
         self.emit(Op::Pop, span);
         // The root segment becomes a program binding so a later
         // `class X extends N.Square` sees it as bound (no deferral).
@@ -3109,7 +3433,7 @@ impl Compiler {
                 }
             }
             let temp = self.unit().alloc_temp();
-            self.emit(Op::SetLocal(temp), span);
+            self.emit(Op::SetTemp(temp), span);
             self.emit(Op::Pop, span);
             let mut bindings = HashMap::new();
             let mut order = Vec::new();
@@ -3153,18 +3477,47 @@ impl Compiler {
     /// (deferring classes whose parent root is not bound yet), then the
     /// statement pass in source order, then the entry tail.
     fn compile_root(&mut self, declarations: &[Decl]) -> Result<(), Diagnostic> {
+        self.compile_root_inner(declarations).map_err(|mut diagnostic| {
+            if diagnostic.source_name.is_none() {
+                diagnostic.source_name = self.current_file.as_ref().map(|file| file.to_string());
+            }
+            diagnostic
+        })
+    }
+
+    fn compile_root_inner(&mut self, declarations: &[Decl]) -> Result<(), Diagnostic> {
         let tail_span = declarations
             .last()
             .map_or_else(|| Span::at(1, 1), |declaration| declaration.span);
 
         for declaration in declarations {
+            self.current_file = declaration.source_name.clone().map(Rc::from);
             if let DeclKind::Namespace(namespace) = &declaration.kind {
                 self.compile_namespace(namespace, declaration.span)?;
             }
         }
 
-        let mut deferred: Vec<(&ClassDecl, Span)> = Vec::new();
+        // File-import bindings (the loader rewrote every non-stdlib
+        // target to a chain rooted at a top-level name): chains rooted at
+        // a namespace bind right after the namespace pass — their values
+        // exist already — while module-level roots (a `let`/function/
+        // class the decl pass has yet to run) bind after the decl pass.
+        // Both land before any top-level statement, and the early pass
+        // puts `bound` names in place before class-parent deferral runs.
+        let namespace_roots: HashSet<&str> = declarations
+            .iter()
+            .filter_map(|declaration| match &declaration.kind {
+                DeclKind::Namespace(namespace) => {
+                    Some(namespace.name.split('.').next().unwrap_or(&namespace.name))
+                }
+                _ => None,
+            })
+            .collect();
+        self.compile_file_import_bindings(declarations, &namespace_roots, true)?;
+
+        let mut deferred: Vec<(&ClassDecl, Span, Option<Rc<str>>)> = Vec::new();
         for declaration in declarations {
+            self.current_file = declaration.source_name.clone().map(Rc::from);
             match &declaration.kind {
                 DeclKind::Function(function) => {
                     self.compile_function_declaration(function, declaration.span, false)?;
@@ -3174,7 +3527,11 @@ impl Compiler {
                 }
                 DeclKind::Class(class) => {
                     if self.class_needs_deferral(class) {
-                        deferred.push((class, declaration.span));
+                        deferred.push((
+                            class,
+                            declaration.span,
+                            declaration.source_name.clone().map(Rc::from),
+                        ));
                     } else {
                         self.compile_class(class, declaration.span, false)?;
                     }
@@ -3184,17 +3541,28 @@ impl Compiler {
         }
         // Deferred classes run after everything that could bind their
         // parent root, without re-checking (as the reference does).
-        for (class, span) in deferred {
+        for (class, span, file) in deferred {
+            self.current_file = file;
             self.compile_class(class, span, false)?;
         }
 
+        // Module-level import roots bind after the decl pass produced
+        // their values (aliases over functions/classes need this), still
+        // before the top-level statement pass reads them.
+        self.compile_file_import_bindings(declarations, &namespace_roots, false)?;
+
         for declaration in declarations {
+            self.current_file = declaration.source_name.clone().map(Rc::from);
             match &declaration.kind {
                 DeclKind::Statement(statement) => self.compile_statement(statement)?,
                 DeclKind::Import(import) => {
-                    // An import carrying an inline call runs it here; the
-                    // import binding itself is the loader's job (v1 has
-                    // no module imports).
+                    // Bind `System.*` stdlib paths into a local name (the
+                    // last path segment, or the alias). Local-file imports
+                    // stay no-ops: the loader merges their declarations.
+                    for target in &import.targets {
+                        self.compile_stdlib_import(target, declaration.span)?;
+                    }
+                    // An import carrying an inline call runs it here.
                     if let Some(statement) = &import.statement {
                         self.compile_statement(statement)?;
                     }
@@ -3208,6 +3576,9 @@ impl Compiler {
             }
         }
 
+        // Synthetic tail instructions belong to no declaration; they
+        // fall back to the entry file.
+        self.current_file = None;
         if has_top_level_statements(declarations) {
             self.emit(Op::Null, tail_span);
         } else {

@@ -16,7 +16,20 @@ pub enum InterpolationStatus {
     /// The backtick at the returned index terminates the *enclosing*
     /// template instead of opening a nested one.
     EndsTemplate,
+    /// Nesting ran past [`MAX_TEMPLATE_NESTING`], the counterpart of the
+    /// reference's `RecursionError` while scanning a template.
+    TooDeep,
 }
+
+/// Deepest frame stack [`scan_template_interpolation`] will build.
+///
+/// The reference walks nested templates with mutual recursion and lets its
+/// interpreter's recursion limit abort the scan, which for the suite's
+/// `"{\`y" * n` source trips at `n == 498`.  The frames tracked here line up
+/// one-for-one with those Python frames, so the same budget reproduces the
+/// reference's `Template literals are nested too deeply` boundary instead of
+/// scanning the whole input and reporting a merely unterminated template.
+const MAX_TEMPLATE_NESTING: usize = 995;
 
 /// Finds the ``}`` closing an interpolation that opened at `start`.
 ///
@@ -37,6 +50,9 @@ pub fn scan_template_interpolation(text: &str, start: usize) -> (InterpolationSt
     let mut position = start;
 
     while position < text.len() {
+        if frames.len() > MAX_TEMPLATE_NESTING {
+            return (InterpolationStatus::TooDeep, position);
+        }
         let Some((character, width)) = char_at(text, position) else {
             break;
         };

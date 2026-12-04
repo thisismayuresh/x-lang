@@ -13,15 +13,15 @@ mod value;
 
 pub use error::{Location, XError};
 pub use objects::{
-    ClassValue, Closure, EnumDef, EnumMemberValue, ExceptionValue, FieldBinding, InstanceValue,
-    IteratorState, MethodBinding, NamespaceValue, Native, NativeFn, NativeHost, OverloadGroup,
-    SuperValue,
+    ArrayMethodBinding, ArrayMethodKind, ClassValue, Closure, CollectionMethodBinding, EnumDef,
+    EnumMemberValue, ExceptionValue, FieldBinding, InstanceValue, IteratorState, MethodBinding,
+    NamespaceValue, Native, NativeFn, NativeHost, OverloadGroup, SuperValue,
 };
 pub use ops::{
     add, add_compound, compare, contains, div, div_compound, division_by_zero, format_float,
     is_class_method, is_truthy, logical_not, loose_equal, mul, mul_compound, negate, overflow,
-    plus, rem, spread_values, strict_equal, string_to_number, stringify, sub, sub_compound,
-    type_error, type_of, values_equal,
+    plus, range_repr, rem, spread_values, strict_equal, string_to_number, stringify, sub,
+    sub_compound, type_error, type_of, value_type_name, values_equal,
 };
 pub use value::{Numeric, ObjectKey, ObjectMap, Value};
 

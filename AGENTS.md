@@ -108,6 +108,67 @@ python3 -m http.server 8080
 # http://127.0.0.1:8080/docs-site/playground.html
 ```
 
+## Working speed: parallel subagents + todo updates
+
+**Run independent work in parallel — do not grind through 4–6 separate
+tasks serially.** When the session todo list has several independent
+rows (test-suite ports, doc fixes, probes, deep-test authoring), split
+them across **4–5+ Task subagents launched in a single message**, one
+work unit per agent:
+
+- **Isolation:** each agent creates/edits exactly **one new file** (e.g.
+  its own `tests/<name>.rs`); shared files, `src/`, and docs stay with
+  the coordinator unless a row is explicitly a src/docs task. This makes
+  parallel edits conflict-free.
+- **Agent prompts must be self-contained:** paths (repo root, Python
+  reference at `/tmp/opencode/xpy`), how to run both implementations,
+  test conventions, skip rules (typecheck-dependent assertions — see
+  `PORT_GAPS.md`), the no-commit rule, and exactly what to report back
+  (files, test counts passed/ignored, bugs found, commands run).
+- **Verification split:** each agent runs only
+  `cargo test --release --test <its-file>`; the coordinator runs the
+  full `cargo test --release` + wasm rebuild once after all agents
+  return (never let N agents each run the full suite).
+- **Resume, don't restart:** when the network is flaky, subagents die —
+  a Task call may return "cancelled" or the session may drop mid-work.
+  **Continue the dead agent from wherever it left off** using its
+  `task_id` (the Task tool resumes the same session with full context).
+  Never regenerate its prompt from scratch or redo finished work — a
+  restart throws away hours. Only if no `task_id` exists, start a fresh
+  prompt that first inspects the working tree (files the dead agent
+  already created/edited) and explicitly continues from that state.
+- **Todo discipline:** update the session todo list (todowrite tool) as
+  work progresses — mark rows in_progress/completed when their agent
+  reports back, and keep counts (pass/fail/ignored) in the row text.
+  Forgetting to update the todo mid-flight is a failure; this section is
+  the standing reminder.
+
+## Python reference test suite (deleted from the repo)
+
+The Python implementation and its test suite are gone from the working
+tree but live in git history (last commit carrying them: `8ffcd70`).
+Extract them to a scratch dir before porting or comparing:
+
+```sh
+mkdir -p /tmp/opencode/xpy
+git archive 8ffcd70 xlang tests examples xlang-dsa x.toml x.test.toml \
+  pyproject.toml .env.example DSA_LIBRARY.md LANGUAGE_FEATURES.md \
+  INTROSPECTION.md | tar -x -C /tmp/opencode/xpy
+```
+
+If wiped, re-extract (it has been wiped twice), then re-apply the
+falsy-null edit: in `_read_indexed_value`'s dict branch change the
+missing-key `raise` to `return None` (with a comment). Run X programs
+from inside that dir so relative paths resolve:
+
+```sh
+(cd /tmp/opencode/xpy && python3 -m xlang <file.x>)
+```
+
+Always use a subshell/`cd` — running `python3 -m xlang` from the repo
+root picks up the wrong `xlang`. Generated fixtures live under
+`/tmp/opencode/gen/` and may need regeneration.
+
 ## Committing and pushing
 
 **Do not commit until the user says to commit — no exceptions.** The user
