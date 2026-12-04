@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::analysis::{self, Analysis, LineMap, Settings, SymKind, Symbol};
 use super::catalog::{self, CatItem};
@@ -177,9 +177,8 @@ impl<W: Write> Server<W> {
             "textDocument/references" => respond(self.references(params)),
             "textDocument/formatting" => respond(self.formatting(params)),
             "textDocument/documentSymbol" => respond(self.document_symbol(params)),
-            "workspace/symbol" | "textDocument/codeAction" => {
-                respond(Json::Arr(Vec::new()))
-            }
+            "textDocument/codeAction" => respond(self.code_actions(params)),
+            "workspace/symbol" => respond(Json::Arr(Vec::new())),
             other if id.is_some() => {
                 respond_error(-32601, &format!("Method not found: {other}"))
             }
@@ -246,12 +245,14 @@ impl<W: Write> Server<W> {
     }
 
     fn completion(&self, params: &Json) -> Json {
-        let Some((uri, _text, analysis, line, character)) = self.analyze_at(params) else {
+        let Some((uri, text, analysis, line, character)) = self.analyze_at(params) else {
             return completion_list(Vec::new());
         };
         let prefix = analysis::line_prefix(&analysis.map, line, character);
 
-        if let Some(items) = import_completions(&uri, &analysis.map, line, &prefix) {
+        if let Some(items) =
+            import_completions(&uri, &analysis.map, line, &prefix, self.settings)
+        {
             return completion_list(items);
         }
 
@@ -260,15 +261,26 @@ impl<W: Write> Server<W> {
         }
 
         if let Some(receiver) = receiver_before_dot(&prefix) {
+            let imported = imported_analyses(&uri, &text, self.settings);
             return completion_list(member_completions(
                 &receiver,
                 &analysis,
+                &imported,
                 line,
                 character,
             ));
         }
 
-        completion_list(general_completions(&analysis, trailing_word(&prefix)))
+        let word = trailing_word(&prefix);
+        let mut items = general_completions(&analysis, word);
+        items.extend(auto_import_completions(
+            &uri,
+            &text,
+            &analysis,
+            word,
+            self.settings,
+        ));
+        completion_list(items)
     }
 
     fn hover(&self, params: &Json) -> Json {
@@ -278,7 +290,22 @@ impl<W: Write> Server<W> {
         let Some((word, start, end)) = analysis::word_at(&analysis.map, line, character) else {
             return Json::Null;
         };
-        let Some(symbol) = pick_symbol(&analysis.symbols, &word, line, character) else {
+        if let Some(symbol) = pick_symbol(&analysis.symbols, &word, line, character) {
+            return Json::obj(vec![
+                (
+                    "contents",
+                    Json::obj(vec![
+                        ("kind", Json::Str("markdown".into())),
+                        (
+                            "value",
+                            Json::Str(format!("```x\n{}\n```", symbol.detail)),
+                        ),
+                    ]),
+                ),
+                ("range", range_json(start, end)),
+            ]);
+        }
+        let Some(info) = builtin_hover(&word) else {
             return Json::Null;
         };
         Json::obj(vec![
@@ -286,10 +313,7 @@ impl<W: Write> Server<W> {
                 "contents",
                 Json::obj(vec![
                     ("kind", Json::Str("markdown".into())),
-                    (
-                        "value",
-                        Json::Str(format!("```x\n{}\n```", symbol.detail)),
-                    ),
+                    ("value", Json::Str(format!("```x\n{info}\n```"))),
                 ]),
             ),
             ("range", range_json(start, end)),
@@ -297,20 +321,23 @@ impl<W: Write> Server<W> {
     }
 
     fn definition(&self, params: &Json) -> Json {
-        let Some((uri, _, analysis, line, character)) = self.analyze_at(params) else {
+        let Some((uri, text, analysis, line, character)) = self.analyze_at(params) else {
             return Json::Null;
         };
         let Some((word, _, _)) = analysis::word_at(&analysis.map, line, character) else {
             return Json::Null;
         };
-        let Some(symbol) = pick_symbol(&analysis.symbols, &word, line, character) else {
-            return Json::Null;
-        };
-        let (start, end) = span_range(&analysis.map, symbol.name_span);
-        Json::Arr(vec![Json::obj(vec![
-            ("uri", Json::Str(uri)),
-            ("range", range_json(start, end)),
-        ])])
+        if let Some(symbol) = pick_symbol(&analysis.symbols, &word, line, character)
+            && symbol.kind != SymKind::Import
+        {
+            let (start, end) = span_range(&analysis.map, symbol.name_span);
+            return Json::Arr(vec![Json::obj(vec![
+                ("uri", Json::Str(uri)),
+                ("range", range_json(start, end)),
+            ])]);
+        }
+        cross_file_definition(&uri, &text, &word, self.settings)
+            .map_or(Json::Null, |location| Json::Arr(vec![location]))
     }
 
     fn references(&self, params: &Json) -> Json {
@@ -355,6 +382,59 @@ impl<W: Write> Server<W> {
             })
             .collect::<Vec<_>>();
         Json::Arr(locations)
+    }
+
+    fn code_actions(&self, params: &Json) -> Json {
+        let Some(uri) = params
+            .get("textDocument")
+            .and_then(|document| document.get_str("uri"))
+        else {
+            return Json::Arr(Vec::new());
+        };
+        let Some(text) = self.documents.get(uri) else {
+            return Json::Arr(Vec::new());
+        };
+        let Some(diagnostics) = params
+            .get("context")
+            .and_then(|context| context.get("diagnostics"))
+            .and_then(Json::as_array)
+        else {
+            return Json::Arr(Vec::new());
+        };
+        let mut actions = Vec::new();
+        let mut seen = Vec::new();
+        for diagnostic in diagnostics {
+            let message = diagnostic.get_str("message").unwrap_or_default();
+            for import_path in import_help_paths(message) {
+                if seen.iter().any(|path| path == &import_path) {
+                    continue;
+                }
+                let Some(edit) = import_edit(text, &import_path) else {
+                    continue;
+                };
+                seen.push(import_path.clone());
+                actions.push(Json::obj(vec![
+                    (
+                        "title",
+                        Json::Str(format!("Add `import {import_path}`")),
+                    ),
+                    ("kind", Json::Str("quickfix".into())),
+                    ("diagnostics", Json::Arr(vec![diagnostic.clone()])),
+                    (
+                        "edit",
+                        Json::obj(vec![(
+                            "changes",
+                            Json::obj(vec![(
+                                uri,
+                                Json::Arr(vec![edit]),
+                            )]),
+                        )]),
+                    ),
+                    ("isPreferred", Json::Bool(true)),
+                ]));
+            }
+        }
+        Json::Arr(actions)
     }
 
     fn formatting(&self, params: &Json) -> Json {
@@ -478,6 +558,7 @@ fn initialize_result() -> Json {
                 ("referencesProvider", Json::Bool(true)),
                 ("documentFormattingProvider", Json::Bool(true)),
                 ("documentSymbolProvider", Json::Bool(true)),
+                ("codeActionProvider", Json::Bool(true)),
             ]),
         ),
         (
@@ -911,6 +992,7 @@ fn used_destructuring_keys(pattern: &str) -> Vec<String> {
 fn member_completions(
     receiver: &str,
     analysis: &Analysis,
+    imported: &[Analysis],
     line: u32,
     character: u32,
 ) -> Vec<Json> {
@@ -927,13 +1009,27 @@ fn member_completions(
             rest = remaining;
         } else {
             // A variable/field/parameter binding, else a type name.
-            let variable = analysis.symbols.iter().rfind(|symbol| {
-                symbol.name == *first
-                    && matches!(
-                        symbol.kind,
-                        SymKind::Variable | SymKind::Field | SymKind::Parameter
+            let variable = analysis
+                .symbols
+                .iter()
+                .rfind(|symbol| {
+                    symbol.name == *first
+                        && matches!(
+                            symbol.kind,
+                            SymKind::Variable | SymKind::Field | SymKind::Parameter
+                        )
+                })
+                .or_else(|| {
+                    imported.iter().flat_map(|source| source.symbols.iter()).rfind(
+                        |symbol| {
+                            symbol.name == *first
+                                && matches!(
+                                    symbol.kind,
+                                    SymKind::Variable | SymKind::Field | SymKind::Parameter
+                                )
+                        },
                     )
-            });
+                });
             if let Some(symbol) = variable {
                 type_name.clone_from(&symbol.type_name);
                 rest = remaining;
@@ -956,6 +1052,12 @@ fn member_completions(
                 .symbols
                 .iter()
                 .any(|symbol| symbol.name == *first && symbol.type_name.is_some())
+                || imported.iter().any(|source| {
+                    source
+                        .symbols
+                        .iter()
+                        .any(|symbol| symbol.name == *first && symbol.type_name.is_some())
+                })
             {
                 type_name = Some(first.to_string());
                 rest = remaining;
@@ -970,20 +1072,35 @@ fn member_completions(
     // Walk remaining segments through member types where we can.
     for segment in rest {
         let current = type_name.clone();
-        let next = current.as_ref().and_then(|current| {
-            analysis
-                .symbols
-                .iter()
-                .filter(|symbol| {
-                    symbol.parent.as_deref() == Some(current.as_str())
-                        && symbol.name == *segment
-                })
-                .find_map(|symbol| {
-                    symbol
-                        .type_name
-                        .clone()
-                        .or_else(|| symbol.return_type.clone())
-                })
+        let local = analysis
+            .symbols
+            .iter()
+            .filter(|symbol| {
+                symbol.parent.as_deref() == Some(current.as_deref().unwrap_or_default())
+                    && symbol.name == *segment
+            })
+            .find_map(|symbol| {
+                symbol
+                    .type_name
+                    .clone()
+                    .or_else(|| symbol.return_type.clone())
+            });
+        let next = local.or_else(|| {
+            current.as_ref().and_then(|current| {
+                imported
+                    .iter()
+                    .flat_map(|source| source.symbols.iter())
+                    .filter(|symbol| {
+                        symbol.parent.as_deref() == Some(current.as_str())
+                            && symbol.name == *segment
+                    })
+                    .find_map(|symbol| {
+                        symbol
+                            .type_name
+                            .clone()
+                            .or_else(|| symbol.return_type.clone())
+                    })
+            })
         });
         match next {
             Some(next) => type_name = Some(next),
@@ -995,20 +1112,22 @@ fn member_completions(
         }
     }
 
-    // User members of the resolved type.
+    // User members of the resolved type, locally or in an import.
     if let Some(current) = &type_name {
-        for symbol in analysis.symbols.iter().filter(|symbol| {
-            symbol.parent.as_deref() == Some(current.as_str())
-                && matches!(
-                    symbol.kind,
-                    SymKind::Field | SymKind::Method | SymKind::EnumMember
-                )
-        }) {
-            if seen.iter().any(|label| label == &symbol.name) {
-                continue;
+        for source in std::iter::once(analysis).chain(imported.iter()) {
+            for symbol in source.symbols.iter().filter(|symbol| {
+                symbol.parent.as_deref() == Some(current.as_str())
+                    && matches!(
+                        symbol.kind,
+                        SymKind::Field | SymKind::Method | SymKind::EnumMember
+                    )
+            }) {
+                if seen.iter().any(|label| label == &symbol.name) {
+                    continue;
+                }
+                seen.push(symbol.name.clone());
+                items.push(symbol_item_json(symbol));
             }
-            seen.push(symbol.name.clone());
-            items.push(symbol_item_json(symbol));
         }
         // Catalog members for the same type name.
         for (key, item) in catalog::MEMBERS {
@@ -1067,6 +1186,7 @@ fn import_completions(
     map: &LineMap,
     line: u32,
     prefix: &str,
+    settings: Settings,
 ) -> Option<Vec<Json>> {
     let rest = prefix.trim_start();
     if !rest.starts_with("import ") {
@@ -1087,7 +1207,7 @@ fn import_completions(
     let start = map.to_lsp(line + 1, import_prefix_len as u32 + 1);
     let end = map.to_lsp(line + 1, import_prefix_len as u32 + typed.chars().count() as u32 + 1);
 
-    let locals = local_modules(uri);
+    let locals = local_module_files(uri);
     let stdlib: &[&str] = &[
         "System",
         "System.io",
@@ -1104,31 +1224,39 @@ fn import_completions(
         "System.Throwable",
     ];
 
-    let mut items = Vec::new();
-    let mut seen: Vec<&str> = Vec::new();
-    for label in stdlib
+    let mut candidates: Vec<(String, &str)> = stdlib
         .iter()
-        .copied()
-        .chain(locals.iter().map(String::as_str))
-    {
-        if seen.contains(&label) {
+        .map(|label| ((*label).to_string(), "standard library"))
+        .collect();
+    for (module, path) in &locals {
+        candidates.push((module.clone(), "local module"));
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let name = path.file_name().map_or_else(String::new, |name| {
+            name.to_string_lossy().into_owned()
+        });
+        for exported in exported_names(&analysis::analyze(&text, &name, settings)) {
+            candidates.push((format!("{module}.{exported}"), "local export"));
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (label, detail) in candidates {
+        if seen.iter().any(|existing| existing == &label) {
             continue;
         }
-        seen.push(label);
-        let detail = if locals.iter().any(|module| module == label) {
-            "local module"
-        } else {
-            "standard library"
-        };
+        seen.push(label.clone());
         items.push(Json::obj(vec![
-            ("label", Json::Str(label.to_string())),
+            ("label", Json::Str(label.clone())),
             ("kind", Json::Num(9.0)), // Module
             ("detail", Json::Str(detail.to_string())),
             (
                 "textEdit",
                 Json::obj(vec![
                     ("range", range_json(start, end)),
-                    ("newText", Json::Str(label.to_string())),
+                    ("newText", Json::Str(label)),
                 ]),
             ),
         ]));
@@ -1136,31 +1264,368 @@ fn import_completions(
     Some(items)
 }
 
-/// Basenames of sibling `.x` files (the importable local modules).
-fn local_modules(uri: &str) -> Vec<String> {
-    let path = uri
-        .split_once("://")
-        .map_or(uri.to_string(), |(_, path)| {
-            percent_decode(path.split(['?', '#']).next().unwrap_or(path))
-        });
-    let directory = Path::new(&path).parent();
-    let Some(directory) = directory else {
-        return Vec::new();
+/// Filesystem path behind a `file:` URI (other schemes are best effort).
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let path = uri.split_once("://").map_or(uri, |(_, path)| path);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    (!path.is_empty()).then(|| PathBuf::from(percent_decode(path)))
+}
+
+/// A `file:` URI for a local path (enough for definitions in sibling files).
+fn path_to_uri(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let encoded = text.replace('%', "%25").replace(' ', "%20");
+    format!("file://{encoded}")
+}
+
+/// Nearest ancestor directory holding an `x.toml`, else the file's folder.
+fn project_root(entry: &Path) -> PathBuf {
+    let Some(parent) = entry.parent() else {
+        return PathBuf::new();
     };
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return Vec::new();
-    };
-    let mut modules = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if let Some(base) = name.strip_suffix(".x") {
-            if !base.is_empty() {
-                modules.push(base.to_string());
-            }
+    for ancestor in parent.ancestors() {
+        if ancestor.join("x.toml").is_file() {
+            return ancestor.to_path_buf();
         }
     }
-    modules.sort();
-    modules.dedup();
+    parent.to_path_buf()
+}
+
+/// Dotted import targets from `import …` lines (comments/strings ignored).
+fn imported_paths(source: &str) -> Vec<String> {
+    source
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim_start().strip_prefix("import ")?;
+            let path: String = rest
+                .chars()
+                .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '.' || *ch == '/')
+                .collect();
+            (!path.is_empty()).then_some(path)
+        })
+        .collect()
+}
+
+/// Resolve `import a.b` against the importer and project root, mirroring the
+/// module loader's member-import rule (`import util.Gender` → `util.x`).
+fn resolve_import_path(entry: &Path, root: &Path, import: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if import.ends_with(".x") {
+        if let Some(parent) = entry.parent() {
+            candidates.push(parent.join(import));
+        }
+        candidates.push(root.join(import));
+    } else {
+        let parts: Vec<&str> = import.split('.').collect();
+        if parts.len() > 1 {
+            let prefix = parts[..parts.len() - 1].join("/");
+            if let Some(parent) = entry.parent() {
+                candidates.push(parent.join(format!("{prefix}.x")));
+            }
+            candidates.push(root.join(format!("{prefix}.x")));
+        }
+        let full = parts.join("/");
+        if let Some(parent) = entry.parent() {
+            candidates.push(parent.join(format!("{full}.x")));
+        }
+        candidates.push(root.join(format!("{full}.x")));
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn skipped_module_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "build"
+                | "dist"
+                | "node_modules"
+                | "target"
+                | "venv"
+                | ".venv"
+                | "__pycache__"
+                | "site-packages"
+        )
+}
+
+fn collect_module_files(
+    root: &Path,
+    directory: &Path,
+    entry: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+    seen: &mut Vec<String>,
+    depth: usize,
+) {
+    if depth > 10 {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut entries: Vec<_> = read.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for item in entries {
+        let path = item.path();
+        if path == entry {
+            continue;
+        }
+        let Ok(file_type) = item.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if !skipped_module_dir(&item.file_name().to_string_lossy()) {
+                collect_module_files(root, &path, entry, out, seen, depth + 1);
+            }
+            continue;
+        }
+        if !file_type.is_file() || path.extension().is_none_or(|extension| extension != "x") {
+            continue;
+        }
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let module = relative
+            .with_extension("")
+            .to_string_lossy()
+            .replace(['/', '\\'], ".");
+        if module.is_empty() || seen.iter().any(|existing| existing == &module) {
+            continue;
+        }
+        seen.push(module.clone());
+        out.push((module, path));
+    }
+}
+
+/// Every importable local module (`module.path`, file), relative to the
+/// document folder first and then the project root.
+fn local_module_files(uri: &str) -> Vec<(String, PathBuf)> {
+    let Some(entry) = uri_to_path(uri) else {
+        return Vec::new();
+    };
+    let Some(directory) = entry.parent() else {
+        return Vec::new();
+    };
+    let mut roots = vec![directory.to_path_buf()];
+    let root = project_root(&entry);
+    if root != directory {
+        roots.push(root);
+    }
+    let mut modules = Vec::new();
+    let mut seen = Vec::new();
+    for root in roots {
+        collect_module_files(&root, &root, &entry, &mut modules, &mut seen, 0);
+    }
+    modules.sort_by(|left, right| left.0.cmp(&right.0));
     modules
+}
+
+fn declaration_export_name(declaration: &crate::ast::Decl) -> Option<String> {
+    use crate::ast::{DeclKind, Modifier, StmtKind};
+    let (modifiers, name) = match &declaration.kind {
+        DeclKind::Function(function) => (&function.modifiers, function.name.as_str()),
+        DeclKind::Class(class) => (&class.modifiers, class.name.as_str()),
+        DeclKind::Enum(item) => (&item.modifiers, item.name.as_str()),
+        DeclKind::TypeAlias(alias) => (&alias.modifiers, alias.name.as_str()),
+        DeclKind::Namespace(namespace) => (&namespace.modifiers, namespace.name.as_str()),
+        DeclKind::Statement(statement) => match &statement.kind {
+            StmtKind::Variable(variable) => (&variable.modifiers, variable.name.as_str()),
+            StmtKind::Function(function) => (&function.modifiers, function.name.as_str()),
+            _ => return None,
+        },
+        DeclKind::Import(_) | DeclKind::Package(_) => return None,
+    };
+    modifiers
+        .contains(&Modifier::Export)
+        .then(|| name.to_string())
+}
+
+fn exported_names(analysis: &Analysis) -> Vec<String> {
+    analysis
+        .program
+        .as_ref()
+        .map(|program| {
+            program
+                .declarations
+                .iter()
+                .filter_map(declaration_export_name)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn import_insert_line(source: &str) -> u32 {
+    let mut insert_at = 0;
+    for (index, line) in source.split('\n').enumerate() {
+        if line.trim_start().starts_with("import ") {
+            insert_at = index as u32 + 1;
+        }
+    }
+    insert_at
+}
+
+#[allow(clippy::too_many_arguments)]
+fn auto_import_completions(
+    uri: &str,
+    source: &str,
+    analysis: &Analysis,
+    word: &str,
+    settings: Settings,
+) -> Vec<Json> {
+    if word.is_empty() || analysis.symbols.iter().any(|symbol| symbol.name == word) {
+        return Vec::new();
+    }
+    let already = imported_paths(source);
+    let insert_at = import_insert_line(source);
+    let range = range_json((insert_at, 0), (insert_at, 0));
+    let mut items = Vec::new();
+    let mut seen = Vec::new();
+    for (module_path, path) in local_module_files(uri) {
+        if already.iter().any(|imported| {
+            module_path == *imported || module_path.starts_with(&format!("{imported}."))
+        }) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let module_analysis = analysis::analyze(&text, &name, settings);
+        for exported in exported_names(&module_analysis) {
+            if !exported.starts_with(word)
+                || analysis.symbols.iter().any(|symbol| symbol.name == exported)
+                || seen.iter().any(|existing| existing == &exported)
+            {
+                continue;
+            }
+            seen.push(exported.clone());
+            let statement = format!("import {module_path}.{exported}");
+            items.push(Json::obj(vec![
+                ("label", Json::Str(exported)),
+                ("kind", Json::Num(18.0)), // Reference
+                ("detail", Json::Str(statement.clone())),
+                ("sortText", Json::Str(format!("0a_{}", statement))),
+                (
+                    "additionalTextEdits",
+                    Json::Arr(vec![Json::obj(vec![
+                        ("range", range.clone()),
+                        ("newText", Json::Str(format!("{statement}\n"))),
+                    ])]),
+                ),
+            ]));
+        }
+    }
+    items
+}
+
+fn import_help_paths(message: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut rest = message;
+    while let Some(start) = rest.find("add `import ") {
+        let after = &rest[start + "add `import ".len()..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        let path = &after[..end];
+        if !path.is_empty()
+            && path
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
+        {
+            paths.push(path.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    paths
+}
+
+fn import_edit(source: &str, import_path: &str) -> Option<Json> {
+    let statement = format!("import {import_path}");
+    if source.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == statement || trimmed == format!("{statement};")
+    }) {
+        return None;
+    }
+    let line = import_insert_line(source);
+    Some(Json::obj(vec![
+        ("range", range_json((line, 0), (line, 0))),
+        ("newText", Json::Str(format!("{statement}\n"))),
+    ]))
+}
+
+fn imported_analyses(uri: &str, source: &str, settings: Settings) -> Vec<Analysis> {
+    let Some(entry) = uri_to_path(uri) else {
+        return Vec::new();
+    };
+    let root = project_root(&entry);
+    imported_paths(source)
+        .into_iter()
+        .filter_map(|import| resolve_import_path(&entry, &root, &import))
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(&path).ok()?;
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            Some(analysis::analyze(&text, &name, settings))
+        })
+        .collect()
+}
+
+fn cross_file_definition(
+    uri: &str,
+    source: &str,
+    word: &str,
+    settings: Settings,
+) -> Option<Json> {
+    let entry = uri_to_path(uri)?;
+    let root = project_root(&entry);
+    for import in imported_paths(source) {
+        let Some(path) = resolve_import_path(&entry, &root, &import) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let name = path.file_name().map_or_else(String::new, |name| {
+            name.to_string_lossy().into_owned()
+        });
+        let imported = analysis::analyze(&text, &name, settings);
+        if let Some(symbol) = imported
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == word && symbol.kind != SymKind::Import)
+        {
+            let (start, end) = span_range(&imported.map, symbol.name_span);
+            return Some(Json::obj(vec![
+                ("uri", Json::Str(path_to_uri(&path))),
+                ("range", range_json(start, end)),
+            ]));
+        }
+    }
+    None
+}
+
+fn builtin_hover(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "print" => "print(value: any): void\n\nPrints a value to stdout.",
+        "range" => "range(start: int, end?: int, step?: int): int[]\n\nReturns an array of numbers.",
+        "typeOf" => "typeOf(value: any): string\n\nReturns the type name of a value.",
+        "delete" => {
+            "delete(target: any): boolean\n\nRemoves one object key/value, splices one array element, or drops one class field."
+        }
+        "sleep" => "sleep(ms: int): Promise<void>\n\nSleeps for the specified milliseconds.",
+        "input" => "input(prompt?: string): string\n\nReads a line from stdin.",
+        "integer" => "Primitive integer type.",
+        "int" => "Primitive integer type.",
+        "string" => "Primitive string type.",
+        "float" => "Primitive floating-point type.",
+        "boolean" => "Primitive boolean type.",
+        "void" => "Represents no value.",
+        "any" => "Any type (disables type checking).",
+        "var" => "Inferred variable type.",
+        "Promise" => "Promise<T>\n\nResult of an async function call; await it with `await`.",
+        "Lock" => "System.concurrent.Lock\n\nRe-entrant mutex: lock(), tryLock(ms?), unlock(), isLocked().",
+        "ThreadHandle" => "ThreadHandle\n\nHandle for Thread.start(...): join(timeoutSeconds?), isAlive().",
+        _ => return None,
+    })
 }

@@ -5,18 +5,50 @@ VS Code extension for the X programming language providing:
 - Real-time diagnostics (lex/parse/compile errors, plus the strict type
   checker when enabled)
 - Code completion (IntelliSense): keywords, built-ins, document symbols,
-  type-aware `receiver.` members, import paths
-- Hover type information
-- Go to Definition and Find All References (current file)
+  type-aware `receiver.` members, import paths, exported names with
+  auto-import edits
+- Hover type information (symbols and builtins)
+- Go to Definition (including direct imports) and Find All References
+  (current file)
+- Import quick fixes when a diagnostic carries an ``add `import …` `` help
 - Document formatting (the same formatter as `x format`)
 
 The language server is **`xlsp`**, a Rust binary built from this repository's
 `x_lang` crate (`src/lsp/`, entry point `src/bin/xlsp.rs`). It speaks LSP over
 stdio — no Python, no pygls. The extension spawns it at activation.
 
-> **Migration status:** the old Python server (`server/server.py`, pygls) has
-> been superseded by the Rust `xlsp` binary. The Python files remain under
-> `server/` as a legacy reference only and are excluded from packaging.
+> **Rust-only:** the old Python server (`server/server.py`, pygls) has been
+> removed. `server/` contains only the bundled native `xlsp` binary.
+
+### Measured latency
+
+On the development machine (release build, `xlsp` over stdio):
+
+| Operation | Result |
+|---|---|
+| `initialize` | ~1.35 ms |
+| Completion (non-dot), 30 runs | p50 0.28 ms, p95 0.41 ms |
+| Completion after `p.`, 30 runs | p50 0.06 ms, p95 0.11 ms |
+
+Measurements include process round-trip; no Python process is started.
+For comparison, the old Python path had a startup floor of p50 **17.4 ms** for
+`python3 -c pass` and **23.6 ms** for `import xlang` before it answered any
+request — roughly 13–17× slower than Rust `initialize`.
+
+### Architecture
+
+```text
+extension.ts → LanguageClient → xlsp (stdio)
+                                ├── rpc.rs / json.rs    protocol
+                                ├── server.rs           handlers + documents
+                                ├── analysis.rs         diagnostics + symbols
+                                └── catalog.rs          builtin completions
+```
+
+The Python-era extension instead resolved a venv interpreter, verified
+`import pygls`, set `PYTHONPATH`, and spawned `server/server.py` (pygls + the
+Python `xlang` package). The full old/new architecture, request flow, feature
+matrix, and migration map live in `docs-site/about/vscode-extension.md`.
 
 ## Installation
 
@@ -51,8 +83,8 @@ cd vscode-xlang
 npm run bundle-server                    # copies target/release/xlsp -> server/xlsp
 npm run compile
 npx --yes @vscode/vsce package --allow-missing-repository --skip-license \
-    -o /tmp/opencode/xlang-0.1.5.vsix
-code --install-extension /tmp/opencode/xlang-0.1.5.vsix --force
+    -o /tmp/opencode/xlang-0.1.6.vsix
+code --install-extension /tmp/opencode/xlang-0.1.6.vsix --force
 ```
 
 The packaged `.vsix` is **platform-specific** because it embeds `xlsp`.
@@ -103,18 +135,29 @@ compiles and — when enabled — type-checks the buffer, then pushes
   `({ | } = person)`) the target's object keys or class/interface fields
   are offered, with names already used in the pattern omitted.
 - Import path completion: after `import ` the popup offers the standard
-  library paths (`System.io.FileSystem`, …) plus sibling `*.x` module
-  basenames next to the current file, replacing the typed path on accept.
-  A 2+ character `im` prefix ranks `import` above `implements`.
+  library paths (`System.io.FileSystem`, …), local `.x` modules (including
+  nested folders), and their exported names (`import utils.greet`).
+- **Auto-import completions**: typing an exported name from a sibling module
+  (for example `gre`) offers it with an edit that inserts
+  `import utils.greet` after the last import.
+- A 2+ character `im` prefix ranks `import` above `implements`.
+
+### Quick Fixes
+When a diagnostic carries an ``add `import …` `` help line, the
+`textDocument/codeAction` handler offers **Add `import …`** and inserts the
+statement after the last existing import.
 
 ### Hover (Type Information)
 Hover over symbols to see their declaration detail (e.g.
-`let integer counter`, full function signatures).
+`let integer counter`, full function signatures), plus builtin docs for
+`print`, `range`, `typeOf`, `sleep`, `Promise`, `Lock`, and friends.
 
 ### Go to Definition (Ctrl+Click / F12)
 Jump to the declaration of the word under the cursor — classes, interfaces,
 enums, type aliases, functions, methods, constructors, fields, `let` bindings
-and parameters — resolved from the current file's symbol table.
+and parameters. If the name is not declared locally, direct `import`
+statements are followed into the declaring file. Member completion also
+resolves class/interface fields through a direct import.
 
 ### Find All References
 Lists every occurrence of the word under the cursor in the current document
@@ -156,8 +199,7 @@ vscode-xlang/
 ├── scripts/
 │   └── bundle-server.js   # Copies target/release/xlsp into server/ for packaging
 ├── server/
-│   ├── xlsp               # Bundled native server (platform-specific)
-│   └── *.py, pyproject.toml  # Legacy Python server (not packaged)
+│   └── xlsp               # Bundled native server (platform-specific)
 └── sample.x               # Highlighting + diagnostics fixture (valid X)
 
 ../src/lsp/                # The Rust LSP server (xlsp)
@@ -203,7 +245,7 @@ MIT
 # How X syntax highlighting and the language server work
 
 > **Historical note.** The detailed report below was written for the
-> Python-era server (`server/server.py`, pygls) and its defect log. The
+> Python-era server (`server/server.py`, pygls, now removed) and its defect log. The
 > current implementation is the Rust `xlsp` binary described above; where
 > this report describes Python interpreter selection, pygls, `x.toml`
 > discovery or cross-file checks, that is history, not current behaviour.
@@ -319,15 +361,18 @@ start, the error appears there.
 
 *(Go-to-definition phases and `void`-return checking from the Python era; the
 Rust server reimplements definition over its own symbol table — see §13 for
-current limits. Cross-file import navigation was Python-only.)*
+current limits. Cross-file definition and member completion now ship in Rust;
+diagnostics, hover and references remain single-file.)*
 
 ## 13. Known limitations
 
-* **Single-file analysis.** Definition, references, completion and diagnostics
-  only see the open buffer — imports are not chased across files.
+* **Mostly single-file analysis.** Definition and member completion follow
+  direct `import` statements (one hop, not transitive); diagnostics, hover and
+  references only see the open buffer.
 * **No `x.toml` discovery.** Type-check flags come from VS Code settings
   (`xlang.*`), not from the project config file.
-* **No code actions.** Quick fixes (e.g. "Add `import …`") are not offered.
+* **Narrow code actions.** Quick fixes only handle diagnostics that carry an
+  ``add `import …` `` help line; other refactors are not offered.
 * **No scope analysis across functions.** Definition picks from the
   document's symbol table with a declaration-priority heuristic; a local that
   shadows a same-named field can resolve to the wrong one.

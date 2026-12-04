@@ -5,10 +5,5 @@ scripts/**
 out/**/*.map
 out/*.d.ts
 out/*.d.ts.map
-**/__pycache__/**
-*.pyc
 .gitignore
-server/**/*.py
-server/pyproject.toml
-server/README.md
 *.vsix

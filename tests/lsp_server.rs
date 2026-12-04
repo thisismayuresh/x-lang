@@ -526,3 +526,270 @@ fn end_of_stream_without_exit_exits_one() {
     let (_, code) = session(&[initialize()]);
     assert_eq!(code, 1, "EOF without shutdown must be 1");
 }
+
+// ── Rust parity with the former Python server.py ──────────────────────
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static WORKSPACE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A unique scratch directory for tests that need real sibling `.x` files.
+fn workspace(label: &str) -> PathBuf {
+    let serial = WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "xlsp-{label}-{}-{serial}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create scratch workspace");
+    dir
+}
+
+fn file_uri(path: &std::path::Path) -> String {
+    format!("file://{}", path.display())
+}
+
+#[test]
+fn code_action_provider_is_advertised() {
+    let (messages, _) = session(&[initialize()]);
+    let caps = responses(&messages)
+        .pop()
+        .and_then(|reply| reply.get("result"))
+        .and_then(|result| result.get("capabilities"))
+        .expect("capabilities");
+    assert_eq!(
+        caps.get("codeActionProvider").and_then(Json::as_bool),
+        Some(true),
+        "quick fixes must be advertised: {caps:?}"
+    );
+}
+
+#[test]
+fn code_action_adds_the_import_from_a_diagnostic_help() {
+    let uri = "file:///tmp/xlsp-code-action.x";
+    let diagnostic = Json::obj(vec![
+        (
+            "range",
+            Json::obj(vec![
+                ("start", position(0, 4)),
+                ("end", position(0, 10)),
+            ]),
+        ),
+        (
+            "message",
+            Json::Str("Name 'Gender' is not defined\n= help: add `import util.Gender`".into()),
+        ),
+    ]);
+    let (messages, _) = session(&[
+        initialize(),
+        notification(
+            "textDocument/didOpen",
+            open_params(uri, "print(Gender.Male);\n"),
+        ),
+        envelope(
+            2,
+            "textDocument/codeAction",
+            Json::obj(vec![
+                (
+                    "textDocument",
+                    Json::obj(vec![("uri", Json::Str(uri.into()))]),
+                ),
+                ("range", Json::obj(Vec::new())),
+                (
+                    "context",
+                    Json::obj(vec![(
+                        "diagnostics",
+                        Json::Arr(vec![diagnostic.clone()]),
+                    )]),
+                ),
+            ]),
+        ),
+    ]);
+    let actions = responses(&messages)
+        .pop()
+        .and_then(|reply| reply.get("result"))
+        .and_then(Json::as_array)
+        .expect("code action array");
+    assert_eq!(actions.len(), 1, "one quick fix expected: {actions:?}");
+    assert_eq!(
+        actions[0].get_str("title"),
+        Some("Add `import util.Gender`")
+    );
+    let edit = actions[0]
+        .get("edit")
+        .and_then(|edit| edit.get("changes"))
+        .and_then(|changes| changes.get(uri))
+        .and_then(Json::as_array)
+        .and_then(|edits| edits.first())
+        .expect("workspace edit");
+    assert_eq!(edit.get_str("newText"), Some("import util.Gender\n"));
+}
+
+#[test]
+fn auto_import_completion_adds_the_import_statement() {
+    let dir = workspace("auto-import");
+    std::fs::write(
+        dir.join("utils.x"),
+        "export string function greet(string name) {\n    return name;\n}\n",
+    )
+    .expect("write utils.x");
+    let main = dir.join("main.x");
+    let uri = file_uri(&main);
+    let (messages, _) = session(&[
+        initialize(),
+        notification("textDocument/didOpen", open_params(&uri, "let value = gre\n")),
+        envelope(
+            2,
+            "textDocument/completion",
+            cursor_params(&uri, 0, "let value = gre".len() as u32),
+        ),
+    ]);
+    let items = responses(&messages)
+        .pop()
+        .and_then(|reply| reply.get("result"))
+        .and_then(|result| result.get("items"))
+        .and_then(Json::as_array)
+        .expect("completion list");
+    let greet = items
+        .iter()
+        .find(|item| item.get_str("label") == Some("greet"))
+        .unwrap_or_else(|| panic!("auto-import greet missing: {items:?}"));
+    let edit = greet
+        .get("additionalTextEdits")
+        .and_then(Json::as_array)
+        .and_then(|edits| edits.first())
+        .expect("auto-import edit");
+    assert_eq!(edit.get_str("newText"), Some("import utils.greet\n"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn import_completion_offers_local_exports() {
+    let dir = workspace("import-export");
+    std::fs::write(
+        dir.join("utils.x"),
+        "export string function greet(string name) {\n    return name;\n}\n",
+    )
+    .expect("write utils.x");
+    let main = dir.join("main.x");
+    let uri = file_uri(&main);
+    let (messages, _) = session(&[
+        initialize(),
+        notification(
+            "textDocument/didOpen",
+            open_params(&uri, "import utils.\n"),
+        ),
+        envelope(
+            2,
+            "textDocument/completion",
+            cursor_params(&uri, 0, "import utils.".len() as u32),
+        ),
+    ]);
+    let items = responses(&messages)
+        .pop()
+        .and_then(|reply| reply.get("result"))
+        .and_then(|result| result.get("items"))
+        .and_then(Json::as_array)
+        .expect("completion list");
+    let labels: Vec<&str> = items.iter().filter_map(|item| item.get_str("label")).collect();
+    assert!(
+        labels.contains(&"utils.greet"),
+        "local export must complete after `import utils.`: {labels:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn definition_crosses_one_direct_import() {
+    let dir = workspace("definition");
+    std::fs::write(
+        dir.join("util.x"),
+        "export enum Gender { Male, Female }\n",
+    )
+    .expect("write util.x");
+    let main = dir.join("main.x");
+    let uri = file_uri(&main);
+    let source = "import util.Gender\nlet g = Gender.Male;\nprint(g);\n";
+    let (messages, _) = session(&[
+        initialize(),
+        notification("textDocument/didOpen", open_params(&uri, source)),
+        envelope(
+            2,
+            "textDocument/definition",
+            cursor_params(&uri, 1, 8),
+        ),
+    ]);
+    let locations = responses(&messages)
+        .pop()
+        .and_then(|reply| reply.get("result"))
+        .and_then(Json::as_array)
+        .expect("definition locations");
+    let target = locations
+        .first()
+        .and_then(|location| location.get_str("uri"))
+        .expect("definition uri");
+    assert!(
+        target.ends_with("/util.x"),
+        "definition must land in util.x, got {target}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn hover_describes_builtins() {
+    let (messages, _) = session(&[
+        initialize(),
+        notification("textDocument/didOpen", open_params(FIXTURE_URI, "print(1);\n")),
+        envelope(
+            2,
+            "textDocument/hover",
+            cursor_params(FIXTURE_URI, 0, 0),
+        ),
+    ]);
+    let value = responses(&messages)
+        .pop()
+        .and_then(|reply| reply.get("result"))
+        .and_then(|result| result.get("contents"))
+        .and_then(|contents| contents.get_str("value"))
+        .expect("hover contents");
+    assert!(
+        value.contains("Prints a value to stdout"),
+        "builtin hover must describe print: {value:?}"
+    );
+}
+
+#[test]
+fn member_completion_follows_an_imported_class() {
+    let dir = workspace("imported-members");
+    std::fs::write(
+        dir.join("util.x"),
+        "export class Point {\n    public int x;\n    public int y;\n}\n",
+    )
+    .expect("write util.x");
+    let main = dir.join("main.x");
+    let uri = file_uri(&main);
+    let source = "import util.Point\nlet p = new Point();\np.\n";
+    let (messages, _) = session(&[
+        initialize(),
+        notification("textDocument/didOpen", open_params(&uri, source)),
+        envelope(
+            2,
+            "textDocument/completion",
+            cursor_params(&uri, 2, 2),
+        ),
+    ]);
+    let labels: Vec<&str> = responses(&messages)
+        .pop()
+        .and_then(|reply| reply.get("result"))
+        .and_then(|result| result.get("items"))
+        .and_then(Json::as_array)
+        .expect("completion list")
+        .iter()
+        .filter_map(|item| item.get_str("label"))
+        .collect();
+    assert!(
+        labels.contains(&"x") && labels.contains(&"y"),
+        "imported class members must complete: {labels:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
