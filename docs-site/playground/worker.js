@@ -1,6 +1,6 @@
 /* ES-module Web Worker: run X programs with the Rust WASM runtime.
 
-   playground.js posts `boot` once at spawn, then `run` / `format`
+   playground.js posts `boot` once at spawn, then `run` / `check` / `format`
    messages; every message replies with an `{ id, type }` envelope:
    `progress` first, then `result` or `error`. The worker owns
    `xrs.wasm` (the cdylib build of the `x-lang` crate) and stages each
@@ -32,6 +32,7 @@ function requiredExports() {
     "xrs_add_file",
     "xrs_set_config",
     "xrs_execute",
+    "xrs_check",
     "xrs_format",
     "xrs_result_len"
   ];
@@ -102,7 +103,7 @@ function takeResult(pointer) {
 
 /* ---- program execution ---- */
 
-function runProgram(files, entry, config) {
+function stageProject(files, entry, config) {
   wasm.xrs_reset();
   var staged = [];
   (files || []).forEach(function (file) {
@@ -122,9 +123,25 @@ function runProgram(files, entry, config) {
   var configBuffer = allocString(String(config || ""));
   wasm.xrs_set_config(configBuffer.pointer, configBuffer.length);
   free(configBuffer);
+  return staged;
+}
 
+function runProgram(files, entry, config) {
+  var staged = stageProject(files, entry, config);
   var started = performance.now();
   var pointer = wasm.xrs_execute();
+  var json = takeResult(pointer);
+  staged.forEach(free);
+
+  var result = JSON.parse(json);
+  result.durationMs = Math.round((performance.now() - started) * 1000) / 1000;
+  return result;
+}
+
+function checkProgram(files, entry, config) {
+  var staged = stageProject(files, entry, config);
+  var started = performance.now();
+  var pointer = wasm.xrs_check();
   var json = takeResult(pointer);
   staged.forEach(free);
 
@@ -158,7 +175,7 @@ self.addEventListener("message", async function (event) {
     return;
   }
 
-  if (data.type !== "run" && data.type !== "format") {
+  if (data.type !== "run" && data.type !== "check" && data.type !== "format") {
     return;
   }
 
@@ -168,6 +185,11 @@ self.addEventListener("message", async function (event) {
     post(id, { type: "progress", stage: data.type });
     if (data.type === "format") {
       post(id, { type: "result", result: formatSource(data.source, data.name) });
+    } else if (data.type === "check") {
+      post(id, {
+        type: "result",
+        result: checkProgram(data.files, data.entry, data.config)
+      });
     } else {
       post(id, {
         type: "result",

@@ -6,9 +6,10 @@
 //! 2. [`xrs_set_entry`] / [`xrs_add_file`] stage the editor's files.
 //! 3. [`xrs_set_config`] stages the panel's `x.toml` text for the next
 //!    execute (empty text restores the interpreter defaults).
-//! 4. [`xrs_execute`] (run) or [`xrs_format`] returns a pointer to a JSON
-//!    document; [`xrs_result_len`] reports its byte length. The buffer
-//!    stays valid until the next execute/format/config call.
+//! 4. [`xrs_execute`] (run), [`xrs_check`] (parse only), or [`xrs_format`]
+//!    returns a pointer to a JSON document; [`xrs_result_len`] reports its
+//!    byte length. The buffer stays valid until the next execute/check/
+//!    format/config call.
 //!
 //! Hosts copy strings in with [`xrs_alloc`] / [`xrs_dealloc`].
 //!
@@ -209,6 +210,29 @@ pub extern "C" fn xrs_execute() -> *const u8 {
     store_result(&api::run_result_json(&result))
 }
 
+/// Lex and parse the staged project without running it; returns the same
+/// result JSON shape as [`xrs_execute`] (length from [`xrs_result_len`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn xrs_check() -> *const u8 {
+    let (entry, files, config, config_error) = SESSION.with(|session| {
+        let session = session.borrow();
+        (
+            session.entry.clone(),
+            session.files.clone(),
+            session.config.clone(),
+            session.config_error.clone(),
+        )
+    });
+    let result = if let Some(error) = config_error {
+        config_error_result(&error)
+    } else if let Some(config) = config {
+        api::check_files_with_config(&files, entry.as_deref(), Some(&config))
+    } else {
+        api::check_files(&files, entry.as_deref())
+    };
+    store_result(&api::run_result_json(&result))
+}
+
 /// Format the source at `pointer`/`len`; returns a pointer to the result
 /// JSON (length from [`xrs_result_len`]).
 ///
@@ -223,7 +247,7 @@ pub unsafe extern "C" fn xrs_format(pointer: *const u8, len: usize) -> *const u8
 }
 
 /// Byte length of the JSON buffer most recently returned by
-/// [`xrs_execute`] / [`xrs_format`] / [`xrs_set_config`].
+/// [`xrs_execute`] / [`xrs_check`] / [`xrs_format`] / [`xrs_set_config`].
 #[unsafe(no_mangle)]
 pub extern "C" fn xrs_result_len() -> usize {
     RESULT.with(|result| result.borrow().len())

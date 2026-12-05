@@ -218,6 +218,8 @@ pub enum Value {
     ThreadHandle(Rc<super::objects::ThreadHandle>),
     /// A handle returned by `System.concurrent.Lock()`.
     LockHandle(Rc<super::objects::LockHandle>),
+    /// The eager result of calling an `async` function.
+    Promise(Rc<RefCell<super::objects::PromiseState>>),
 }
 
 impl Value {

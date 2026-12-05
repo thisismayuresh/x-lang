@@ -23,7 +23,8 @@ use crate::ast::{
 };
 use crate::bytecode::{
     ClassParent, ClassProto, Constant, Fallback, FieldProto, FunctionProto, Handler, HandlerKind,
-    MethodProto, NO_CONTEXT, Op, PatternProto, PatternSource, Program, UpvalueDesc, Visibility,
+    MethodProto, NO_CONTEXT, NestedClassProto, Op, PatternProto, PatternSource, Program,
+    UpvalueDesc, Visibility,
 };
 use crate::diagnostics::{Diagnostic, Span};
 
@@ -102,6 +103,8 @@ struct Unit {
     /// Class access context slot (`__x_current_class__`) for private and
     /// protected member checks inside methods and field initializers.
     context_slot: Option<u16>,
+    /// Nested class names visible through the current class context.
+    nested_classes: Vec<String>,
 }
 
 impl Unit {
@@ -116,6 +119,7 @@ impl Unit {
             captures: HashMap::new(),
             slot_meta: Vec::new(),
             context_slot: None,
+            nested_classes: Vec::new(),
         }
     }
 
@@ -160,6 +164,7 @@ impl Unit {
             is_const,
         };
         self.proto.set_slot_name(slot, name);
+        self.proto.const_slots.retain(|&existing| existing != slot);
         if is_const {
             self.proto.const_slots.push(slot);
         }
@@ -178,6 +183,7 @@ impl Unit {
         if index < self.proto.slot_names.len() {
             self.proto.slot_names[index].clear();
         }
+        self.proto.const_slots.retain(|&existing| existing != slot);
         slot
     }
 
@@ -244,6 +250,12 @@ struct Hidden {
     /// Bind the class's own name to the context slot (methods and field
     /// initializers resolve `ClassName` to the class being defined).
     class_alias: Option<String>,
+    /// Names of classes nested directly in the class being compiled; a
+    /// bare reference resolves through the class context.
+    nested_classes: Vec<String>,
+    /// Generic type parameters in scope (`<T>`), treated as wildcards by
+    /// runtime annotation validation.
+    generic_parameters: Vec<String>,
 }
 
 /// Indexes into bytecode, pool, and slot tables — always well within
@@ -374,6 +386,9 @@ struct Compiler {
     /// Root names bound with `const`, for the deep-immutability guard on
     /// member/element writes through a constant binding.
     const_globals: HashSet<String>,
+    /// `type Name = Other` aliases, used to normalize runtime annotations
+    /// (`type Score = number; let Score s`).
+    type_aliases: HashMap<String, String>,
     /// Namespaces currently being compiled, innermost last. Unqualified
     /// names missing from the scope chain resolve through these (the
     /// reference's namespace environments sit between module scope and
@@ -407,6 +422,7 @@ impl Compiler {
             units: vec![Unit::new("main")],
             bound: HashSet::new(),
             const_globals: HashSet::new(),
+            type_aliases: HashMap::new(),
             namespaces: Vec::new(),
             namespace_temp: 0,
             current_file: None,
@@ -420,6 +436,58 @@ impl Compiler {
 
     fn unit_ref(&self) -> &Unit {
         self.units.last().expect("no unit under construction")
+    }
+
+    /// Record every `type Name = Other` declaration (namespaces included)
+    /// before compiling any annotation.
+    fn collect_type_aliases(&mut self, declarations: &[Decl]) {
+        for declaration in declarations {
+            match &declaration.kind {
+                DeclKind::TypeAlias(alias) => {
+                    self.type_aliases
+                        .insert(alias.name.clone(), alias.type_name.clone());
+                }
+                DeclKind::Namespace(namespace) => {
+                    self.collect_type_aliases(&namespace.declarations);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Resolve `type` aliases anywhere in an annotation string (`Score`,
+    /// `Score[]`, `Score?`, `Score|string`, `Box<Score>`).
+    fn resolved_type_name(&self, type_name: &str) -> String {
+        fn resolve(aliases: &HashMap<String, String>, type_name: &str, depth: usize) -> String {
+            if depth > 16 {
+                return type_name.to_string();
+            }
+            if let Some(replacement) = aliases.get(type_name) {
+                return resolve(aliases, replacement, depth + 1);
+            }
+            if let Some(inner) = type_name.strip_suffix("[]") {
+                return format!("{}[]", resolve(aliases, inner, depth + 1));
+            }
+            if let Some(inner) = type_name.strip_suffix('?') {
+                return format!("{}?", resolve(aliases, inner, depth + 1));
+            }
+            if type_name.contains('|') {
+                return type_name
+                    .split('|')
+                    .map(|part| {
+                        let trimmed = part.trim();
+                        resolve(aliases, trimmed, depth + 1)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|");
+            }
+            if let Some(index) = type_name.find('<') {
+                let (base, rest) = type_name.split_at(index);
+                return format!("{}{}", resolve(aliases, base, depth + 1), rest);
+            }
+            type_name.to_string()
+        }
+        resolve(&self.type_aliases, type_name, 0)
     }
 
     fn finish(mut self) -> Program {
@@ -552,6 +620,21 @@ impl Compiler {
 
     /// Emit a read of `name` leaving its value on the stack.
     fn emit_read(&mut self, name: &str, span: Span) {
+        if self.lookup_chain(name).is_empty()
+            && self.ns_member_path(name).is_none()
+            && self
+                .unit_ref()
+                .nested_classes
+                .iter()
+                .any(|nested| nested == name)
+        {
+            if let Some(context) = self.emit_context_setup(span) {
+                self.emit(Op::GetLocal(context), span);
+                let index = self.name_index(name);
+                self.emit(Op::GetProperty(index), span);
+                return;
+            }
+        }
         match self.resolve_name_steps(name) {
             NameSteps::Global(index) => {
                 self.emit(Op::GetGlobal(index), span);
@@ -1017,6 +1100,22 @@ impl Compiler {
         Ok(())
     }
 
+    /// Emit the runtime annotation check for a local declaration.
+    ///
+    /// The type is carried on the instruction (not the slot) because slots
+    /// are recycled across sibling scopes: a `for…of` binding and a later
+    /// `let` can share a slot index, so a per-slot type table would make
+    /// the earlier declaration execute with the later declaration's
+    /// annotation.
+    fn emit_type_check(&mut self, slot: u16, type_name: Option<&str>, span: Span) {
+        let Some(type_name) = type_name else {
+            return;
+        };
+        let resolved = self.resolved_type_name(type_name);
+        let index = self.constant(Constant::Str(resolved));
+        self.emit(Op::CheckType(index, slot), span);
+    }
+
     fn compile_variable_declaration(
         &mut self,
         declaration: &VarDecl,
@@ -1076,6 +1175,13 @@ impl Compiler {
         // Root-level declarations bind to globals; anything inside a
         // scope was pre-scanned into a slot.
         if self.unit_ref().scopes.is_empty() {
+            if let Some(type_name) = &declaration.type_name {
+                let resolved = self.resolved_type_name(type_name);
+                self.unit()
+                    .proto
+                    .global_types
+                    .insert(declaration.name.clone(), resolved);
+            }
             let index = self.name_index(&declaration.name);
             self.emit(Op::DefineGlobal(index, declaration.constant), span);
             if declaration.constant {
@@ -1089,6 +1195,7 @@ impl Compiler {
             .get(&declaration.name)
             .copied()
         {
+            self.emit_type_check(decl.slot, declaration.type_name.as_deref(), span);
             self.emit(Op::InitLocal(decl.slot), span);
         } else {
             // Declared in an enclosing scope of this unit but not this
@@ -1322,7 +1429,7 @@ impl Compiler {
             LiteralValue::Float(value) => self.constant(Constant::Float(*value)),
             LiteralValue::Str(value) => self.constant(Constant::Str(value.clone())),
             LiteralValue::Bool(value) => self.constant(Constant::Bool(*value)),
-            LiteralValue::Null => self.constant(Constant::Str("null".to_string())),
+            LiteralValue::Null => self.constant(Constant::Null),
             LiteralValue::Undefined => self.constant(Constant::Str("undefined".to_string())),
         }
     }
@@ -1449,13 +1556,18 @@ impl Compiler {
         span: Span,
         in_namespace: bool,
     ) -> Result<(), Diagnostic> {
+        let hidden = Hidden {
+            generic_parameters: declaration.generic_parameters.clone(),
+            ..Hidden::default()
+        };
         let proto = self.compile_function_unit(
             &declaration.name,
             &declaration.parameters,
             &declaration.body,
             span,
             false,
-            &Hidden::default(),
+            declaration.is_async,
+            &hidden,
         )?;
         let index = self.push_proto(proto);
         self.emit_function_binding(
@@ -1530,11 +1642,14 @@ impl Compiler {
         body: &[Stmt],
         span: Span,
         is_arrow: bool,
+        is_async: bool,
         hidden: &Hidden,
     ) -> Result<FunctionProto, Diagnostic> {
         let mut unit = Unit::new(name);
         unit.proto.is_arrow = is_arrow;
+        unit.proto.is_async = is_async;
         unit.proto.is_method = hidden.this || hidden.context;
+        unit.nested_classes = hidden.nested_classes.clone();
         // Defining a function never runs its body, so the reference's
         // location survives the nested unit untouched.
         let saved_location = self.loc_span;
@@ -1581,6 +1696,15 @@ impl Compiler {
             }
         }
         self.prescan(body);
+        let param_types = parameters
+            .iter()
+            .map(|parameter| {
+                parameter
+                    .type_name
+                    .as_deref()
+                    .map(|type_name| self.resolved_type_name(type_name))
+            })
+            .collect();
         {
             let proto = &mut self.unit().proto;
             proto.arity = u8_count(parameters.len());
@@ -1588,6 +1712,8 @@ impl Compiler {
                 .iter()
                 .map(|parameter| parameter.name.clone())
                 .collect();
+            proto.param_types = param_types;
+            proto.generic_parameters = hidden.generic_parameters.clone();
             proto.param_has_default = parameters.iter().map(Parameter::has_default).collect();
             proto.rest_param = parameters
                 .iter()
@@ -1659,6 +1785,7 @@ impl Compiler {
         body: &[Stmt],
         decorators: &[Expr],
         span: Span,
+        is_async: bool,
         method_hidden: &Hidden,
     ) -> Result<u32, Diagnostic> {
         let mut wrapper = Unit::new(name);
@@ -1677,8 +1804,15 @@ impl Compiler {
                 .insert(class_alias.clone(), SlotDecl { slot: context });
         }
         let outcome = (|| -> Result<(), Diagnostic> {
-            let method =
-                self.compile_function_unit(name, parameters, body, span, false, method_hidden)?;
+            let method = self.compile_function_unit(
+                name,
+                parameters,
+                body,
+                span,
+                false,
+                is_async,
+                method_hidden,
+            )?;
             let method_index = self.push_proto(method);
             self.emit(Op::Closure(method_index), span);
             let temp = self.unit().alloc_temp();
@@ -1782,6 +1916,7 @@ impl Compiler {
                 .names
                 .get(&statement.variable)
                 .map_or(0, |decl| decl.slot);
+            self.emit_type_check(slot, statement.type_name.as_deref(), span);
             self.emit(Op::InitLocal(slot), span);
         }
         self.compile_statements(&statement.body)?;
@@ -2142,6 +2277,7 @@ impl Compiler {
                     &expression.body,
                     span,
                     expression.is_arrow,
+                    expression.is_async,
                     &Hidden::default(),
                 )?;
                 let index = self.push_proto(proto);
@@ -2149,7 +2285,11 @@ impl Compiler {
                 Ok(())
             }
             ExprKind::Match(expression) => self.compile_match(expression, span),
-            ExprKind::Await(inner) => self.compile_expression(inner),
+            ExprKind::Await(inner) => {
+                self.compile_expression(inner)?;
+                self.emit(Op::Await, span);
+                Ok(())
+            }
             ExprKind::ImportCall(call) => self.compile_import_call(call, span),
         }
     }
@@ -3104,9 +3244,6 @@ impl Compiler {
 
     /// Compile one class (or interface) declaration: parent evaluation,
     /// member protos, the `Class` op, decorators, and the binding.
-    /// Nested classes and map entries are not compiled (the reference
-    /// stores nested classes for type lookup only).
-    #[allow(clippy::too_many_lines)]
     fn compile_class(
         &mut self,
         declaration: &ClassDecl,
@@ -3114,115 +3251,7 @@ impl Compiler {
         in_namespace: bool,
     ) -> Result<(), Diagnostic> {
         let mark = self.unit().temp_top;
-        // The parent resolves through its raw name (generics included),
-        // matching the reference — `extends Foo<int>` looks up `Foo<int>`.
-        let parent_slot = match &declaration.parent_name {
-            Some(parent_name) => {
-                let parts: Vec<&str> = parent_name.split('.').collect();
-                self.emit_read(parts[0], span);
-                for part in &parts[1..] {
-                    let index = self.name_index(part);
-                    self.emit(Op::GetProperty(index), span);
-                }
-                let slot = self.unit().alloc_temp();
-                self.emit(Op::SetTemp(slot), span);
-                self.emit(Op::Pop, span);
-                Some(slot)
-            }
-            None => None,
-        };
-
-        let mut methods = Vec::new();
-        let mut fields = Vec::new();
-        for member in &declaration.members {
-            match &member.kind {
-                ClassMemberKind::Field(field) => {
-                    let init = match &field.initializer {
-                        Some(value) => {
-                            // Field initializers run with neither `this`
-                            // nor sibling fields in scope — only the class
-                            // access context and the class name alias.
-                            let body = vec![Stmt::new(
-                                StmtKind::Return(ReturnStatement {
-                                    value: Some(value.clone()),
-                                }),
-                                member.span,
-                            )];
-                            let hidden = Hidden {
-                                context: true,
-                                this: false,
-                                super_: false,
-                                class_alias: Some(declaration.name.clone()),
-                            };
-                            let proto = self.compile_function_unit(
-                                &field.name,
-                                &[],
-                                &body,
-                                member.span,
-                                false,
-                                &hidden,
-                            )?;
-                            Some(self.push_proto(proto))
-                        }
-                        None => None,
-                    };
-                    fields.push(FieldProto {
-                        name: field.name.clone(),
-                        init,
-                        is_static: field.modifiers.contains(&Modifier::Static),
-                        visibility: visibility_of(&field.modifiers),
-                        is_final: field.modifiers.contains(&Modifier::Final),
-                        type_name: field.type_name.clone(),
-                    });
-                }
-                ClassMemberKind::Method(method) => {
-                    let is_static = method.modifiers.contains(&Modifier::Static);
-                    let hidden = Hidden {
-                        context: true,
-                        this: !is_static,
-                        super_: !is_static && declaration.parent_name.is_some(),
-                        class_alias: Some(declaration.name.clone()),
-                    };
-                    let wrapper = self.build_method_pair(
-                        &method.name,
-                        &method.parameters,
-                        &method.body,
-                        &method.decorators,
-                        member.span,
-                        &hidden,
-                    )?;
-                    methods.push(MethodProto {
-                        name: method.name.clone(),
-                        proto: wrapper,
-                        is_static,
-                        is_constructor: method.name == declaration.name,
-                        is_final: method.modifiers.contains(&Modifier::Final),
-                        visibility: visibility_of(&method.modifiers),
-                        signature: method
-                            .parameters
-                            .iter()
-                            .map(|parameter| parameter.type_name.clone().unwrap_or_default())
-                            .collect(),
-                    });
-                }
-                ClassMemberKind::MapEntry(_) => {}
-            }
-        }
-
-        let class_proto = ClassProto {
-            name: declaration.name.clone(),
-            parent: parent_slot.map(ClassParent::Local),
-            parent_name: declaration.parent_name.clone(),
-            methods,
-            fields,
-            is_final: declaration.modifiers.contains(&Modifier::Final),
-        };
-        let class_index = {
-            let unit = self.unit();
-            let index = u32_index(unit.proto.classes.len());
-            unit.proto.classes.push(Rc::new(class_proto));
-            index
-        };
+        let class_index = self.compile_class_proto(declaration, span)?;
         if in_namespace {
             let ns_temp = self.namespace_temp;
             self.emit(Op::GetLocal(ns_temp), span);
@@ -3263,6 +3292,192 @@ impl Compiler {
         }
         self.unit().temp_top = mark;
         Ok(())
+    }
+
+    /// Build a class prototype in the current unit without emitting or
+    /// binding it. Used by [`Self::compile_class`] and by nested classes,
+    /// whose wrapper function emits the class and returns it.
+    #[allow(clippy::too_many_lines)]
+    fn compile_class_proto(
+        &mut self,
+        declaration: &ClassDecl,
+        span: Span,
+    ) -> Result<u32, Diagnostic> {
+        let nested_names: Vec<String> = declaration
+            .members
+            .iter()
+            .filter_map(|member| match &member.kind {
+                ClassMemberKind::NestedClass(nested) if !nested.is_interface => {
+                    Some(nested.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
+        // The parent resolves through its raw name (generics included),
+        // matching the reference — `extends Foo<int>` looks up `Foo<int>`.
+        let parent_slot = match &declaration.parent_name {
+            Some(parent_name) => {
+                let parts: Vec<&str> = parent_name.split('.').collect();
+                self.emit_read(parts[0], span);
+                for part in &parts[1..] {
+                    let index = self.name_index(part);
+                    self.emit(Op::GetProperty(index), span);
+                }
+                let slot = self.unit().alloc_temp();
+                self.emit(Op::SetTemp(slot), span);
+                self.emit(Op::Pop, span);
+                Some(slot)
+            }
+            None => None,
+        };
+
+        let mut methods = Vec::new();
+        let mut fields = Vec::new();
+        let mut nested = Vec::new();
+        for member in &declaration.members {
+            match &member.kind {
+                ClassMemberKind::Field(field) => {
+                    let init = match &field.initializer {
+                        Some(value) => {
+                            // Field initializers run with neither `this`
+                            // nor sibling fields in scope — only the class
+                            // access context and the class name alias.
+                            let body = vec![Stmt::new(
+                                StmtKind::Return(ReturnStatement {
+                                    value: Some(value.clone()),
+                                }),
+                                member.span,
+                            )];
+                            let hidden = Hidden {
+                                context: true,
+                                this: false,
+                                super_: false,
+                                class_alias: Some(declaration.name.clone()),
+                                nested_classes: nested_names.clone(),
+                                generic_parameters: declaration.generic_parameters.clone(),
+                            };
+                            let proto = self.compile_function_unit(
+                                &field.name,
+                                &[],
+                                &body,
+                                member.span,
+                                false,
+                                false,
+                                &hidden,
+                            )?;
+                            Some(self.push_proto(proto))
+                        }
+                        None => None,
+                    };
+                    fields.push(FieldProto {
+                        name: field.name.clone(),
+                        init,
+                        is_static: field.modifiers.contains(&Modifier::Static),
+                        visibility: visibility_of(&field.modifiers),
+                        is_final: field.modifiers.contains(&Modifier::Final),
+                        type_name: field
+                            .type_name
+                            .as_deref()
+                            .map(|type_name| self.resolved_type_name(type_name)),
+                    });
+                }
+                ClassMemberKind::Method(method) => {
+                    let is_static = method.modifiers.contains(&Modifier::Static);
+                    let mut generic_parameters = declaration.generic_parameters.clone();
+                    generic_parameters.extend(method.generic_parameters.iter().cloned());
+                    let hidden = Hidden {
+                        context: true,
+                        this: !is_static,
+                        super_: !is_static && declaration.parent_name.is_some(),
+                        class_alias: Some(declaration.name.clone()),
+                        nested_classes: nested_names.clone(),
+                        generic_parameters,
+                    };
+                    let wrapper = self.build_method_pair(
+                        &method.name,
+                        &method.parameters,
+                        &method.body,
+                        &method.decorators,
+                        member.span,
+                        method.is_async,
+                        &hidden,
+                    )?;
+                    methods.push(MethodProto {
+                        name: method.name.clone(),
+                        proto: wrapper,
+                        is_static,
+                        is_constructor: method.name == declaration.name,
+                        is_final: method.modifiers.contains(&Modifier::Final),
+                        visibility: visibility_of(&method.modifiers),
+                        signature: method
+                            .parameters
+                            .iter()
+                            .map(|parameter| parameter.type_name.clone().unwrap_or_default())
+                            .collect(),
+                    });
+                }
+                ClassMemberKind::NestedClass(nested_class) => {
+                    if nested_class.is_interface {
+                        continue;
+                    }
+                    let proto =
+                        self.compile_nested_class(nested_class, member.span, &nested_names)?;
+                    let proto = self.push_proto(proto);
+                    nested.push(NestedClassProto {
+                        name: nested_class.name.clone(),
+                        proto,
+                    });
+                }
+                ClassMemberKind::MapEntry(_) => {}
+            }
+        }
+
+        let class_proto = ClassProto {
+            name: declaration.name.clone(),
+            parent: parent_slot.map(ClassParent::Local),
+            parent_name: declaration.parent_name.clone(),
+            methods,
+            fields,
+            nested,
+            implemented_types: declaration.implemented_types.clone(),
+            generic_parameters: declaration.generic_parameters.clone(),
+            is_final: declaration.modifiers.contains(&Modifier::Final),
+        };
+        let unit = self.unit();
+        let index = u32_index(unit.proto.classes.len());
+        unit.proto.classes.push(Rc::new(class_proto));
+        Ok(index)
+    }
+
+    /// Compile a nested class as a wrapper function: the wrapper receives
+    /// the enclosing class as hidden context, builds the nested class, and
+    /// returns it so `Op::Class` can attach it to the outer class.
+    fn compile_nested_class(
+        &mut self,
+        declaration: &ClassDecl,
+        span: Span,
+        siblings: &[String],
+    ) -> Result<FunctionProto, Diagnostic> {
+        let mut wrapper = Unit::new(declaration.name.clone());
+        wrapper.proto.is_method = false;
+        wrapper.nested_classes = siblings.to_vec();
+        self.units.push(wrapper);
+        self.unit().push_scope();
+        let context = self.unit().declare("__x_current_class__", false);
+        self.unit().context_slot = Some(context);
+        let outcome = (|| -> Result<(), Diagnostic> {
+            let class_index = self.compile_class_proto(declaration, span)?;
+            self.emit(Op::Class(class_index), span);
+            self.emit(Op::Return, span);
+            Ok(())
+        })();
+        let base = self.unit().pop_scope();
+        self.emit(Op::CloseTo(base), span);
+        let mut wrapper = self.units.pop().expect("nested class wrapper unit");
+        outcome?;
+        wrapper.proto.max_slots = wrapper.max_slots;
+        Ok(wrapper.proto)
     }
 
     /// True when the class's parent root name is not bound yet — the
@@ -3476,6 +3691,7 @@ impl Compiler {
     }
 
     fn compile_root_inner(&mut self, declarations: &[Decl]) -> Result<(), Diagnostic> {
+        self.collect_type_aliases(declarations);
         let tail_span = declarations
             .last()
             .map_or_else(|| Span::at(1, 1), |declaration| declaration.span);

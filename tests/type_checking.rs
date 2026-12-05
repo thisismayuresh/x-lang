@@ -247,29 +247,61 @@ print(getParticipants());
 }
 
 #[test]
-fn one_argument_object_shorthand_checks_values() {
+fn one_argument_object_shorthand_checks_interface_shape() {
     let source = r#"enum Gender { FEMALE = "female", MALE = "male" }
 interface UserDetails {
   string name,
   Gender gender,
   integer age,
 }
-Object<UserDetails> function getUsers() {
-  return { a: { name: "A", age: 20 } };
+Object<UserDetails> function getUser() {
+  return { name: "A", age: 20 };
 }
-print(getUsers());
+print(getUser());
+"#;
+    let result = run(source, &Config::default());
+    assert!(!result.ok, "{:?}", result.errors);
+    assert_eq!(
+        messages(&result),
+        vec!["Return type '{ name: string, age: integer }' is not compatible with 'UserDetails'"]
+    );
+    assert_eq!(
+        result.errors[0].notes,
+        vec!["missing required member `gender: Gender`"]
+    );
+
+    let valid = source.replace("age: 20", "gender: Gender.MALE, age: 20");
+    let result = run(&valid, &Config::default());
+    assert!(result.ok, "{:?}", result.errors);
+    assert_eq!(result.output, vec!["{name: A, gender: MALE, age: 20}"]);
+}
+
+#[test]
+fn direct_object_for_two_argument_map_reports_map_hint_and_missing_fields() {
+    let source = r#"enum Gender { FEMALE = "female", MALE = "male" }
+interface UserDetails {
+  string name,
+  Gender gender,
+  integer age,
+}
+Object<string, UserDetails> function getUser() {
+  return { name: "A", age: 20 };
+}
+print(getUser());
 "#;
     let result = run(source, &Config::default());
     assert!(!result.ok, "{:?}", result.errors);
     assert_eq!(
         messages(&result),
         vec![
-            "Return type '{ a: { name: string, age: integer } }' is not compatible with 'Object<string, UserDetails>'"
+            "Return type '{ name: string, age: integer }' is not compatible with 'Object<string, UserDetails>'"
         ]
     );
-
-    let valid = source.replace("age: 20", "gender: Gender.MALE, age: 20");
-    let result = run(&valid, &Config::default());
-    assert!(result.ok, "{:?}", result.errors);
-    assert_eq!(result.output, vec!["{a: {name: A, gender: MALE, age: 20}}"]);
+    assert_eq!(
+        result.errors[0].notes,
+        vec![
+            "`Object<UserDetails>` is a map; return `UserDetails` for a single object",
+            "map value missing required member `gender: Gender`",
+        ]
+    );
 }

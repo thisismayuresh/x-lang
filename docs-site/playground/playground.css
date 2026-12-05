@@ -132,6 +132,53 @@ body.playground-body .topbar {
     flex: 0 0 auto;
 }
 
+.pane-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    flex: 0 0 auto;
+}
+
+.pane-fullscreen-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    font: inherit;
+    font-size: 15px;
+    line-height: 1;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    cursor: pointer;
+}
+
+.pane-fullscreen-btn:hover,
+.pane-fullscreen-btn:focus-visible,
+.pane-fullscreen-btn[aria-pressed="true"] {
+    color: var(--text);
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    outline: none;
+}
+
+/* Maximise one pane inside the workspace; the topbar stays visible. */
+body.playground-fullscreen-editor .playground-main,
+body.playground-fullscreen-output .playground-main {
+    grid-template-columns: minmax(0, 1fr) !important;
+}
+
+body.playground-fullscreen-editor .pane-output,
+body.playground-fullscreen-editor .splitter,
+body.playground-fullscreen-output .pane-editor,
+body.playground-fullscreen-output .splitter {
+    display: none;
+}
+
 @media (max-width: 960px) {
     body.playground-body .topbar-nav {
         height: auto;
@@ -267,6 +314,11 @@ body.playground-body .topbar {
 .file-add:disabled {
     opacity: 0.4;
     cursor: not-allowed;
+}
+
+.file-bar .pane-fullscreen-btn {
+    margin-left: auto;
+    align-self: center;
 }
 
 /* ---- Horizontal splitter (editor | output) ---- */

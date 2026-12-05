@@ -270,7 +270,6 @@ export string function greet() {
 // exported `greet` callable too (the reference binds only `Gender`).
 // Unexported siblings stay hidden; verified broken at HEAD as well.
 #[test]
-#[ignore = "rust bug: member import binds all exports, not only the named one"]
 fn sibling_declarations_stay_private_at_runtime() {
     err(
         &[
@@ -301,7 +300,6 @@ fn module_private_helpers_still_work() {
 // "'Marker' is already declared in this scope" instead of letting both
 // scopes coexist (verified broken at HEAD too).
 #[test]
-#[ignore = "rust bug: imported module scope leaks name collisions"]
 fn identical_top_level_names_in_importer_and_module_both_run() {
     ok(
         &[

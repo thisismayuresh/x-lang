@@ -109,7 +109,6 @@ fn deep_object_literals_report_a_positioned_diagnostic() {
 // → `thread ... has overflowed its stack` / SIGABRT. The reference raises
 // a positioned ParseError (Python suite: 13/13 OK).
 #[test]
-#[ignore = "rust bug: deep unary chain overflows the stack (process abort)"]
 fn deep_unary_chains_report_a_positioned_diagnostic() {
     assert_reports_depth_error(&format!("let a = {}true;", "!".repeat(2000)));
 }
@@ -130,7 +129,6 @@ fn recovery_mode_records_the_depth_error_once() {
 // template-nesting depth limit — verified: `tokenize()` returns `Ok`
 // with one giant `TemplateString` token swallowing all 1500 levels.
 #[test]
-#[ignore = "rust bug: no template-nesting depth limit in the lexer"]
 fn nested_templates_report_a_lexical_diagnostic() {
     let source = format!("let a = `x{}1{}`;", "{`y".repeat(1500), "}`".repeat(1500));
     let options = LexerOptions {

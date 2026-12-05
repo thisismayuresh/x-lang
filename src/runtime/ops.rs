@@ -11,7 +11,7 @@
 use std::rc::Rc;
 
 use super::error::XError;
-use super::objects::Closure;
+use super::objects::{Closure, PromiseStatus};
 use super::value::{Numeric, ObjectKey, Value};
 
 // ── truthiness ──────────────────────────────────────────────────────────
@@ -68,6 +68,7 @@ pub fn strict_equal(left: &Value, right: &Value) -> bool {
         }
         (Value::ThreadHandle(a), Value::ThreadHandle(b)) => Rc::ptr_eq(a, b),
         (Value::LockHandle(a), Value::LockHandle(b)) => Rc::ptr_eq(a, b),
+        (Value::Promise(a), Value::Promise(b)) => Rc::ptr_eq(a, b),
         // Mixed variants: numbers above already covered the cross-kind
         // numeric case; everything else differs in type.
         _ => false,
@@ -289,6 +290,10 @@ fn stringify_within(value: &Value, seen: &mut Vec<usize>) -> String {
         }
         Value::ThreadHandle(_) => "[ThreadHandle]".to_string(),
         Value::LockHandle(_) => "[Lock]".to_string(),
+        Value::Promise(promise) => match promise.borrow().status {
+            PromiseStatus::Pending => "<Pending>".to_string(),
+            PromiseStatus::Awaited => "<Awaited>".to_string(),
+        },
     }
 }
 
@@ -361,6 +366,23 @@ pub fn format_float(value: f64) -> String {
     out
 }
 
+/// Resolve an async result: mark a promise awaited and return its value,
+/// flattening nested promises. Non-promise values pass through unchanged.
+pub fn await_value(value: &Value) -> Value {
+    let mut current = value.clone();
+    loop {
+        let Value::Promise(promise) = current else {
+            return current;
+        };
+        let inner = {
+            let mut state = promise.borrow_mut();
+            state.status = PromiseStatus::Awaited;
+            state.value.clone()
+        };
+        current = inner;
+    }
+}
+
 // ── typeOf ──────────────────────────────────────────────────────────────
 
 /// The reference's `typeOf` table, in first-match-wins order.
@@ -395,6 +417,7 @@ pub fn type_of(value: &Value) -> String {
         Value::Instance(instance) => instance.class.name.clone(),
         Value::ThreadHandle(_) => "ThreadHandle".to_string(),
         Value::LockHandle(_) => "Lock".to_string(),
+        Value::Promise(_) => "Promise".to_string(),
         // `null`, `undefined`, super references, object literals, enums,
         // enum members, namespaces, and ranges all fall through here in
         // Python.
@@ -416,6 +439,7 @@ pub fn value_type_name(value: &Value) -> String {
         Value::Str(_) => "string".to_string(),
         Value::Array(_) => "array".to_string(),
         Value::Instance(instance) => instance.class.name.clone(),
+        Value::Promise(_) => "Promise".to_string(),
         _ => "object".to_string(),
     }
 }

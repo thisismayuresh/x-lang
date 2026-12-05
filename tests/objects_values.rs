@@ -223,7 +223,6 @@ fn return_type_annotation() {
 // (the reference raises a constant-reassignment error).
 // See tests/lang_behavior.rs `constants_cannot_be_reassigned`.
 #[test]
-#[ignore = "rust bug: const inside a function can be reassigned"]
 fn const_reassign_fails() {
     err(
         "function main() { const a = 1; a = 2; print(a); }",

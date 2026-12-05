@@ -187,3 +187,23 @@ fn cli_run_and_check_honour_a_feature_gate() {
         String::from_utf8_lossy(&default.stderr)
     );
 }
+
+#[test]
+fn default_imports_are_injected_and_existing_aliases_win() {
+    let toml = "[imports]\ndefault = [\"System.utils.Math\", \"System.utils.JSON\"]\n";
+    let cfg = config::config_from_str(toml, Path::new("x.toml")).expect("valid config");
+
+    let implicit = run(
+        "int function main() { print(Math.max(3, 10)); return 0; }\n",
+        &cfg,
+    );
+    assert!(implicit.errors.is_empty(), "{:?}", implicit.errors);
+    assert_eq!(implicit.output, ["10"]);
+
+    let explicit = run(
+        "import System.utils.Math\nint function main() { print(Math.min(3, 10)); return 0; }\n",
+        &cfg,
+    );
+    assert!(explicit.errors.is_empty(), "{:?}", explicit.errors);
+    assert_eq!(explicit.output, ["3"]);
+}

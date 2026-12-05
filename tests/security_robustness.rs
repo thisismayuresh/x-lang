@@ -195,12 +195,9 @@ fn dotted_imports_stay_inside_dot_x_files() {
     assert!(stderr.contains("cannot resolve import"), "{stderr}");
 }
 
-// rust bug: the library API (`x_lang::api::run_files`, used by the
-// playground WASM) silently skips unresolvable imports instead of
-// reporting them — the same `import os` source that fails through the
-// CLI succeeds through the API. The reference fails everywhere.
+// The library API (`x_lang::api::run_files`, used by the playground
+// WASM) reports unresolvable imports exactly like the CLI.
 #[test]
-#[ignore = "rust bug: library API silently skips unresolvable imports"]
 fn library_api_rejects_unresolvable_imports_too() {
     err(
         "import os\nfunction main() { print(\"x\"); }",
@@ -221,12 +218,8 @@ function main() { print(f(0)); }
     );
 }
 
-// rust bug: the reference caps strings at 10_000_000 characters
-// (`exceeds the maximum string length of 10000000`); the port accepts
-// `"ab".repeat(10000001)` and even attempts multi-gigabyte allocations
-// for larger counts (an OOM abort, not an X error).
+// `String.repeat` enforces the reference's 10_000_000-character cap.
 #[test]
-#[ignore = "rust bug: no maximum string length cap on String.repeat"]
 fn string_repeat_is_capped() {
     err(
         "function main() { print(\"ab\".repeat(99999999999).length); }",
@@ -248,11 +241,8 @@ fn parser_depth_is_capped() {
     err(&source, "Program is nested too deeply to parse");
 }
 
-// rust bug: the reference rejects JSON nesting past
-// MAX_JSON_PARSE_DEPTH (500) with a clean `nests too deeply` error; the
-// port's JSON.parse has no depth limit and parses depth 501 happily.
+// `JSON.parse` rejects nesting past MAX_JSON_PARSE_DEPTH (500).
 #[test]
-#[ignore = "rust bug: JSON.parse has no depth limit"]
 fn json_parse_depth_limit_is_enforced() {
     err(
         "
@@ -267,11 +257,8 @@ function main() {
     );
 }
 
-// rust bug: with no depth limit, extreme JSON nesting recurses until
-// the process overflows its stack and aborts (exit 134) instead of
-// reporting an X error — a denial-of-service on hostile input.
+// Extreme JSON nesting is rejected before it can overflow the stack.
 #[test]
-#[ignore = "rust bug: extreme JSON.parse depth aborts the process (stack overflow)"]
 fn json_parse_extreme_depth_is_a_clean_x_error() {
     err(
         "
@@ -286,10 +273,8 @@ function main() {
     );
 }
 
-// rust bug: `Math.pow(9, 999999999)` overflows to `inf` and prints;
-// the reference raises `math range error`.
+// `Math.pow` overflow raises `math range error`.
 #[test]
-#[ignore = "rust bug: Math.pow overflow prints inf instead of a range error"]
 fn math_pow_overflow_is_a_clean_x_error() {
     err(
         "

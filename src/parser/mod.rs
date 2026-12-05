@@ -126,6 +126,15 @@ pub struct Parser {
     errors: Vec<ParseError>,
     reported_errors: HashSet<(String, u32, u32, Option<String>)>,
     pending_exports: Vec<(String, Option<String>, Token)>,
+    /// Suppresses diagnostics while the parenthesized-arrow lookahead is
+    /// speculating, so a failed guess rewinds without leaking errors.
+    speculating: bool,
+    /// Depth of match scrutinees, where the reference discards speculative
+    /// arrow-parameter diagnostics instead of leaking them.
+    suppress_speculation_errors: usize,
+    /// Last diagnostic leaked by a discarded arrow-parameter guess, reused
+    /// instead of cascading into `Expected ')' after arguments`.
+    last_speculative_error: Option<ParseError>,
     namespace_depth: u32,
     depth: usize,
     aborted: bool,
@@ -159,6 +168,9 @@ impl Parser {
             errors: Vec::new(),
             reported_errors: HashSet::new(),
             pending_exports: Vec::new(),
+            speculating: false,
+            suppress_speculation_errors: 0,
+            last_speculative_error: None,
             namespace_depth: 0,
             depth: 0,
             aborted: false,
@@ -320,6 +332,23 @@ impl Parser {
     fn record_error(&mut self, mut error: ParseError) -> Result<(), ParseError> {
         if error.source_name.is_none() {
             error.source_name.clone_from(&self.options.source_name);
+        }
+        if self.speculating {
+            // Outside a match scrutinee the reference leaks diagnostics seen
+            // while trying an arrow-parameter list even after the candidate
+            // is discarded; inside a match scrutinee it discards them.
+            if self.suppress_speculation_errors == 0 {
+                let key = (
+                    error.message.clone(),
+                    error.span.start.line,
+                    error.span.start.column,
+                    error.source_name.clone(),
+                );
+                if self.reported_errors.insert(key) {
+                    self.errors.push(error.clone());
+                }
+            }
+            return Err(error);
         }
         if !self.options.recover_errors {
             return Err(error);

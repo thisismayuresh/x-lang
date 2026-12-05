@@ -115,8 +115,8 @@ Monaco (no CDN at runtime):
 2. The worker `fetch`es **`xrs.wasm`** — this repository's Rust
    lexer/parser/compiler/VM (`src/`) built as a WebAssembly library — and
    instantiates it with `WebAssembly.instantiate`. It verifies the C-ABI
-   exports (`xrs_alloc`, `xrs_set_config`, `xrs_execute`, `xrs_format`, …)
-   before reporting
+   exports (`xrs_alloc`, `xrs_set_config`, `xrs_execute`, `xrs_check`,
+   `xrs_format`, …) before reporting
    ready. After changing anything under `src/`:
 
    ```sh
@@ -171,10 +171,10 @@ Monaco (no CDN at runtime):
    (`src/formatter.rs` — a faithful port of the reference token-stream
    printer) and returns the canonical source; on a lex or parse error it
    returns the original source plus a `line, column` message instead.
-   Up to five files are supported; the entry
-   file runs in full and the others contribute their declarations to the
-   same program (see the README’s playground section for the exact
-   merge rules). Fatal infrastructure failures (WASM boot, worker
+   Up to five files are supported; the entry is the file named `main.x`
+   when present, otherwise the first file (any file name works), it runs
+   in full, and the others contribute their declarations to the same
+   program (see the README’s playground section for the exact merge rules). Fatal infrastructure failures (WASM boot, worker
    crash) render in the
    **fatal bar** under the output pane — a heavier, accent-edged red
    strip labelled `Fatal —`. Plain output and program errors are both
@@ -184,6 +184,20 @@ Monaco (no CDN at runtime):
    terminal, writes the program output, then appends the rustc-style
    diagnostics as ANSI text so they can be selected and copied with the
    rest of the output.
+   The same terminal is an interactive `x>` prompt. `playground.js` keeps
+   a command buffer, history, a wide blinking block cursor, and dim inline
+   completion;
+   Enter submits, Up/Down recall commands, Tab accepts a suggestion or lists
+   ambiguous matches, and Ctrl+C terminates the worker. `x help`,
+   `x --version`, `x <file>`, `x run`, `x check`, `x format`, `x repl`,
+   `x test`, and `x watch` are handled locally or forwarded to the worker.
+   `x check` calls the parse-only `xrs_check` export (which uses
+   `x_lang::api::check_files` and never compiles/runs); `x format` reuses
+   `xrs_format`; `x repl` checks each entry, keeps incomplete blocks on a
+   `...` continuation prompt, accumulates a `repl.x` session and reruns it
+   eagerly (`.exit` / `exit` / Ctrl+D or Ctrl+Z leaves); `x watch` debounces editor
+   changes and re-runs the watched file. Unknown commands print `command not found`. UI **Run** and
+   **Format** remain available and return to the prompt when finished.
 4. The editor is **Monaco** (VS Code’s editor core), vendored under
    `playground/monaco/` with the AMD loader — no CDN. An X Monarch
    tokenizer + language configuration provide highlighting, colourised
@@ -197,8 +211,14 @@ Monaco (no CDN at runtime):
    object-literal keys complete after `.`, drawing on every open file so
    imported types work too. Object/interface literals are shape-aware:
    a `UserDetails` return offers its fields, `gender: ` offers
-   `Gender.MALE`/`Gender.FEMALE`, map values offer their value shape, and
-   interface-body type positions put user-declared types first. Inside
+   `Gender.MALE`/`Gender.FEMALE`, two-argument map literals offer their value
+   shape while one-argument `Object<T>` completes the single-object shape
+   `T`, string members cover the full runtime catalog, and a variable
+   initialised from a function call uses the declared return type (including
+   after `await`). Interface-body type positions put user-declared types
+   first, including when fields are separated by semicolons. Ctrl/Cmd+click
+   and F12 go to definitions of functions, types, variables, and parameters
+   across every open file through a Monaco definition provider. Inside
    `let { | } = person` (and assignment patterns) the target's object or
    class field names are suggested, and a 2+ character `im` prefix ranks
    `import` above `implements`. Namespaces are
@@ -222,13 +242,14 @@ Monaco (no CDN at runtime):
    `import System.utils.Math` when that import is missing.
    A **? Shortcuts** button in the editor pane header opens a plain
    DOM/CSS **Help** modal (same backdrop/dialog pattern as Config) that
-   lists Ctrl/Cmd+Enter, Ctrl/Cmd+S, Ctrl/Cmd+Space, and Esc; it closes
-   with ×, Esc, or a backdrop click and returns focus to the button.
-   Up to five
-   files live as
-   Monaco models under a virtual `playground/` folder; the splitter
-   between panes is draggable. Error lines use Monaco markers
-   (squiggles).
+   lists Ctrl/Cmd+Enter, Ctrl/Cmd+S, Ctrl/Cmd+Space, Ctrl/Cmd+click, F12,
+   and Esc; it closes with ×, Esc, or a backdrop click and returns focus
+   to the button. A fullscreen button at the far right of the file bar and
+   the Output header maximises either pane; the choice persists in
+   `localStorage` (`x-playground-fullscreen`) and Escape restores the
+   split view. Up to five files live as Monaco models under a virtual
+   `playground/` folder; the splitter between panes is draggable. Error
+   lines use Monaco markers (squiggles).
 
 See the main README section
 [Browser playground (WebAssembly)](../README.md) for the full technology
@@ -239,7 +260,9 @@ inside the
 WebAssembly build, so `System.io.Network`, thread demos, and
 `System.io.FileSystem` will not run in the browser (`FileSystem` is
 compiled out of `xrs.wasm` entirely — import it and you get the usual
-`has no member` error).
+`has no member` error). `System.utils.Crypto` is host-only for the same
+reason: it backs the CLI file-vault example and uses `/dev/urandom`, so it
+is not part of the browser binary.
 
 ## Editing rules
 

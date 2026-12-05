@@ -241,20 +241,14 @@ fn nested_class_parsing_matches_the_reference() {
     }
 }
 
-/// A nested class should become a member of the outer class, exactly as the
+/// A nested class becomes a member of the outer class, exactly as the
 /// reference binds `A.B`.
-///
-/// Not yet implemented: `src/parser/declaration.rs` `class_member()` drops a
-/// nested `class`/`enum` by returning `Ok(None)`, and closing the gap needs a
-/// new `ClassMemberKind` variant plus a matching arm in `src/compiler.rs`
-/// (`compile_class`), which this task does not own.
 #[test]
-#[ignore = "rust bug: nested class is not bound on the outer class (needs src/compiler.rs)"]
 fn nested_class_is_visible_on_the_outer_class() {
     let source = "class A { class B { } }\nlet b = A.B;\nprint(b);";
     let program =
         parse_str(source, ParserOptions::default()).expect("the reference parses and runs this");
-    assert_eq!(program.declarations.len(), 2);
+    assert_eq!(program.declarations.len(), 3);
 }
 
 // ── 5. Known-open divergences kept visible ──────────────────────────────
@@ -265,7 +259,6 @@ fn nested_class_is_visible_on_the_outer_class() {
 /// Rust parser records it, so `xrs` prints the diagnostic twice where
 /// `python3 -m xlang` prints it once.
 #[test]
-#[ignore = "rust bug: lexer and parser both report 'Unterminated template interpolation'"]
 fn unterminated_interpolation_is_reported_once() {
     let errors = recovery_errors("let t = `abc ${1 + 2");
     assert_eq!(

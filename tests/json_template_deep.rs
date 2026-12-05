@@ -756,7 +756,6 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: toJSON does not detect circular structures (recurses until its depth cut-off and prints garbage)"]
 fn stringify_detects_cycles_at_call_site() {
     err_at(
         r"
@@ -774,7 +773,6 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: toJSON keeps function values instead of omitting them (object fields and array slots)"]
 fn stringify_omits_functions_like_reference() {
     ok(
         r#"
@@ -790,7 +788,6 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: toJSON indent=2 output has broken indentation (scalar array items lose their pad)"]
 fn stringify_pretty_indent_matches_reference() {
     ok(
         r#"

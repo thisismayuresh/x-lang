@@ -183,8 +183,12 @@ window.X_COMPLETIONS = {
       { text: "Async", type: "namespace", detail: "System.concurrent.Async" }
     ],
     Async: [
-      { text: "delay", type: "method", detail: "delay(ms, result?)" },
-      { text: "all", type: "method", detail: "all(operations)" }
+      { text: "delay", type: "method", detail: "delay(ms, result?) → Promise" },
+      { text: "all", type: "method", detail: "all(operations) → Promise" },
+      { text: "race", type: "method", detail: "race(operations) → Promise" },
+      { text: "allSettled", type: "method", detail: "allSettled(operations) → Promise" },
+      { text: "any", type: "method", detail: "any(operations) → Promise" },
+      { text: "run", type: "method", detail: "run(fn)" }
     ],
     Thread: [
       { text: "start", type: "method", detail: "start(fn, args?)" }
@@ -454,17 +458,38 @@ window.X_COMPLETIONS = {
       { text: "comb", type: "method", detail: "comb(n, k)" }
     ],
     string: [
+      { text: "length", type: "property", detail: "character count" },
+      { text: "toString", type: "method", detail: "toString() → string" },
+      { text: "valueOf", type: "method", detail: "valueOf() → string" },
       { text: "toUpperCase", type: "method", detail: "toUpperCase()" },
       { text: "toLowerCase", type: "method", detail: "toLowerCase()" },
       { text: "trim", type: "method", detail: "trim()" },
-      { text: "includes", type: "method", detail: "includes(text)" },
-      { text: "indexOf", type: "method", detail: "indexOf(text)" },
-      { text: "slice", type: "method", detail: "slice(start, end)" },
-      { text: "substring", type: "method", detail: "substring(start, end)" },
-      { text: "split", type: "method", detail: "split(separator)" },
+      { text: "strip", type: "method", detail: "strip() — alias of trim()" },
+      { text: "stripLeading", type: "method", detail: "stripLeading()" },
+      { text: "stripTrailing", type: "method", detail: "stripTrailing()" },
+      { text: "isEmpty", type: "method", detail: "isEmpty() → boolean" },
+      { text: "isBlank", type: "method", detail: "isBlank() → boolean" },
+      { text: "startsWith", type: "method", detail: "startsWith(prefix) → boolean" },
+      { text: "endsWith", type: "method", detail: "endsWith(suffix) → boolean" },
+      { text: "contains", type: "method", detail: "contains(text) → boolean" },
+      { text: "includes", type: "method", detail: "includes(text) → boolean" },
+      { text: "indexOf", type: "method", detail: "indexOf(text) → integer" },
+      { text: "lastIndexOf", type: "method", detail: "lastIndexOf(text, from?) → integer" },
       { text: "replace", type: "method", detail: "replace(from, to)" },
-      { text: "charAt", type: "method", detail: "charAt(index)" },
-      { text: "length", type: "property", detail: "character count" }
+      { text: "replaceAll", type: "method", detail: "replaceAll(from, to)" },
+      { text: "split", type: "method", detail: "split(separator?) → string[]" },
+      { text: "charAt", type: "method", detail: "charAt(index) → string" },
+      { text: "codePointAt", type: "method", detail: "codePointAt(index) → integer" },
+      { text: "substring", type: "method", detail: "substring(start, end?)" },
+      { text: "slice", type: "method", detail: "slice(start?, end?)" },
+      { text: "repeat", type: "method", detail: "repeat(count)" },
+      { text: "padStart", type: "method", detail: "padStart(length, fill?)" },
+      { text: "padEnd", type: "method", detail: "padEnd(length, fill?)" },
+      { text: "toCharArray", type: "method", detail: "toCharArray() → string[]" },
+      { text: "chars", type: "method", detail: "chars() → string[]" },
+      { text: "codePoints", type: "method", detail: "codePoints() → integer[]" },
+      { text: "lines", type: "method", detail: "lines() → string[]" },
+      { text: "indent", type: "method", detail: "indent(spaces)" }
     ],
     System: [
       { text: "io", type: "namespace", detail: "System.io" },

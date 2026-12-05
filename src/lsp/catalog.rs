@@ -704,7 +704,43 @@ pub static MEMBERS: &[(&str, CatItem)] = &[
         CatItem {
             label: "all",
             kind: 2,
-            detail: "all(operations)",
+            detail: "all(operations) → Promise",
+            snippet: None,
+        },
+    ),
+    (
+        "Async",
+        CatItem {
+            label: "race",
+            kind: 2,
+            detail: "race(operations) → Promise",
+            snippet: None,
+        },
+    ),
+    (
+        "Async",
+        CatItem {
+            label: "allSettled",
+            kind: 2,
+            detail: "allSettled(operations) → Promise",
+            snippet: None,
+        },
+    ),
+    (
+        "Async",
+        CatItem {
+            label: "any",
+            kind: 2,
+            detail: "any(operations) → Promise",
+            snippet: None,
+        },
+    ),
+    (
+        "Async",
+        CatItem {
+            label: "run",
+            kind: 2,
+            detail: "run(fn)",
             snippet: None,
         },
     ),
@@ -2637,6 +2673,33 @@ pub static MEMBERS: &[(&str, CatItem)] = &[
     (
         "string",
         CatItem {
+            label: "length",
+            kind: 10,
+            detail: "character count",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "toString",
+            kind: 2,
+            detail: "toString() → string",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "valueOf",
+            kind: 2,
+            detail: "valueOf() → string",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
             label: "toUpperCase",
             kind: 2,
             detail: "toUpperCase()",
@@ -2664,9 +2727,81 @@ pub static MEMBERS: &[(&str, CatItem)] = &[
     (
         "string",
         CatItem {
+            label: "strip",
+            kind: 2,
+            detail: "strip() — alias of trim()",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "stripLeading",
+            kind: 2,
+            detail: "stripLeading()",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "stripTrailing",
+            kind: 2,
+            detail: "stripTrailing()",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "isEmpty",
+            kind: 2,
+            detail: "isEmpty() → boolean",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "isBlank",
+            kind: 2,
+            detail: "isBlank() → boolean",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "startsWith",
+            kind: 2,
+            detail: "startsWith(prefix) → boolean",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "endsWith",
+            kind: 2,
+            detail: "endsWith(suffix) → boolean",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "contains",
+            kind: 2,
+            detail: "contains(text) → boolean",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
             label: "includes",
             kind: 2,
-            detail: "includes(text)",
+            detail: "includes(text) → boolean",
             snippet: None,
         },
     ),
@@ -2675,34 +2810,16 @@ pub static MEMBERS: &[(&str, CatItem)] = &[
         CatItem {
             label: "indexOf",
             kind: 2,
-            detail: "indexOf(text)",
+            detail: "indexOf(text) → integer",
             snippet: None,
         },
     ),
     (
         "string",
         CatItem {
-            label: "slice",
+            label: "lastIndexOf",
             kind: 2,
-            detail: "slice(start, end)",
-            snippet: None,
-        },
-    ),
-    (
-        "string",
-        CatItem {
-            label: "substring",
-            kind: 2,
-            detail: "substring(start, end)",
-            snippet: None,
-        },
-    ),
-    (
-        "string",
-        CatItem {
-            label: "split",
-            kind: 2,
-            detail: "split(separator)",
+            detail: "lastIndexOf(text, from?) → integer",
             snippet: None,
         },
     ),
@@ -2718,18 +2835,126 @@ pub static MEMBERS: &[(&str, CatItem)] = &[
     (
         "string",
         CatItem {
-            label: "charAt",
+            label: "replaceAll",
             kind: 2,
-            detail: "charAt(index)",
+            detail: "replaceAll(from, to)",
             snippet: None,
         },
     ),
     (
         "string",
         CatItem {
-            label: "length",
-            kind: 10,
-            detail: "character count",
+            label: "split",
+            kind: 2,
+            detail: "split(separator?) → string[]",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "charAt",
+            kind: 2,
+            detail: "charAt(index) → string",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "codePointAt",
+            kind: 2,
+            detail: "codePointAt(index) → integer",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "substring",
+            kind: 2,
+            detail: "substring(start, end?)",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "slice",
+            kind: 2,
+            detail: "slice(start?, end?)",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "repeat",
+            kind: 2,
+            detail: "repeat(count)",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "padStart",
+            kind: 2,
+            detail: "padStart(length, fill?)",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "padEnd",
+            kind: 2,
+            detail: "padEnd(length, fill?)",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "toCharArray",
+            kind: 2,
+            detail: "toCharArray() → string[]",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "chars",
+            kind: 2,
+            detail: "chars() → string[]",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "codePoints",
+            kind: 2,
+            detail: "codePoints() → integer[]",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "lines",
+            kind: 2,
+            detail: "lines() → string[]",
+            snippet: None,
+        },
+    ),
+    (
+        "string",
+        CatItem {
+            label: "indent",
+            kind: 2,
+            detail: "indent(spaces)",
             snippet: None,
         },
     ),
@@ -2820,6 +3045,78 @@ pub static MEMBERS: &[(&str, CatItem)] = &[
             label: "Collections",
             kind: 9,
             detail: "collections root",
+            snippet: None,
+        },
+    ),
+    (
+        "utils",
+        CatItem {
+            label: "Crypto",
+            kind: 9,
+            detail: "host-only crypto helpers",
+            snippet: None,
+        },
+    ),
+    (
+        "Crypto",
+        CatItem {
+            label: "randomBytes",
+            kind: 2,
+            detail: "Crypto.randomBytes(n) → integer[]",
+            snippet: None,
+        },
+    ),
+    (
+        "Crypto",
+        CatItem {
+            label: "sha256",
+            kind: 2,
+            detail: "Crypto.sha256(data) → hex string",
+            snippet: None,
+        },
+    ),
+    (
+        "Crypto",
+        CatItem {
+            label: "hmacSha256",
+            kind: 2,
+            detail: "Crypto.hmacSha256(key, data) → hex string",
+            snippet: None,
+        },
+    ),
+    (
+        "Crypto",
+        CatItem {
+            label: "pbkdf2",
+            kind: 2,
+            detail: "Crypto.pbkdf2(password, salt, iterations, length) → integer[]",
+            snippet: None,
+        },
+    ),
+    (
+        "Crypto",
+        CatItem {
+            label: "streamXor",
+            kind: 2,
+            detail: "Crypto.streamXor(data, key, nonce, offset) → integer[]",
+            snippet: None,
+        },
+    ),
+    (
+        "Crypto",
+        CatItem {
+            label: "aes256CtrXor",
+            kind: 2,
+            detail: "Crypto.aes256CtrXor(data, key, nonce, offset) → integer[]",
+            snippet: None,
+        },
+    ),
+    (
+        "Crypto",
+        CatItem {
+            label: "aes256EncryptBlock",
+            kind: 2,
+            detail: "Crypto.aes256EncryptBlock(key, block) → integer[]",
             snippet: None,
         },
     ),

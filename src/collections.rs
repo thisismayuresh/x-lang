@@ -260,6 +260,10 @@ fn python_str_within(value: &Value, seen: &mut Vec<usize>) -> String {
             "<xlang.runtime.XLockHandle object at 0x{:x}>",
             Rc::as_ptr(handle) as usize
         ),
+        Value::Promise(promise) => format!(
+            "<xlang.runtime.XPromise object at 0x{:x}>",
+            Rc::as_ptr(promise) as usize
+        ),
     }
 }
 

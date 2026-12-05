@@ -6,9 +6,9 @@
     <title>X playground</title>
     <link rel="icon" href="data:,">
     <meta name="description" content="Try the X programming language in your browser. Multi-file Monaco editor with format, live output. The compiler and VM run as WebAssembly (Rust).">
-    <link rel="stylesheet" href="styles.css?v=20261204e">
-    <link rel="stylesheet" href="playground/xterm/xterm.css?v=20261204e">
-    <link rel="stylesheet" href="playground/playground.css?v=20261204e">
+    <link rel="stylesheet" href="styles.css?v=20261205e">
+    <link rel="stylesheet" href="playground/xterm/xterm.css?v=20261205e">
+    <link rel="stylesheet" href="playground/playground.css?v=20261205e">
     <script>
         (function () {
             try {
@@ -56,9 +56,14 @@
         <div class="file-bar" id="file-bar" role="tablist" aria-label="Project files"></div>
         <div class="pane-head">
             <span id="active-file-name">main.x</span>
-            <button class="help-btn" id="help-toggle" type="button"
-                    aria-haspopup="dialog" aria-controls="help-modal"
-                    title="Show keyboard shortcuts">? Shortcuts</button>
+            <div class="pane-head-actions">
+                <button class="help-btn" id="help-toggle" type="button"
+                        aria-haspopup="dialog" aria-controls="help-modal"
+                        title="Show keyboard shortcuts">? Shortcuts</button>
+                <button class="pane-fullscreen-btn" id="editor-fullscreen" type="button"
+                        aria-pressed="false" aria-label="Full screen editor"
+                        title="Full screen editor"><span aria-hidden="true">⛶</span></button>
+            </div>
         </div>
         <div class="pane-body editor-wrap" id="editor" aria-label="Code editor"></div>
     </section>
@@ -69,6 +74,11 @@
     <section class="playground-pane pane-output" aria-label="Output">
         <div class="pane-head">
             <span>Output</span>
+            <div class="pane-head-actions">
+                <button class="pane-fullscreen-btn" id="output-fullscreen" type="button"
+                        aria-pressed="false" aria-label="Full screen output"
+                        title="Full screen output"><span aria-hidden="true">⛶</span></button>
+            </div>
         </div>
         <div class="pane-body">
             <div class="output-body output-terminal" id="output" role="log"
@@ -117,6 +127,10 @@
                 <dd>Show completions for the current position.</dd>
             </div>
             <div class="help-shortcut">
+                <dt><kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + click</dt>
+                <dd>Go to a function, type, or variable definition (also <kbd>F12</kbd>).</dd>
+            </div>
+            <div class="help-shortcut">
                 <dt><kbd>Esc</kbd></dt>
                 <dd>Close this dialog or the Config dialog.</dd>
             </div>
@@ -163,10 +177,10 @@ strict_typing = false"></textarea>
     </div>
 </div>
 
-<script src="playground/xterm/xterm.js?v=20261204e"></script>
-<script src="playground/xterm/addon-fit.js?v=20261204e"></script>
-<script src="playground/completions.js?v=20261204e"></script>
-<script src="playground/examples.js?v=20261204e"></script>
+<script src="playground/xterm/xterm.js?v=20261205e"></script>
+<script src="playground/xterm/addon-fit.js?v=20261205e"></script>
+<script src="playground/completions.js?v=20261205e"></script>
+<script src="playground/examples.js?v=20261205e"></script>
 <script src="playground/monaco/vs/loader.js"></script>
 <script>
     window.MonacoEnvironment = {
@@ -175,6 +189,6 @@ strict_typing = false"></textarea>
         }
     };
 </script>
-<script src="playground/playground.js?v=20261204e"></script>
+<script src="playground/playground.js?v=20261205e"></script>
 </body>
 </html>

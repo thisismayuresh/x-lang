@@ -52,6 +52,11 @@ whole `cargo test --release` suite and rebuild/cmp the playground wasm (and
 same change. If the reference is ambiguous or intentionally differs, state
 the divergence and chosen behavior before changing semantics.
 
+This applies to **any** language-feature issue you encounter while working,
+even one discovered incidentally and not the task you were asked to do: stop,
+root-cause it, fix it, add the regression, and rerun the full suite rather
+than leaving a known failure or only recording a note.
+
 ## Documentation is part of the change
 
 **Every meaningful code change must leave the documentation correct.** If you

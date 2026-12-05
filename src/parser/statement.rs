@@ -584,7 +584,10 @@ impl Parser {
     pub(crate) fn match_expression(&mut self) -> Result<MatchExpression, ParseError> {
         self.require_feature("pattern_matching", self.peek(0))?;
         self.consume(TokenKind::Keyword(Keyword::Match), "Expected 'match'")?;
-        let value = self.expression()?;
+        self.suppress_speculation_errors += 1;
+        let value = self.expression();
+        self.suppress_speculation_errors -= 1;
+        let value = value?;
         self.consume(
             TokenKind::Punct(Punct::LBrace),
             "Expected '{' before match arms",

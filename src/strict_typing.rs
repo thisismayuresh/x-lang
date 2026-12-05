@@ -134,6 +134,7 @@ impl Checker {
             ClassMemberKind::Field(variable) => {
                 self.variable(variable, member.span, file, Some(class_name), false);
             }
+            ClassMemberKind::NestedClass(nested) => self.class(nested, file),
             // Interface `key { … }` map entries are not walked by the
             // reference either.
             ClassMemberKind::MapEntry(_) => {}

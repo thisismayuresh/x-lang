@@ -63,12 +63,94 @@ on its own (`vscode-xlang/package.json`).
 
 ## Unreleased
 
+### Async
+
+- **Async calls now produce observable `Promise` values.** Calling an
+  `async` function returns a pending promise; `await` marks it awaited and
+  unwraps its value. `typeOf` reports `"Promise"`, and printing shows
+  `<Pending>` or `<Awaited>` instead of the raw result. Nested promise
+  results still flatten one level.
+- **`Async.race`, `Async.allSettled`, and `Async.any` exist.** Like
+  `Async.all`, they return pending promises; `allSettled` yields
+  `{status, value}` objects. The VM is still eager and single-threaded, so
+  these settle already-started work rather than adding parallelism.
+- **Async examples use real sequential awaits.** `examples/async_demo.x`,
+  `examples/async_eager_demo.x`, `examples/async_batch_pipeline.x`, and the
+  playground Async examples no longer route every operation through
+  `Async.all`.
+- **`await` is eager, not suspending.** Async bodies run when called, so
+  `await` unwraps an already-computed promise instead of pausing the current
+  function. This is deliberate eager compatibility; a real event-loop /
+  microtask scheduler remains future work.
+
+### CLI
+
+- **Entry file names are not restricted to `main.x`.** Any `.x` file can be
+  the CLI entry; `main.x` is only the playground default. A zero- or
+  one-argument `main` is auto-invoked when present, while top-level statements
+  run without one and other function names are not auto-invoked.
+
+### File system and crypto
+
+- **Binary file chunks and streaming are available from X.** `System.io.FileSystem`
+  adds `size`, `readBytes(path, offset, length)`, `writeBytes`, and
+  `appendBytes` (plus async twins). `readBytes` returns `integer[]` values in
+  `0..255` and caps one call at 64 MiB so large files can be streamed. These
+  APIs, like `FileSystem` itself, are host-only and compiled out of the
+  playground wasm.
+- **`System.utils.Crypto` provides host-only crypto primitives.**
+  `randomBytes`, `sha256`, `hmacSha256`, `pbkdf2`, `streamXor` (HMAC-SHA-256
+  counter-mode keystream), and `aes256CtrXor`/`aes256EncryptBlock` (AES-256)
+  are implemented in std-only Rust with FIPS/RFC vectors. The LSP catalog
+  completes them for CLI projects; the browser playground does not expose them.
+- **Password-protected file vault handles files and folders.** The
+  multi-module `examples/file_vault/` example splits a file *or* a folder tree
+  into encrypted pieces plus an authenticated v2 manifest and merges them
+  back, preserving relative paths and empty directories. It uses
+  PBKDF2-HMAC-SHA-256, AES-256-CTR, per-piece HMAC tags, and bounded chunks for
+  GB-scale inputs, and `--workers` hands independent pieces to
+  `Thread.start` jobs (the eager VM serializes them today).
+  `tests/file_vault.rs` covers binary and folder roundtrips, worker pieces,
+  wrong passwords, tamper cleanup, byte/crypto exports, and usage errors.
+
+### Playground
+
+- **String member completion is complete.** The catalog now mirrors
+  `string_member`: `strip*`, `isEmpty`/`isBlank`, `startsWith`/`endsWith`,
+  `contains`, `lastIndexOf`, `replaceAll`, `codePointAt`, `repeat`,
+  `padStart`/`padEnd`, `toCharArray`/`chars`/`codePoints`/`lines`/`indent`,
+  and the existing methods.
+- **Function return types drive member completion.** `let user =
+  getUser(); user.` resolves `getUser`’s declared return type, including
+  `await`ed async calls; primitive aliases such as `String` normalize to the
+  lowercase catalog keys.
+- **One-argument `Object<T>` is the single-object shape `T`.** It is no
+  longer treated as a string-keyed map; two-argument `object<K, V>` remains
+  the map form. `Object<UserDetails>` literals therefore suggest
+  `name`/`gender`/`age`, require every interface field, and the type checker
+  reports ``missing required member `gender: Gender``` for the reported
+  sample. Interface bodies with semicolon-separated fields parse and complete
+  the same as comma-separated ones, and Ctrl+Space in an interface type slot
+  suggests user enums such as `Gender`.
+- **Editor and output panes can be maximised.** Fullscreen buttons at the far
+  right of the editor file bar and the Output header toggle either pane; the
+  choice persists under `x-playground-fullscreen`, and Escape restores the
+  split view.
+- **The Xterm cursor is a wide blinking block.** It replaces the thin 2px bar
+  so the prompt reads like a normal terminal.
+- **Ctrl/Cmd+click and F12 navigate to definitions.** A Monaco definition
+  provider indexes functions, types, variables, and parameters across every
+  open file; explicit handlers cover Ctrl/Cmd+click on platforms where the
+  vendored Monaco build does not expose the built-in action.
+
 ### Tests
 
-- **Release suite grew from 1,342 to 3,468 tests** (3,409 passing, 59
+- **Release suite grew from 1,342 to 3,488 tests** (3,484 passing, 4
   ignored), exceeding the 2× Python target. New generated matrices cover
   numbers, strings, arrays, nullish/object expressions, and Math/type
-  operations through the public `run_files` API.
+  operations through the public `run_files` API. Two new `tests/api.rs`
+  regressions pin the parse-only `check_files` path (valid source, and a
+  parse error that is reported without running the program).
 
 ### Type checker
 
@@ -77,18 +159,33 @@ on its own (`vscode-xlang/package.json`).
   every member of an interface target, reporting
   ``missing required member `gender: Gender``` for the reported repro. Map
   literals are checked key-by-key against `object<K, V>` and map
-  interfaces; one-argument `Object<T>` is treated as `object<string, T>`
-  (the Python reference leaves that shorthand unchecked).
+  interfaces. One-argument `Object<T>` denotes the single-object shape `T`
+  (matching the reference’s permissive single-object usage); only the
+  two-argument form is a map.
 
 ### Tooling
 
 - **Clippy backlog cleared.** `cargo clippy --all-targets --release -- -D
   warnings` now passes; the few intentional exceptions are documented in
   `Cargo.toml`. `cargo fmt --all` is applied, and the release suite remains
-  **3,468 tests (3,409 passing, 59 ignored)** with no runtime language changes.
+  **3,483 tests (3,479 passing, 4 ignored)** with no runtime language changes.
 
 ### Playground
 
+- **The Xterm output pane is now a command prompt.** Click it to focus,
+  then type `x help`, `x --version`, `x <file>`, `x run`, `x check`,
+  `x format`, `x repl`, `x test`, or `x watch`; Up/Down recall history,
+  dim inline completion suggests commands/files/history as you type, Tab
+  accepts or lists ambiguous matches, Ctrl+C interrupts the worker, and
+  unknown commands print
+  `command not found`. The prompt uses a blinking cursor and returns after
+  UI Run/Format too. `x check` is backed by a new parse-only `xrs_check`
+  C-ABI export (`x_lang::api::check_files`); `x format` reuses
+  `xrs_format`; `x watch` debounces editor changes and re-runs; `x repl`
+  keeps an accumulated `repl.x` session, uses a `...` continuation prompt
+  for incomplete blocks, and leaves with `.exit`, `exit`, Ctrl+D, or Ctrl+Z. `x test` is an explicit browser
+  mapping to run a file because the CLI’s `x test` is a shell `[scripts]`
+  entry.
 - **Keyboard shortcuts moved into a Help modal.** The editor header now has
   a **? Shortcuts** button that opens a modal listing Ctrl/Cmd+Enter (run),
   Ctrl/Cmd+S (format), Ctrl/Cmd+Space (completions), and Esc (close). It
@@ -116,8 +213,21 @@ on its own (`vscode-xlang/package.json`).
 - **Concurrency starters in the playground.** New **Threads & locks** and
   **Async/await** examples mirror `examples/lock_demo.x` and
   `examples/async_eager_demo.x`: eager serialized workers, a re-entrant
-  `Lock`, and `Async.all` without blocking sleeps (the WASM worker cannot
-  block).
+  `Lock`, and sequential `await`s without blocking sleeps (the WASM worker cannot
+  block). Two longer starters, **Threads: race pipeline** and **Async: batch
+  pipeline**, exercise shared counters and deliberate race-condition paths;
+  the current VM is eager/serialized, so their output is deterministic until
+  true parallelism lands.
+
+### Examples
+
+- **Long concurrency pipelines.** Added `examples/thread_race_pipeline.x`
+  (four workers, shared locked/unlocked counters, and a documented race
+  window) and `examples/async_batch_pipeline.x` (six awaited tasks with a
+  shared counter). Both are registered in the playground. Their comments and
+  README prose state that `Thread.start`/`await` are eager on one thread, so
+  the race paths are probes for future true parallelism rather than current
+  OS races.
 
 ### CLI
 

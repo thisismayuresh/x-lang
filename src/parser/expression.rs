@@ -684,6 +684,11 @@ impl Parser {
                 }
             }
         }
+        if !self.check_punct(Punct::RParen) && self.check_punct(Punct::Arrow) {
+            if let Some(error) = self.last_speculative_error.clone() {
+                return Err(error);
+            }
+        }
         self.consume(
             TokenKind::Punct(Punct::RParen),
             "Expected ')' after arguments",
@@ -699,7 +704,11 @@ impl Parser {
     /// been consumed the arrow is committed and later errors are reported.
     fn parenthesized_arrow(&mut self) -> Result<Option<Expr>, ParseError> {
         let start = self.position;
-        match self.arrow_signature() {
+        let was_speculating = self.speculating;
+        self.speculating = true;
+        let outcome = self.arrow_signature();
+        self.speculating = was_speculating;
+        match outcome {
             Ok(Some((parameters, return_type, arrow_token))) => {
                 self.require_feature("arrow_functions", &arrow_token)?;
                 Ok(Some(self.arrow_body(
@@ -716,6 +725,9 @@ impl Parser {
                 if self.is_depth_error_here() || is_depth_error(&error) {
                     self.aborted = true;
                     return Err(error);
+                }
+                if self.suppress_speculation_errors == 0 {
+                    self.last_speculative_error = Some(error);
                 }
                 self.position = start;
                 Ok(None)

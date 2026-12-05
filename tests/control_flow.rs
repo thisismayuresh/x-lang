@@ -335,7 +335,6 @@ any function main() {
 // constant `"null"` and never matches — see lang_behavior.rs
 // KNOWN DIVERGENCES (src/compiler.rs:1213).
 #[test]
-#[ignore = "rust bug: null match pattern never matches"]
 fn match_null_pattern() {
     ok(
         "
@@ -519,7 +518,6 @@ any function main() {
 // `describe(null)` returns "other" instead of "empty" — see
 // lang_behavior.rs KNOWN DIVERGENCES.
 #[test]
-#[ignore = "rust bug: null match pattern never matches"]
 fn match_over_array_inputs() {
     ok(
         "
@@ -648,7 +646,6 @@ any function main() { print(new Svc().run()); }
 // rust bug: the `@trace` builtin never logs `Calling work` — see
 // lang_behavior.rs KNOWN DIVERGENCES.
 #[test]
-#[ignore = "rust bug: @trace builtin does not log call events"]
 fn builtin_trace_decorator() {
     ok(
         "
@@ -662,7 +659,6 @@ any function main() { print(work()); }
 
 // rust bug: same `@trace` no-op as above (class + method form).
 #[test]
-#[ignore = "rust bug: @trace builtin does not log construct/call events"]
 fn trace_on_class_and_method() {
     ok(
         "

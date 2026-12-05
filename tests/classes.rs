@@ -335,7 +335,6 @@ function main() { print(new Sum().add(2, 3)); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn bare_inner_instantiation() {
     ok(
         "
@@ -351,7 +350,6 @@ function main() { print(new Outer().make()); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn qualified_inner_instantiation() {
     ok(
         "
@@ -364,7 +362,6 @@ function main() { let i = new Outer.Inner(3); print(i.get()); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn three_level_nesting() {
     ok(
         "
@@ -383,7 +380,6 @@ function main() { print(new A().get()); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn four_level_nesting() {
     ok(
         "
@@ -405,7 +401,6 @@ function main() { print(new L1().get()); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn nested_field_mutation_from_outside() {
     ok(
         "
@@ -418,7 +413,6 @@ function main() { let i = new Outer.Inner(); i.v = 9; print(i.v); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn sibling_access_between_inner_classes() {
     ok(
         "
@@ -435,7 +429,6 @@ function main() { print(new Outer().use()); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn inner_shadows_outer_name() {
     ok(
         "
@@ -452,7 +445,6 @@ function main() { print(new Outer().get()); print(new Item().id); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn nested_class_constructor_args() {
     ok(
         "

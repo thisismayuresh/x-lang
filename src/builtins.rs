@@ -11,18 +11,18 @@
 // lints about wrapping/consuming do not apply here.
 #![allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 #[cfg(not(target_arch = "wasm32"))]
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
 
 use crate::runtime::{
-    ClassValue, ExceptionValue, NamespaceValue, NativeHost, ObjectKey, ObjectMap, Value, XError,
-    stringify, type_of, value_type_name,
+    ClassValue, ExceptionValue, NamespaceValue, NativeHost, ObjectKey, ObjectMap, PromiseState,
+    Value, XError, await_value, stringify, type_of, value_type_name,
 };
 
 /// Install every builtin global into `globals` (`args` seeded from
@@ -105,6 +105,9 @@ fn exception_class(name: &str, parent: Option<Rc<ClassValue>>) -> Rc<ClassValue>
         fields: RefCell::new(Vec::new()),
         static_fields: RefCell::new(ObjectMap::new()),
         nested: RefCell::new(ObjectMap::new()),
+        implemented_types: Vec::new(),
+        generic_parameters: Vec::new(),
+        trace: Cell::new(false),
     })
 }
 
@@ -160,7 +163,14 @@ fn trace(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> 
         return Err(XError::runtime("@trace expects one function or class"));
     }
     match &args[0] {
-        Value::Function(_) | Value::Class(_) => Ok(args[0].clone()),
+        Value::Function(closure) => {
+            closure.trace.set(true);
+            Ok(args[0].clone())
+        }
+        Value::Class(class) => {
+            class.trace.set(true);
+            Ok(args[0].clone())
+        }
         _ => Err(XError::runtime(
             "@trace can only decorate a function or class",
         )),
@@ -613,6 +623,11 @@ fn system_namespace() -> Value {
         ("Collections", collections_namespace()),
     ];
     utils_entries.push(("JSON", json_namespace()));
+    // Crypto backs the host-only file-vault example. The wasm playground
+    // has no filesystem, so keeping the namespace host-only also keeps the
+    // browser binary lean.
+    #[cfg(not(target_arch = "wasm32"))]
+    utils_entries.push(("Crypto", crypto_namespace()));
     let mut process_entries: Vec<(&str, Value)> = vec![
         ("exit", native("process.exit", process_exit)),
         ("Environment", environment_namespace()),
@@ -677,6 +692,16 @@ fn file_system_namespace() -> Value {
             "appendText",
             native("FileSystem.appendText", fs_append_text),
         ),
+        ("size", native("FileSystem.size", fs_size)),
+        ("readBytes", native("FileSystem.readBytes", fs_read_bytes)),
+        (
+            "writeBytes",
+            native("FileSystem.writeBytes", fs_write_bytes),
+        ),
+        (
+            "appendBytes",
+            native("FileSystem.appendBytes", fs_append_bytes),
+        ),
         (
             "createDirectory",
             native("FileSystem.createDirectory", fs_create_directory),
@@ -700,13 +725,17 @@ fn file_system_namespace() -> Value {
     let async_pairs: [(
         &str,
         fn(&mut dyn NativeHost, Vec<Value>) -> Result<Value, XError>,
-    ); 10] = [
+    ); 14] = [
         ("existsAsync", fs_exists),
         ("isFileAsync", fs_is_file),
         ("isDirectoryAsync", fs_is_directory),
         ("readTextAsync", fs_read_text),
         ("writeTextAsync", fs_write_text),
         ("appendTextAsync", fs_append_text),
+        ("sizeAsync", fs_size),
+        ("readBytesAsync", fs_read_bytes),
+        ("writeBytesAsync", fs_write_bytes),
+        ("appendBytesAsync", fs_append_bytes),
         ("createDirectoryAsync", fs_create_directory),
         ("listDirectoryAsync", fs_list_directory),
         ("deleteFileAsync", fs_delete_file),
@@ -843,6 +872,166 @@ fn fs_append_text(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value,
         .map_err(|error| fs_error("append to text file", &path, error))
 }
 
+/// One `FileSystem.readBytes` chunk may not exceed this many bytes. The
+/// vault example defaults to 512 KiB, so the cap only catches accidents.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
+
+/// Interpret a string or an integer array of byte values as raw bytes.
+#[cfg(not(target_arch = "wasm32"))]
+fn value_as_bytes(operation: &str, value: &Value) -> Result<Vec<u8>, XError> {
+    match value {
+        Value::Str(text) => Ok(text.as_bytes().to_vec()),
+        Value::Array(items) => {
+            let items = items.borrow();
+            let mut bytes = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                let Value::Int(number) = item else {
+                    return Err(XError::typed(
+                        format!(
+                            "{operation} expects an array of byte integers, found '{}'",
+                            value_type_name(item)
+                        ),
+                        "TypeException",
+                    ));
+                };
+                let Ok(byte) = u8::try_from(*number) else {
+                    return Err(XError::typed(
+                        format!("{operation} byte values must be between 0 and 255, got {number}"),
+                        "TypeException",
+                    ));
+                };
+                bytes.push(byte);
+            }
+            Ok(bytes)
+        }
+        other => Err(XError::typed(
+            format!(
+                "{operation} expects a string or byte array, got '{}'",
+                value_type_name(other)
+            ),
+            "TypeException",
+        )),
+    }
+}
+
+/// Wrap raw bytes as an X integer array.
+#[cfg(not(target_arch = "wasm32"))]
+fn bytes_as_value(bytes: Vec<u8>) -> Value {
+    Value::array(
+        bytes
+            .into_iter()
+            .map(|byte| Value::Int(i64::from(byte)))
+            .collect(),
+    )
+}
+
+/// Parse a non-negative `integer` argument.
+#[cfg(not(target_arch = "wasm32"))]
+fn non_negative_int(operation: &str, value: &Value) -> Result<u64, XError> {
+    let Value::Int(number) = value else {
+        return Err(XError::typed(
+            format!(
+                "{operation} expects an integer, got '{}'",
+                value_type_name(value)
+            ),
+            "TypeException",
+        ));
+    };
+    u64::try_from(*number).map_err(|_| {
+        XError::typed(
+            format!("{operation} must be a non-negative integer, got {number}"),
+            "IllegalArgumentException",
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_size(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let path = fs_path("size", &args)?;
+    let metadata = std::fs::metadata(&path).map_err(|error| fs_error("stat", &path, error))?;
+    let length = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
+    Ok(Value::Int(length))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_read_bytes(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 3 {
+        return Err(XError::typed(
+            "FileSystem.readBytes expects a path, offset, and length",
+            "TypeException",
+        ));
+    }
+    let path = fs_path("readBytes", &args[..1])?;
+    let offset = non_negative_int("FileSystem.readBytes offset", &args[1])?;
+    let length = non_negative_int("FileSystem.readBytes length", &args[2])?;
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    if length > MAX_READ_BYTES {
+        return Err(XError::typed(
+            format!(
+                "FileSystem.readBytes length {length} exceeds the {MAX_READ_BYTES}-byte chunk limit"
+            ),
+            "IllegalArgumentException",
+        ));
+    }
+
+    let mut file = std::fs::File::open(&path).map_err(|error| fs_error("open", &path, error))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| fs_error("seek in", &path, error))?;
+    let mut buffer = Vec::with_capacity(length);
+    file.take(length as u64)
+        .read_to_end(&mut buffer)
+        .map_err(|error| fs_error("read bytes from", &path, error))?;
+    Ok(bytes_as_value(buffer))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_write_bytes(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 2 {
+        return Err(XError::typed(
+            "FileSystem.writeBytes expects a path and byte array or string",
+            "TypeException",
+        ));
+    }
+    let Value::Str(path_text) = &args[0] else {
+        return Err(XError::typed(
+            "FileSystem.writeBytes expects a string path",
+            "TypeException",
+        ));
+    };
+    let bytes = value_as_bytes("FileSystem.writeBytes", &args[1])?;
+    let path = std::path::PathBuf::from(path_text.as_ref());
+    std::fs::write(&path, bytes)
+        .map(|()| Value::Null)
+        .map_err(|error| fs_error("write bytes to", &path, error))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_append_bytes(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 2 {
+        return Err(XError::typed(
+            "FileSystem.appendBytes expects a path and byte array or string",
+            "TypeException",
+        ));
+    }
+    let Value::Str(path_text) = &args[0] else {
+        return Err(XError::typed(
+            "FileSystem.appendBytes expects a string path",
+            "TypeException",
+        ));
+    };
+    let bytes = value_as_bytes("FileSystem.appendBytes", &args[1])?;
+    let path = std::path::PathBuf::from(path_text.as_ref());
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| fs_error("open for append", &path, error))?;
+    file.write_all(&bytes)
+        .map(|()| Value::Null)
+        .map_err(|error| fs_error("append bytes to", &path, error))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn fs_create_directory(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
     let path = fs_path("createDirectory", &args)?;
@@ -877,6 +1066,229 @@ fn fs_delete_directory(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<V
     std::fs::remove_dir(&path)
         .map(|()| Value::Null)
         .map_err(|error| fs_error("delete directory", &path, error))
+}
+
+// ── System.utils.Crypto (host only) ─────────────────────────────────────
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crypto_namespace() -> Value {
+    ns(
+        "namespace Crypto",
+        vec![
+            (
+                "randomBytes",
+                native("Crypto.randomBytes", crypto_random_bytes),
+            ),
+            ("sha256", native("Crypto.sha256", crypto_sha256)),
+            (
+                "hmacSha256",
+                native("Crypto.hmacSha256", crypto_hmac_sha256),
+            ),
+            ("pbkdf2", native("Crypto.pbkdf2", crypto_pbkdf2)),
+            ("streamXor", native("Crypto.streamXor", crypto_stream_xor)),
+            (
+                "aes256CtrXor",
+                native("Crypto.aes256CtrXor", crypto_aes256_ctr_xor),
+            ),
+            (
+                "aes256EncryptBlock",
+                native("Crypto.aes256EncryptBlock", crypto_aes256_encrypt_block),
+            ),
+        ],
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crypto_random_bytes(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 1 {
+        return Err(XError::typed(
+            "Crypto.randomBytes expects a byte count",
+            "TypeException",
+        ));
+    }
+    let count = non_negative_int("Crypto.randomBytes count", &args[0])?;
+    let count = usize::try_from(count).unwrap_or(usize::MAX);
+    if count > 1024 * 1024 {
+        return Err(XError::typed(
+            "Crypto.randomBytes count must not exceed 1048576 bytes",
+            "IllegalArgumentException",
+        ));
+    }
+    let bytes = crate::crypto::random_bytes(count).map_err(|error| {
+        XError::typed(format!("Cannot read random bytes: {error}"), "IOException")
+    })?;
+    Ok(bytes_as_value(bytes))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crypto_sha256(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 1 {
+        return Err(XError::typed(
+            "Crypto.sha256 expects a string or byte array",
+            "TypeException",
+        ));
+    }
+    let bytes = value_as_bytes("Crypto.sha256", &args[0])?;
+    Ok(Value::string(hex_encode(&crate::crypto::sha256(&bytes))))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crypto_hmac_sha256(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 2 {
+        return Err(XError::typed(
+            "Crypto.hmacSha256 expects a key and data",
+            "TypeException",
+        ));
+    }
+    let key = value_as_bytes("Crypto.hmacSha256 key", &args[0])?;
+    let data = value_as_bytes("Crypto.hmacSha256 data", &args[1])?;
+    Ok(Value::string(hex_encode(&crate::crypto::hmac_sha256(
+        &key, &data,
+    ))))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crypto_pbkdf2(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 4 {
+        return Err(XError::typed(
+            "Crypto.pbkdf2 expects password, salt, iterations, and output length",
+            "TypeException",
+        ));
+    }
+    let password = value_as_bytes("Crypto.pbkdf2 password", &args[0])?;
+    let salt = value_as_bytes("Crypto.pbkdf2 salt", &args[1])?;
+    let iterations = non_negative_int("Crypto.pbkdf2 iterations", &args[2])?;
+    let length = non_negative_int("Crypto.pbkdf2 output length", &args[3])?;
+
+    let iterations = u32::try_from(iterations).map_err(|_| {
+        XError::typed(
+            "Crypto.pbkdf2 iterations must fit in 32 bits",
+            "IllegalArgumentException",
+        )
+    })?;
+    if iterations == 0 {
+        return Err(XError::typed(
+            "Crypto.pbkdf2 iterations must be at least 1",
+            "IllegalArgumentException",
+        ));
+    }
+    if iterations > 10_000_000 {
+        return Err(XError::typed(
+            "Crypto.pbkdf2 iterations must not exceed 10000000",
+            "IllegalArgumentException",
+        ));
+    }
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    if !(1..=4096).contains(&length) {
+        return Err(XError::typed(
+            "Crypto.pbkdf2 output length must be between 1 and 4096 bytes",
+            "IllegalArgumentException",
+        ));
+    }
+
+    let derived = crate::crypto::pbkdf2_hmac_sha256(&password, &salt, iterations, length);
+    Ok(bytes_as_value(derived))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crypto_stream_xor(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 4 {
+        return Err(XError::typed(
+            "Crypto.streamXor expects data, key, nonce, and byte offset",
+            "TypeException",
+        ));
+    }
+    let data = value_as_bytes("Crypto.streamXor data", &args[0])?;
+    let key = value_as_bytes("Crypto.streamXor key", &args[1])?;
+    let nonce = value_as_bytes("Crypto.streamXor nonce", &args[2])?;
+    let offset = non_negative_int("Crypto.streamXor offset", &args[3])?;
+    if nonce.is_empty() || nonce.len() > 64 {
+        return Err(XError::typed(
+            "Crypto.streamXor nonce must be between 1 and 64 bytes",
+            "IllegalArgumentException",
+        ));
+    }
+    if key.is_empty() {
+        return Err(XError::typed(
+            "Crypto.streamXor key must not be empty",
+            "IllegalArgumentException",
+        ));
+    }
+    Ok(bytes_as_value(crate::crypto::hmac_ctr_xor(
+        &data, &key, &nonce, offset,
+    )))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crypto_aes256_ctr_xor(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 4 {
+        return Err(XError::typed(
+            "Crypto.aes256CtrXor expects data, key, nonce, and byte offset",
+            "TypeException",
+        ));
+    }
+    let data = value_as_bytes("Crypto.aes256CtrXor data", &args[0])?;
+    let key = value_as_bytes("Crypto.aes256CtrXor key", &args[1])?;
+    let nonce = value_as_bytes("Crypto.aes256CtrXor nonce", &args[2])?;
+    let offset = non_negative_int("Crypto.aes256CtrXor offset", &args[3])?;
+
+    let key: [u8; 32] = key.try_into().map_err(|_| {
+        XError::typed(
+            "Crypto.aes256CtrXor key must be exactly 32 bytes",
+            "IllegalArgumentException",
+        )
+    })?;
+    let nonce: [u8; 16] = nonce.try_into().map_err(|_| {
+        XError::typed(
+            "Crypto.aes256CtrXor nonce must be exactly 16 bytes",
+            "IllegalArgumentException",
+        )
+    })?;
+
+    Ok(bytes_as_value(crate::crypto::aes256_ctr_xor(
+        &data, &key, &nonce, offset,
+    )))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crypto_aes256_encrypt_block(
+    _host: &mut dyn NativeHost,
+    args: Vec<Value>,
+) -> Result<Value, XError> {
+    if args.len() != 2 {
+        return Err(XError::typed(
+            "Crypto.aes256EncryptBlock expects a key and a 16-byte block",
+            "TypeException",
+        ));
+    }
+    let key = value_as_bytes("Crypto.aes256EncryptBlock key", &args[0])?;
+    let block = value_as_bytes("Crypto.aes256EncryptBlock block", &args[1])?;
+
+    let key: [u8; 32] = key.try_into().map_err(|_| {
+        XError::typed(
+            "Crypto.aes256EncryptBlock key must be exactly 32 bytes",
+            "IllegalArgumentException",
+        )
+    })?;
+    let block: [u8; 16] = block.try_into().map_err(|_| {
+        XError::typed(
+            "Crypto.aes256EncryptBlock block must be exactly 16 bytes",
+            "IllegalArgumentException",
+        )
+    })?;
+
+    Ok(bytes_as_value(
+        crate::crypto::aes256_encrypt_block(&key, &block).to_vec(),
+    ))
 }
 
 // ── System.io.Network (stub until real HTTP lands) ──────────────────────
@@ -1094,7 +1506,23 @@ fn math_log10(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
     math_unary("log10", &a, f64::log10)
 }
 fn math_pow(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
-    math_binary("pow", &a, f64::powf)
+    if a.len() != 2 {
+        return Err(XError::runtime(format!(
+            "Math.pow expects 2 arguments, got {}",
+            a.len()
+        )));
+    }
+    let base = math_number(&a[0])?;
+    let exponent = math_number(&a[1])?;
+    let result = base.powf(exponent);
+    // The port keeps JS-style `nan`/`inf` for domain edge cases (matching
+    // the existing math matrix), but a finite overflow like `9^999999999`
+    // is the reference's `math range error`.
+    if result.is_infinite() && base.abs() > 1.0 && exponent > 0.0 {
+        Err(XError::runtime("math range error"))
+    } else {
+        Ok(Value::Float(result))
+    }
 }
 fn math_degrees(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
     math_unary("degrees", &a, f64::to_degrees)
@@ -1471,38 +1899,59 @@ fn json_namespace() -> Value {
 fn json_to_json(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
     if !(1..=2).contains(&args.len()) {
         return Err(XError::runtime(
-            "JSON.toJSON(value, indent?) expects a value and an optional indent",
+            "toJSON(value, indent?) expects a value and an optional indent",
         ));
     }
     let indent = match args.get(1) {
-        Some(Value::Int(n)) => Some((*n).clamp(0, 10) as usize),
+        Some(Value::Int(n)) => {
+            if *n < 0 {
+                return Err(XError::runtime(format!(
+                    "toJSON indent cannot be negative, got {n}"
+                )));
+            }
+            let spaces = usize::try_from((*n).min(10)).unwrap_or(0);
+            if spaces == 0 {
+                None
+            } else {
+                Some(" ".repeat(spaces))
+            }
+        }
+        Some(Value::Str(text)) => {
+            let unit: String = text.chars().take(10).collect();
+            if unit.is_empty() { None } else { Some(unit) }
+        }
         Some(Value::Null | Value::Undefined) | None => None,
         Some(other) => {
             return Err(XError::typed(
                 format!(
-                    "JSON.toJSON indent must be an integer, got '{}'",
+                    "toJSON indent must be an integer, got '{}'",
                     value_type_name(other)
                 ),
                 "IllegalArgumentException",
             ));
         }
     };
-    Ok(Value::string(json_stringify(&args[0], indent, 0)))
+    let mut seen = HashSet::new();
+    match json_render(&args[0], indent.as_deref(), 0, &mut seen)? {
+        Some(text) => Ok(Value::string(text)),
+        None => Ok(Value::string("null")),
+    }
 }
 
-/// Serialize an X value as JSON (JS `JSON.stringify` semantics).
-fn json_stringify(value: &Value, indent: Option<usize>, depth: usize) -> String {
-    if depth > 64 {
-        return "null".to_string();
-    }
-    match value {
+/// Render one value as JSON. `None` means "omit this entry" (functions and
+/// classes in objects); arrays turn that into `null`.
+fn json_render(
+    value: &Value,
+    indent: Option<&str>,
+    depth: usize,
+    seen: &mut HashSet<usize>,
+) -> Result<Option<String>, XError> {
+    let rendered = match value {
         Value::Null | Value::Undefined => "null".to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Int(n) => n.to_string(),
         Value::Float(f) => {
             if f.is_finite() {
-                // Integers without a fractional part print without `.0`
-                // only when the float is integral and small enough.
                 if f.fract() == 0.0 && f.abs() < 1e21 {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     {
@@ -1517,55 +1966,96 @@ fn json_stringify(value: &Value, indent: Option<usize>, depth: usize) -> String 
         }
         Value::Str(text) => json_quote(text),
         Value::Array(items) => {
-            let items = items.borrow();
-            let parts: Vec<String> = items
-                .iter()
-                .map(|item| json_stringify(item, indent, depth + 1))
-                .collect();
-            join_compact("[", &parts, "]", indent, depth)
+            let identity = Rc::as_ptr(items) as usize;
+            if !seen.insert(identity) {
+                return Err(XError::runtime("Converting circular structure to JSON"));
+            }
+            let mut parts = Vec::with_capacity(items.borrow().len());
+            for item in items.borrow().iter() {
+                parts.push(
+                    json_render(item, indent, depth + 1, seen)?
+                        .unwrap_or_else(|| "null".to_string()),
+                );
+            }
+            seen.remove(&identity);
+            json_container("[", "]", &parts, indent, depth)
         }
         Value::Object(map) => {
-            let map = map.borrow();
-            let parts: Vec<String> = map
+            let identity = Rc::as_ptr(map) as usize;
+            if !seen.insert(identity) {
+                return Err(XError::runtime("Converting circular structure to JSON"));
+            }
+            let entries: Vec<(String, Value)> = map
+                .borrow()
                 .iter()
-                .filter(|(_, v)| !matches!(v, Value::Function(_) | Value::Native(_)))
-                .map(|(key, v)| {
-                    let key_str = json_quote(&key.to_string());
-                    match indent {
-                        Some(space) => format!(
-                            "{}{}: {}",
-                            " ".repeat(space * (depth + 1)),
-                            key_str,
-                            json_stringify(v, indent, depth + 1)
-                        ),
-                        None => format!("{}:{}", key_str, json_stringify(v, indent, depth + 1)),
-                    }
-                })
+                .map(|(key, value)| (key.to_string(), value.clone()))
                 .collect();
-            join_compact("{", &parts, "}", indent, depth)
+            let mut parts = Vec::new();
+            for (key, entry) in entries {
+                if let Some(text) = json_render(&entry, indent, depth + 1, seen)? {
+                    parts.push(json_pair(&key, &text, indent));
+                }
+            }
+            seen.remove(&identity);
+            json_container("{", "}", &parts, indent, depth)
         }
-        // Functions / natives omit from objects, null inside arrays.
-        Value::Function(_) | Value::Native(_) | Value::Class(_) => "null".to_string(),
+        Value::Instance(instance) => {
+            let identity = Rc::as_ptr(instance) as usize;
+            if !seen.insert(identity) {
+                return Err(XError::runtime("Converting circular structure to JSON"));
+            }
+            let entries: Vec<(String, Value)> = instance
+                .fields
+                .borrow()
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.clone()))
+                .collect();
+            let mut parts = Vec::new();
+            for (key, entry) in entries {
+                if let Some(text) = json_render(&entry, indent, depth + 1, seen)? {
+                    parts.push(json_pair(&key, &text, indent));
+                }
+            }
+            seen.remove(&identity);
+            json_container("{", "}", &parts, indent, depth)
+        }
+        Value::Function(_)
+        | Value::Overloaded(_)
+        | Value::Native(_)
+        | Value::Class(_)
+        | Value::Namespace(_) => {
+            return Ok(None);
+        }
         other => json_quote(&crate::runtime::stringify(other)),
+    };
+    Ok(Some(rendered))
+}
+
+fn json_pair(key: &str, value: &str, indent: Option<&str>) -> String {
+    let key = json_quote(key);
+    match indent {
+        Some(_) => format!("{key}: {value}"),
+        None => format!("{key}:{value}"),
     }
 }
 
-fn join_compact(
+fn json_container(
     open: &str,
-    parts: &[String],
     close: &str,
-    indent: Option<usize>,
+    parts: &[String],
+    indent: Option<&str>,
     depth: usize,
 ) -> String {
     if parts.is_empty() {
         return format!("{open}{close}");
     }
     match indent {
-        Some(space) => {
-            let pad = " ".repeat(space * (depth + 1));
-            let end_pad = " ".repeat(space * depth);
+        Some(unit) => {
+            let pad = unit.repeat(depth + 1);
+            let end_pad = unit.repeat(depth);
             format!(
-                "{open}\n{}\n{end_pad}{close}",
+                "{open}\n{}{}\n{end_pad}{close}",
+                pad,
                 parts.join(&format!(",\n{pad}"))
             )
         }
@@ -1612,7 +2102,7 @@ fn json_parse(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XEr
         bytes: text.as_bytes(),
         pos: 0,
     };
-    let value = parser.parse_value().map_err(|message| {
+    let value = parser.parse_value(0).map_err(|message| {
         XError::typed(
             format!("JSON.parse failed: {message}"),
             "IllegalArgumentException",
@@ -1646,12 +2136,15 @@ impl JsonParser<'_> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_value(&mut self) -> Result<Value, String> {
+    fn parse_value(&mut self, depth: usize) -> Result<Value, String> {
+        if depth >= 500 {
+            return Err("value nests too deeply".to_string());
+        }
         self.skip_ws();
         match self.peek() {
             None => Err("unexpected end of input".to_string()),
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{') => self.parse_object(depth),
+            Some(b'[') => self.parse_array(depth),
             Some(b'"') => self.parse_string().map(Value::string),
             Some(b't') => self.expect_literal("true").map(|()| Value::Bool(true)),
             Some(b'f') => self.expect_literal("false").map(|()| Value::Bool(false)),
@@ -1669,7 +2162,7 @@ impl JsonParser<'_> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<Value, String> {
+    fn parse_object(&mut self, depth: usize) -> Result<Value, String> {
         self.pos += 1; // '{'
         // Filled only on native; wasm has no environment to enumerate, so the
         // `mut` looks unused in the wasm32 build only.
@@ -1691,7 +2184,7 @@ impl JsonParser<'_> {
                 return Err("expected `:`".to_string());
             }
             self.pos += 1;
-            let value = self.parse_value()?;
+            let value = self.parse_value(depth + 1)?;
             map.set(ObjectKey::Str(Rc::from(key.as_str())), value);
             self.skip_ws();
             match self.peek() {
@@ -1708,7 +2201,7 @@ impl JsonParser<'_> {
         Ok(Value::Object(Rc::new(RefCell::new(map))))
     }
 
-    fn parse_array(&mut self) -> Result<Value, String> {
+    fn parse_array(&mut self, depth: usize) -> Result<Value, String> {
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -1717,7 +2210,7 @@ impl JsonParser<'_> {
             return Ok(Value::array(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            items.push(self.parse_value(depth + 1)?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -1940,6 +2433,9 @@ fn async_namespace() -> Value {
             ("sleep", native("Async.sleep", sleep)),
             ("delay", native("Async.delay", async_delay)),
             ("all", native("Async.all", async_all)),
+            ("race", native("Async.race", async_race)),
+            ("allSettled", native("Async.allSettled", async_all_settled)),
+            ("any", native("Async.any", async_any)),
             ("run", native("Async.run", async_run)),
         ],
     )
@@ -1969,7 +2465,22 @@ fn lock_factory(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, X
     })))
 }
 
-/// `Async.delay(ms, result?)` — sleep, then resolve to the optional result.
+/// Wrap an eager result in a pending promise.
+fn pending_promise(value: Value) -> Value {
+    Value::Promise(Rc::new(RefCell::new(PromiseState::pending(value))))
+}
+
+/// Read the one array argument shared by the combinators.
+fn async_items<'a>(name: &str, args: &'a [Value]) -> Result<&'a Rc<RefCell<Vec<Value>>>, XError> {
+    match args {
+        [Value::Array(items)] => Ok(items),
+        _ => Err(XError::runtime(format!(
+            "Async.{name} expects one array of async results"
+        ))),
+    }
+}
+
+/// `Async.delay(ms, result?)` — sleep, then return a pending promise.
 fn async_delay(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
     if !(1..=2).contains(&args.len()) {
         return Err(XError::runtime(
@@ -1978,15 +2489,50 @@ fn async_delay(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XE
     }
     let milliseconds = number_of_milliseconds("Async.delay", &args[0])?;
     thread::sleep(Duration::from_millis(milliseconds));
-    Ok(args.get(1).cloned().unwrap_or(Value::Null))
+    Ok(pending_promise(args.get(1).cloned().unwrap_or(Value::Null)))
 }
 
-/// `Async.all(values)` — already-eager values resolve to themselves.
+/// `Async.all(values)` — resolve every result and return their values.
 fn async_all(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
-    match args.as_slice() {
-        [Value::Array(items)] => Ok(Value::array(items.borrow().clone())),
-        _ => Err(XError::runtime(
-            "Async.all expects one array of async results",
+    let items = async_items("all", &args)?;
+    let values = items.borrow().iter().map(await_value).collect::<Vec<_>>();
+    Ok(pending_promise(Value::array(values)))
+}
+
+/// `Async.race(values)` — resolve the first result in source order.
+fn async_race(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let items = async_items("race", &args)?;
+    let first = items.borrow().first().map(await_value);
+    Ok(pending_promise(first.unwrap_or(Value::Undefined)))
+}
+
+/// `Async.allSettled(values)` — one `{status, value}` object per result.
+fn async_all_settled(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let items = async_items("allSettled", &args)?;
+    let settled = items
+        .borrow()
+        .iter()
+        .map(|item| {
+            let mut map = ObjectMap::new();
+            map.set(
+                ObjectKey::Str(Rc::from("status")),
+                Value::string("fulfilled"),
+            );
+            map.set(ObjectKey::Str(Rc::from("value")), await_value(item));
+            Value::object(map)
+        })
+        .collect::<Vec<_>>();
+    Ok(pending_promise(Value::array(settled)))
+}
+
+/// `Async.any(values)` — resolve the first result in source order.
+fn async_any(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    let items = async_items("any", &args)?;
+    let first = items.borrow().first().map(await_value);
+    match first {
+        Some(value) => Ok(pending_promise(value)),
+        None => Err(XError::runtime(
+            "Async.any expects at least one async result",
         )),
     }
 }

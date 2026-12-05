@@ -244,6 +244,9 @@ impl Checker {
                             .insert(class.name.clone(), (key, Type::Record(value_fields)));
                     }
                 }
+                ClassMemberKind::NestedClass(nested) => {
+                    self.collect_class(nested);
+                }
             }
         }
         self.fields.insert(class.name.clone(), fields);
@@ -318,6 +321,7 @@ impl Checker {
                     self.current_class = None;
                 }
                 ClassMemberKind::MapEntry(_) => {}
+                ClassMemberKind::NestedClass(nested) => self.class(nested, file),
             }
         }
     }
@@ -1075,22 +1079,39 @@ impl Checker {
         let Type::Record(fields) = actual else {
             return Vec::new();
         };
-        let Type::Named(interface) = target else {
-            return Vec::new();
+        let mut seen = HashSet::new();
+        let mut notes = Vec::new();
+        let interface = match target {
+            Type::Named(interface) => interface,
+            Type::Map(_, value) => {
+                let Type::Named(interface) = value.as_ref() else {
+                    return Vec::new();
+                };
+                if self.interfaces.contains(interface) {
+                    notes.push(format!(
+                        "`Object<{interface}>` is a map; return `{interface}` for a single object"
+                    ));
+                }
+                interface
+            }
+            _ => return Vec::new(),
         };
         if !self.interfaces.contains(interface) {
             return Vec::new();
         }
-        let mut seen = HashSet::new();
-        let mut notes = Vec::new();
+        let prefix = if matches!(target, Type::Map(_, _)) {
+            "map value "
+        } else {
+            ""
+        };
         for (name, expected) in self.interface_required_fields(interface, &mut seen) {
             match fields.iter().rev().find(|field| field.name == name) {
                 None => notes.push(format!(
-                    "missing required member `{name}: {}`",
+                    "{prefix}missing required member `{name}: {}`",
                     expected.display()
                 )),
                 Some(field) if !self.compatible(&field.value, &expected) => notes.push(format!(
-                    "member `{name}`: expected `{}`, found `{}`",
+                    "{prefix}member `{name}`: expected `{}`, found `{}`",
                     expected.display(),
                     field.value.display()
                 )),
@@ -1303,9 +1324,10 @@ fn parse_annotation(text: &str) -> Type {
     let base = if let Some((generic, arguments)) = split_generic(text) {
         if generic.eq_ignore_ascii_case("object") {
             match arguments.as_slice() {
-                [value] => {
-                    return Type::Map(Box::new(Type::String), Box::new(parse_annotation(value)));
-                }
+                // One-argument `Object<T>` is the single-object form used by
+                // the reference: it denotes `T` (an interface/object shape),
+                // not a string-keyed map. Two arguments stay maps.
+                [value] => return parse_annotation(value),
                 [key, value] => {
                     return Type::Map(
                         Box::new(parse_annotation(key)),

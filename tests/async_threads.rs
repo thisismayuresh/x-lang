@@ -202,3 +202,62 @@ function main() {
         "Lock.unlock called on a lock this thread does not hold",
     );
 }
+
+#[test]
+fn async_results_are_pending_promises_until_awaited() {
+    ok(
+        "
+import System.concurrent.Async
+
+async integer function compute(integer n) {
+    return n * 2;
+}
+
+async function main() {
+    let p = compute(21);
+    print(typeOf(p));
+    print(p);
+    let integer value = await p;
+    print(value);
+    print(p);
+    let delayed = Async.delay(1, \"ready\");
+    print(delayed);
+    print(await delayed);
+}
+",
+        &[
+            "Promise",
+            "<Pending>",
+            "42",
+            "<Awaited>",
+            "<Pending>",
+            "ready",
+        ],
+    );
+}
+
+#[test]
+fn async_combinators_resolve_values_and_return_promises() {
+    ok(
+        "
+import System.concurrent.Async
+
+async integer function compute(integer n) {
+    return n * 2;
+}
+
+async function main() {
+    print(await Async.all([compute(1), compute(2)]));
+    print(await Async.race([compute(3), compute(4)]));
+    print(await Async.any([compute(5), compute(6)]));
+    print(await Async.allSettled([compute(7), compute(8)]));
+}
+",
+        &[
+            "[2, 4]",
+            "6",
+            "10",
+            "[{status: fulfilled, value: 14}, {status: fulfilled, value: 16}]",
+        ],
+    );
+}

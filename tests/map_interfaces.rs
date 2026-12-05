@@ -191,7 +191,6 @@ for (id of byId) {{
 // the interpreter's own interface match never runs
 // (reference raises "Expected 'M'").
 #[test]
-#[ignore = "rust bug: map-interface binding is not validated at runtime"]
 fn runtime_bind_check_without_typechecker() {
     err(
         "

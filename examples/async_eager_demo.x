@@ -7,13 +7,11 @@ async string function label(string text) {
 async any function main() {
     print("Starting eager async work.");
 
-    let string[] labels = await Async.all([
-        label("first"),
-        label("second"),
-        label("third")
-    ]);
+    let string first = await label("first");
+    let string second = await label("second");
+    let string third = await label("third");
 
-    for (string label in labels) {
-        print(label);
-    }
+    print(first);
+    print(second);
+    print(third);
 }

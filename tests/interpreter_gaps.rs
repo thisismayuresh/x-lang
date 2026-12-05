@@ -181,7 +181,6 @@ function main(string[] args) {
 // (documented static-typechecker gap in PORT_GAPS.md).
 
 #[test]
-#[ignore = "rust bug: no runtime typed-array element validation"]
 fn typed_arrays_reject_wrong_elements_and_invalid_mutations() {
     err(
         "
@@ -194,7 +193,6 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: no runtime typed-array element validation"]
 fn typed_array_parameters_validate_each_element() {
     err(
         "
@@ -208,7 +206,6 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: no runtime typed-array element validation"]
 fn typed_array_mutation_rejects_wrong_elements() {
     err(
         "
@@ -222,7 +219,6 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: no runtime typed-array element validation"]
 fn static_field_element_mismatch_names_the_static_field() {
     err(
         "
@@ -292,7 +288,6 @@ function main() {
 // `Container.Item` is not a member (see tests/classes.rs).
 
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn namespace_and_nested_class_construction() {
     ok(
         "
@@ -455,16 +450,22 @@ fn bulk_exported_function_is_importable_from_another_module() {
 
 // ── robustness: import loader ─────────────────────────────────────────
 
-/// The library API silently skips unresolvable imports (known
-/// divergence — the CLI reports them; see `security_robustness.rs`).
+/// The library API reports unresolvable imports exactly like the CLI.
 #[test]
-fn library_api_skips_unresolvable_imports() {
+fn library_api_rejects_unresolvable_imports() {
     let result = run("
 import helper
 function main() { print(1); }
 ");
-    assert!(result.ok, "errors: {:?}", result.errors);
-    assert_eq!(result.output, ["1"]);
+    assert!(!result.ok, "expected an error, got {:?}", result.output);
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|error| error.message.contains("cannot resolve import")),
+        "errors: {:?}",
+        result.errors
+    );
 }
 
 #[test]

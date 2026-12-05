@@ -492,7 +492,6 @@ integer function main(string[] args) {
 // candidate by runtime argument type the way the reference does.
 // See KNOWN DIVERGENCES.
 #[test]
-#[ignore = "rust bug: same-arity overloads never resolve by runtime type"]
 fn classes_overloaded_constructors_and_methods() {
     ok(
         "
@@ -550,7 +549,6 @@ function main() {
 // so `Outer.Middle.Deep.Base` cannot be extended. See
 // src/parser/declaration.rs:498 / src/compiler.rs:2893.
 #[test]
-#[ignore = "pending: nested classes are parsed but discarded"]
 fn class_can_extend_a_deeply_nested_class() {
     ok(
         "
@@ -1141,7 +1139,6 @@ function main() {
 // `"null"` (src/compiler.rs:1213), so the null arm never matches and the
 // wildcard wins. See KNOWN DIVERGENCES at the end of this file.
 #[test]
-#[ignore = "rust bug: null match pattern never matches"]
 fn match_expression_patterns_bind_and_guard() {
     ok(
         "
@@ -1195,7 +1192,6 @@ function main() {
 // decorated target but never logs `Calling greet` / `Constructing Box`
 // the way the reference does. See KNOWN DIVERGENCES.
 #[test]
-#[ignore = "rust bug: @trace builtin does not log call/construct events"]
 fn function_and_class_decorators() {
     ok(
         "
@@ -1252,7 +1248,6 @@ function main() {
 // parsed and then discarded — see src/parser/declaration.rs:498 and
 // src/compiler.rs:2893. The reference constructs `new Container.Item()`.
 #[test]
-#[ignore = "pending: nested classes are parsed but discarded"]
 fn nested_class_construction() {
     ok(
         "
@@ -1277,7 +1272,6 @@ function main() {
 // panics the VM (src/vm.rs:3143, `sequence[items.len()..]` out of range
 // when the input is shorter than the item list). See KNOWN DIVERGENCES.
 #[test]
-#[ignore = "rust bug: default + rest array destructuring panics"]
 fn array_and_object_destructuring_declarations_and_assignment() {
     ok(
         "
@@ -1336,6 +1330,37 @@ function main() {
 }
 
 #[test]
+fn typed_for_of_binding_does_not_poison_recycled_local_slot() {
+    // Regression: the runtime annotation for a typed local used to live on
+    // the slot, so a later `let` that reused a `for…of` binding's slot made
+    // the earlier binding run with the later annotation. A `string`/class
+    // binding followed by an `integer` local is the minimal trigger.
+    ok(
+        "
+class Score {
+    public integer value;
+    public Score(integer value) { this.value = value; }
+}
+function main() {
+    let string[] names = [\"Ada\"];
+    for (let string name of names) {
+        print(name);
+    }
+    let Score[] scores = [new Score(7)];
+    for (let Score score of scores) {
+        print(score.value);
+    }
+    for (let integer index = 0; index < 2; index = index + 1) {
+        let integer scaled = index * 3;
+        print(scaled);
+    }
+}
+",
+        &["Ada", "7", "0", "3"],
+    );
+}
+
+#[test]
 fn for_of_supports_destructuring_bindings() {
     ok(
         "
@@ -1385,7 +1410,6 @@ fn top_level_constant_reassign_is_rejected() {
 // reassignment (the VM's const check only tracks globals). See
 // KNOWN DIVERGENCES.
 #[test]
-#[ignore = "rust bug: local const reassignment inside a function is not rejected"]
 fn constants_cannot_be_reassigned() {
     err(
         "

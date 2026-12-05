@@ -63,7 +63,6 @@ function main() {
 // conversion never sees it. The reference runs `finally` first, prints
 // "cleanup", and exits 5.
 #[test]
-#[ignore = "rust bug: System.process.exit inside try/finally does not set the exit code"]
 fn system_process_exit_runs_finally_blocks_first() {
     let (code, stdout, stderr) = xrs_run(
         "

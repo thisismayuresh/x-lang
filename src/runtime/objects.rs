@@ -5,7 +5,7 @@
 //! their fields can never be moved out.
 #![allow(clippy::assigning_clones)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::bytecode::{FunctionProto, Visibility};
@@ -112,6 +112,33 @@ pub enum LockMethod {
     IsLocked,
 }
 
+/// The observable state of an `async` result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromiseStatus {
+    /// The body has run, but no `await` has consumed the result yet.
+    Pending,
+    /// An `await` has consumed the result.
+    Awaited,
+}
+
+/// An eager async result: the body runs when the function is called, and
+/// `await` flips [`PromiseStatus::Pending`] to [`PromiseStatus::Awaited`].
+#[derive(Clone, Debug)]
+pub struct PromiseState {
+    pub status: PromiseStatus,
+    pub value: Value,
+}
+
+impl PromiseState {
+    /// A pending promise holding an already-computed value.
+    pub fn pending(value: Value) -> Self {
+        Self {
+            status: PromiseStatus::Pending,
+            value,
+        }
+    }
+}
+
 /// Which VM-dispatched array method a bound native implements.
 ///
 /// These eight need to call back into the VM (user closures), which a
@@ -119,6 +146,7 @@ pub enum LockMethod {
 /// `Vm::array_method_call`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArrayMethodKind {
+    Add,
     Map,
     Filter,
     Reduce,
@@ -170,6 +198,8 @@ pub struct Closure {
     /// The class that declared this function, for visibility context and
     /// `typeOf`'s `"method"` classification.
     pub parent_class: Option<Rc<ClassValue>>,
+    /// `@trace`: log a `Calling …` line when this closure is invoked.
+    pub trace: Cell<bool>,
 }
 
 impl Closure {
@@ -185,6 +215,7 @@ impl Closure {
             upvalues: self.upvalues.clone(),
             bound_this: Some(instance),
             parent_class: self.parent_class.clone(),
+            trace: Cell::new(self.trace.get()),
         })
     }
 
@@ -195,6 +226,7 @@ impl Closure {
             upvalues: self.upvalues.clone(),
             bound_this: None,
             parent_class: self.parent_class.clone(),
+            trace: Cell::new(self.trace.get()),
         })
     }
 }
@@ -358,6 +390,13 @@ pub struct ClassValue {
     pub static_fields: RefCell<ObjectMap>,
     /// Nested classes (`Outer.Inner`), if the compiler binds them here.
     pub nested: RefCell<ObjectMap>,
+    /// Interface names from `implements`, raw text (generics included).
+    pub implemented_types: Vec<String>,
+    /// `<T, U>` type parameter names; runtime validation treats them as
+    /// wildcards.
+    pub generic_parameters: Vec<String>,
+    /// `@trace`: log a `Constructing …` line when this class is constructed.
+    pub trace: Cell<bool>,
 }
 
 impl ClassValue {

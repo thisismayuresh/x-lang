@@ -471,6 +471,12 @@ impl Collector {
                                 self.variable(field, member.span, Some(&class.name));
                             }
                         }
+                        ClassMemberKind::NestedClass(nested) => {
+                            self.declaration(&Decl::new(
+                                DeclKind::Class((**nested).clone()),
+                                member.span,
+                            ));
+                        }
                     }
                 }
             }

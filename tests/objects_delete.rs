@@ -509,7 +509,6 @@ delete(vault.secret);
 // (src/vm.rs:741) — these panic instead of erroring. See
 // lang_behavior.rs KNOWN DIVERGENCES.
 #[test]
-#[ignore = "rust bug: delete() arity/target misuse panics via ThrowError index mismatch"]
 fn delete_requires_exactly_one_argument() {
     err("delete();", "delete expects exactly one argument, got 0");
     err(
@@ -523,7 +522,6 @@ delete(o.a, o);
 
 // rust bug: same `Op::ThrowError` index mismatch as above.
 #[test]
-#[ignore = "rust bug: delete() of a non-target panics via ThrowError index mismatch"]
 fn delete_rejects_values_that_are_not_targets() {
     for argument in ["x", "5", "\"text\"", "make()"] {
         err(
@@ -541,7 +539,6 @@ delete({argument});
 
 // rust bug: same `Op::ThrowError` index mismatch as above.
 #[test]
-#[ignore = "rust bug: delete(x) panics via ThrowError index mismatch"]
 fn delete_reports_argument_errors_with_the_key_span() {
     let result = run("let x = 1;\ndelete(x);");
     assert!(!result.ok);
@@ -729,11 +726,8 @@ fn numeric_match_pattern() {
     );
 }
 
-// pending: object match patterns only accept identifier keys —
-// `match ({ 200: 7 }) { { 200: v } => … }` fails to parse with
-// "Expected a name" (parser gap; the reference parses numeric keys).
+// Object match patterns accept numeric keys.
 #[test]
-#[ignore = "pending: numeric keys in object match patterns do not parse"]
 fn numeric_object_match_pattern() {
     ok(
         "print(match ({ 200: 7 }) { { 200: v } => v, _ => 0 });",

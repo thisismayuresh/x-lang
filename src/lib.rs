@@ -16,6 +16,8 @@ pub mod bytecode;
 pub mod collections;
 pub mod compiler;
 pub mod config;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod crypto;
 pub mod diagnostics;
 pub mod formatter;
 pub mod lexer;

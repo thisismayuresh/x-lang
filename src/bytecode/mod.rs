@@ -12,7 +12,8 @@ mod op;
 
 pub use chunk::{
     CatchClause, ClassParent, ClassProto, Constant, FieldProto, FunctionProto, Handler,
-    HandlerKind, MethodProto, PatternProto, PatternSource, Program, UpvalueDesc, Visibility,
+    HandlerKind, MethodProto, NestedClassProto, PatternProto, PatternSource, Program, UpvalueDesc,
+    Visibility,
 };
 pub use disasm::{disassemble_function, disassemble_program, format_op};
 pub use op::{Fallback, NO_CONTEXT, Op};
