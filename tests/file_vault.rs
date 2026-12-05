@@ -203,6 +203,107 @@ fn file_vault_round_trips_a_folder_with_worker_pieces() {
 }
 
 #[test]
+fn file_vault_shreds_the_original_file_after_split() {
+    let directory = scratch("shred-file");
+    let input = directory.join("gone.bin");
+    let original = sample_bytes(150_000);
+    fs::write(&input, &original).expect("write fixture");
+
+    let mut args = split_args(&input, 3);
+    args.push("--shred".to_string());
+    args.push("--shred-passes".to_string());
+    args.push("2".to_string());
+    let split = run_vault(&args);
+    assert_success(&split, "shred split");
+    assert!(!input.exists(), "shred did not remove the original file");
+
+    let manifest = directory.join("gone.bin.xvault.json");
+    let restored = directory.join("restored.bin");
+    let merge = run_vault(&merge_args(
+        &manifest,
+        &restored,
+        "correct horse battery staple",
+    ));
+    assert_success(&merge, "shred merge");
+    assert_eq!(
+        fs::read(&restored).expect("read restored"),
+        original,
+        "vault did not survive shredding"
+    );
+
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn file_vault_shreds_the_original_folder_after_split() {
+    let directory = scratch("shred-folder");
+    let input = directory.join("photos");
+    fs::create_dir_all(input.join("sub")).expect("create subdirectory");
+    fs::create_dir_all(input.join("empty")).expect("create empty directory");
+    fs::write(input.join("a.txt"), b"hello").expect("write text fixture");
+    let binary = sample_bytes(70_000);
+    fs::write(input.join("sub/b.bin"), &binary).expect("write binary fixture");
+
+    let mut args = split_args(&input, 3);
+    args.push("--shred".to_string());
+    let split = run_vault(&args);
+    assert_success(&split, "shred folder split");
+    assert!(!input.exists(), "shred did not remove the original folder");
+
+    let manifest = directory.join("photos.xvault.json");
+    let restored = directory.join("restored");
+    let merge = run_vault(&merge_args(
+        &manifest,
+        &restored,
+        "correct horse battery staple",
+    ));
+    assert_success(&merge, "shred folder merge");
+    assert_eq!(
+        fs::read(restored.join("a.txt")).expect("read restored text"),
+        b"hello"
+    );
+    assert_eq!(
+        fs::read(restored.join("sub/b.bin")).expect("read restored binary"),
+        binary
+    );
+    assert!(restored.join("empty").is_dir(), "empty directory was lost");
+
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn file_system_overwrite_bytes_writes_in_place_without_truncating() {
+    let source = r#"
+import System.io.FileSystem
+
+function main(string[] args) {
+    let string path = args[0];
+    FileSystem.writeBytes(path, [9, 8, 7, 6, 5]);
+    FileSystem.overwriteBytes(path, 1, [42, 43]);
+    print(FileSystem.size(path));
+    print(FileSystem.readBytes(path, 0, 5));
+    FileSystem.deleteFile(path);
+}
+"#;
+
+    let directory = scratch("overwrite-bytes");
+    let path = directory.join("bytes.bin");
+    let result = run_files_with(
+        &[("main.x".to_string(), source.to_string())],
+        Some("main.x"),
+        &[path.to_string_lossy().into_owned()],
+        false,
+    );
+    assert_success(&result, "overwrite bytes");
+    assert_eq!(
+        result.output,
+        vec!["5".to_string(), "[9, 42, 43, 6, 5]".to_string()]
+    );
+
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn file_vault_rejects_a_wrong_password_without_writing_output() {
     let directory = scratch("wrong-password");
     let input = directory.join("secret.bin");

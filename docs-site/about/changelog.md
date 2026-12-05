@@ -63,6 +63,26 @@ on its own (`vscode-xlang/package.json`).
 
 ## Unreleased
 
+### File vault
+
+- **`split --shred` removes the original after the vault is written.** It
+  overwrites the file (or every file in a folder) in place with random bytes
+  through the new `FileSystem.overwriteBytes(path, offset, bytes)` primitive,
+  repeats for `--shred-passes` (default 3), then unlinks the file and removes
+  empty directories. The new primitive writes at an offset without
+  truncating, so shredding streams in 1 MiB chunks; it is documented as
+  best-effort because copy-on-write, journaling, snapshots, and SSD
+  wear-levelling can retain old blocks.
+
+### Type checker
+
+- **Bare `return;` is legal in `void` functions, methods, and constructors
+  again.** The checker treated the missing value as an error
+  (`Missing return value of type 'void'`) even though the language permits an
+  early bare return. Fixed in `src/type_checker.rs` and pinned by
+  `tests/type_checking.rs::bare_return_is_allowed_in_void_functions_and_methods`;
+  returning a value from `void` code still errors.
+
 ### Async
 
 - **Async calls now produce observable `Promise` values.** Calling an
@@ -373,7 +393,7 @@ Branch: `feat/rust-compiler-and-wasm-playground`.
   (`src/wasm_api.rs`), and a faithful port of the reference formatter
   (`src/formatter.rs`). The toolchain is pinned in `rust-toolchain.toml`
   (1.99.1 + `wasm32-unknown-unknown`), which is what makes release wasm
-  builds byte-reproducible for CI's freshness check.
+  builds byte-reproducible for CI's Playground WebAssembly matches current source check.
 - **190 tests, one command** — `cargo test --release` runs the unit tests
   beside the modules (`#[cfg(test)]` under `src/`), the embedding-API
   integration suite (`tests/api.rs`: run files, diagnostics, multi-file
@@ -419,7 +439,7 @@ Branch: `feat/rust-compiler-and-wasm-playground`.
   changing `src/`, rebuild with
   `cargo build --release --target wasm32-unknown-unknown --lib` and copy
   `target/wasm32-unknown-unknown/release/x_lang.wasm` to
-  `docs-site/xrs.wasm`. CI's **playground WASM freshness** job rebuilds and
+  `docs-site/xrs.wasm`. CI's **Playground WebAssembly matches current source** job rebuilds and
   `cmp`s the binary so a stale committed wasm fails the check. Multi-file
   runs merge helper-file declarations into the entry program (`import`
   linking is not implemented in this VM yet), and **Format** (Ctrl+S) runs
@@ -725,7 +745,7 @@ Branch: `feat/rust-compiler-and-wasm-playground`.
 
 - **CI rewritten for Rust** — `.github/workflows/tests.yml` now runs three
   jobs on every push and pull request: `cargo test --release` (the whole
-  suite); a **playground WASM freshness** check that rebuilds the wasm
+  suite); a **Playground WebAssembly matches current source** check that rebuilds the wasm
   library and `cmp`s it against the committed `docs-site/xrs.wasm` (then
   verifies the binary exports the worker's C-ABI); and `node --check` over
   the authored docs-site JavaScript. The Python jobs (pytest on 3.10 and

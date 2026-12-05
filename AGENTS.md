@@ -36,10 +36,34 @@ change without them as unfinished:
    cp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm
    ```
 
-   CI's **playground WASM freshness** job `cmp`s a fresh build against the
-   committed file (release builds are byte-reproducible for the toolchain
+   CI's **Playground WebAssembly matches current source** job `cmp`s a fresh build against
+   the committed file (release builds are byte-reproducible for the toolchain
    pinned in `rust-toolchain.toml`) and also verifies the worker's C-ABI
    exports. A stale `xrs.wasm` means the browser playground runs old code.
+
+## CI naming conventions
+
+CI check names are user-facing: they show up in the PR checks list, branch
+protection rules, and status badges. Name every workflow job and step for
+what it verifies, not for a metaphor or an internal shorthand. A reader
+should know what passed or failed without opening the workflow file.
+
+Rules:
+
+- **Say what is checked and what a failure means.** Prefer
+  `Playground WebAssembly matches current source` over `playground WASM freshness`,
+  `Docs-site JS syntax` over `js-syntax`, `Full test suite` over `tests`.
+- **Name the artifact or subject first**, then the action:
+  `Playground WebAssembly matches current source`, not `refresh wasm`.
+- **Use plain words, not slang or invented jargon** (“freshness”, “staleness”,
+  “sanity”, “smoke”, “magic”). If the check compares or rebuilds, say so.
+- **Keep job ids and step names aligned with their display name** so the
+  workflow file and the UI read the same.
+- **One job = one concern.** Do not bundle unrelated checks under a vague
+  name like “misc” or “checks”.
+- **Rename references everywhere** when a check changes: `.github/workflows/`,
+  `README.md`, `docs-site/README.md`, `docs-site/about/changelog.md`, and
+  this file. A stale name in docs is a documentation bug.
 
 ## Language bugs are root-cause work
 
@@ -107,7 +131,7 @@ removed or renamed behaviour.
 - After editing `src/`, rebuild the wasm binary:
   `cargo build --release --target wasm32-unknown-unknown --lib` then
   `cp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm`.
-  Stale `xrs.wasm` → CI's freshness `cmp` fails.
+  Stale `xrs.wasm` → CI's **Playground WebAssembly matches current source** check fails.
 - The worker fetches `xrs.wasm` with `cache: "no-store"`; no fingerprint
   query string is used.
 - Fatal / infrastructure errors (WASM boot, worker crash) go to the

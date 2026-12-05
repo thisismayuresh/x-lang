@@ -628,6 +628,11 @@ impl Checker {
             if let Some(last) = self.returns.last_mut() {
                 last.saw_value = true;
             }
+            // A bare `return;` is legal in a `void` function/method and in a
+            // constructor; only a non-void return type needs a value.
+            if context.void || context.constructor {
+                return;
+            }
             if let Some(expected) = &context.expected {
                 let message = format!("Missing return value of type '{}'", expected.display());
                 self.error(span, file, message, Vec::new());

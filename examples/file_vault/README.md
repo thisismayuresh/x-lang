@@ -29,6 +29,9 @@ x run examples/file_vault/file_vault.x split archive.tar --pieces 8 --workers 4
 # Split a folder tree (empty directories are preserved).
 x run examples/file_vault/file_vault.x split photos --pieces 12
 
+# Split, then overwrite and unlink the original once the vault is written.
+x run examples/file_vault/file_vault.x split archive.tar --pieces 8 --shred
+
 # Inspect the manifest without decrypting anything.
 x run examples/file_vault/file_vault.x info archive.tar.xvault.json
 
@@ -59,6 +62,8 @@ split <file|folder>
   -c, --chunk <bytes>       I/O chunk size, 4096..67108864 (default 524288)
   -i, --iterations <n>      PBKDF2 iterations, 1000..10000000 (default 120000)
   -w, --workers <n>         Concurrent piece workers, 1..64 (default 4)
+      --shred               Overwrite and delete the original after the vault is written
+      --shred-passes <n>    Random-byte overwrite passes for --shred, 1..7 (default 3)
       --overwrite           Replace existing piece/manifest files
   -q, --quiet               Suppress progress output
   -h, --help                Show help
@@ -137,6 +142,24 @@ The example uses the host-only `System.utils.Crypto` building blocks:
    merge succeeds.
 4. **Cleanup** — if a merge fails after it has started writing, the partial
    output file or folder is deleted.
+
+## Shredding the original
+
+`split --shred` runs only **after** the manifest and every piece have been
+written. For a file it streams random bytes over the whole file in 1 MiB
+chunks (`FileSystem.overwriteBytes`), repeats that for `--shred-passes`
+passes, then calls `FileSystem.deleteFile` to unlink the directory entry. For
+a folder it overwrites each file, deletes the files, removes the directories
+from the deepest up, and finally removes the folder itself. The vault is the
+authoritative copy from that point on.
+
+This is **best-effort secure deletion**, not a hardware guarantee. A normal
+unlink already removes the directory entry (it is not a recycle bin), but the
+old blocks can survive on copy-on-write or journaling filesystems, snapshots,
+backups, and SSDs with wear-levelling. If the input had multiple hard links,
+overwriting the shared inode covers the content, but the other links must be
+removed separately. Encrypting the data is the durable protection; shredding
+only shortens the window in which plaintext remains on the volume.
 
 The primitives are implemented in [`src/crypto.rs`](../../src/crypto.rs) with
 RFC/FIPS test vectors and exposed through [`src/builtins.rs`](../../src/builtins.rs).

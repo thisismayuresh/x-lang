@@ -35,8 +35,8 @@ jobs:
       - name: Run test suite
         run: cargo test --release
 
-  playground-wasm:
-    name: playground WASM freshness
+  playground-wasm-matches-source:
+    name: Playground WebAssembly matches current source
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -49,12 +49,12 @@ jobs:
       # The release wasm build is byte-reproducible for a pinned toolchain
       # (no source paths are embedded), so a plain cmp catches a committed
       # xrs.wasm that was not rebuilt after a src/ change.
-      - name: Rebuild wasm and compare with docs-site/xrs.wasm
+      - name: Rebuild WebAssembly and compare with the committed playground binary
         run: |
           cargo build --release --target wasm32-unknown-unknown --lib
           cmp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm
 
-      - name: Verify committed wasm exposes the worker ABI
+      - name: Check the committed WebAssembly exports the playground worker API
         run: |
           node -e '
           const fs = require("fs");
