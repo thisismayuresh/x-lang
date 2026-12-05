@@ -230,14 +230,9 @@ fn numeric_match_pattern() {
     );
 }
 
-// rust bug: `({...})` — a parenthesized object literal — fails to parse
-// with "Expected a name": the speculative arrow-parameter parse tries the
-// `{...}` as a record type, and although that speculation is discarded,
-// the recovered error stays in the program's error list. The reference
-// parses it and prints 7. (Same root cause as the pending case in
-// `tests/objects_delete.rs`.)
+// A parenthesized object literal must not leak the speculative
+// arrow-parameter parse's record-type error.
 #[test]
-#[ignore = "rust bug: parenthesized object literal `({...})` leaks a speculative parse error"]
 fn numeric_object_match_pattern() {
     ok(
         "print(match ({ 200: 7 }) { { 200: v } => v, _ => 0 })",

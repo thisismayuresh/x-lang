@@ -13,11 +13,7 @@ fn run(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -59,7 +55,14 @@ function main() {
 
 #[test]
 fn rejects_empty_garbage_and_partial_numbers() {
-    for text in ["\"\"", "\"abc\"", "\"12px\"", "\"1.2.3\"", "\"5.\"", "\"0x10\""] {
+    for text in [
+        "\"\"",
+        "\"abc\"",
+        "\"12px\"",
+        "\"1.2.3\"",
+        "\"5.\"",
+        "\"0x10\"",
+    ] {
         err(
             &format!(
                 "
@@ -183,11 +186,7 @@ function main() {
     print(JSON.toJSON(parsed.nested));
 }
 ",
-        &[
-            "42 true null",
-            "{\"a\":[1,2.5,true,null]}",
-            "{\"k\":[1,2]}",
-        ],
+        &["42 true null", "{\"a\":[1,2.5,true,null]}", "{\"k\":[1,2]}"],
     );
 }
 

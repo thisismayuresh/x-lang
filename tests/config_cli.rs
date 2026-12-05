@@ -4,7 +4,7 @@
 //! Every assertion below was probed pairwise (Python `python3 -m xlang`
 //! vs `target/release/xrs`) before being pinned here.
 //!
-//! Not covered (unported, see PORT_GAPS.md): `--feature`/`--profile`
+//! Not covered (unported, see `PORT_GAPS.md)`: `--feature`/`--profile`
 //! overrides, `.env` loading, `[run].environment` visibility to
 //! `System.process.Environment`, feature-gate enforcement.
 
@@ -22,8 +22,7 @@ struct Proj {
 
 impl Proj {
     fn new(label: &str) -> Self {
-        static COUNTER: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "xrs-config-cli-{label}-{}-{unique}",
@@ -99,10 +98,7 @@ fn code(output: &Output) -> Option<i32> {
 #[test]
 fn explicit_config_runs_script() {
     let proj = Proj::new("explicit");
-    proj.write(
-        "cfg.toml",
-        "[scripts]\nstart = \"echo ran-start\"\n",
-    );
+    proj.write("cfg.toml", "[scripts]\nstart = \"echo ran-start\"\n");
     let output = proj.run(&["--config", "cfg.toml", "start"]);
     assert_eq!(code(&output), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), "ran-start\n");
@@ -184,7 +180,10 @@ fn unknown_root_key_is_rejected() {
     let output = proj.run(&["--config", "u.toml", "start"]);
     assert_eq!(code(&output), Some(2));
     let err = stderr(&output);
-    assert!(err.contains("Unknown key(s) in root: entry"), "stderr: {err}");
+    assert!(
+        err.contains("Unknown key(s) in root: entry"),
+        "stderr: {err}"
+    );
     assert!(err.contains("--> u.toml"), "stderr: {err}");
 }
 
@@ -494,8 +493,7 @@ fn script_name_conflicting_with_builtin_is_rejected() {
     let output = proj.run(&["start"]);
     assert_eq!(code(&output), Some(2));
     assert!(
-        stderr(&output)
-            .contains("Script name 'run' conflicts with the built-in 'run' command"),
+        stderr(&output).contains("Script name 'run' conflicts with the built-in 'run' command"),
         "stderr: {}",
         stderr(&output)
     );
@@ -545,7 +543,10 @@ fn script_value_must_be_a_string() {
 #[test]
 fn dot_x_file_wins_over_same_name_script() {
     let proj = Proj::new("file-wins");
-    proj.write("x.toml", "[scripts]\nmain = \"echo script-wins > win.txt\"\n");
+    proj.write(
+        "x.toml",
+        "[scripts]\nmain = \"echo script-wins > win.txt\"\n",
+    );
     proj.write("main.x", "function main() { print(\"file wins\"); }\n");
     let output = proj.run(&["main.x"]);
     assert_eq!(code(&output), Some(0), "stderr: {}", stderr(&output));
@@ -590,8 +591,7 @@ fn unreadable_source_reports_permission_denied() {
         let proj = Proj::new("entry-unreadable");
         proj.write("x.toml", "");
         let path = proj.write("secret.x", "function main() {}\n");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
-            .expect("chmod 000");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
         // Root can read anything; skip rather than assert a false error.
         if std::fs::File::open(&path).is_ok() {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))

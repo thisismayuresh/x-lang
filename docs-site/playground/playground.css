@@ -132,6 +132,53 @@ body.playground-body .topbar {
     flex: 0 0 auto;
 }
 
+.pane-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    flex: 0 0 auto;
+}
+
+.pane-fullscreen-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    font: inherit;
+    font-size: 15px;
+    line-height: 1;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    cursor: pointer;
+}
+
+.pane-fullscreen-btn:hover,
+.pane-fullscreen-btn:focus-visible,
+.pane-fullscreen-btn[aria-pressed="true"] {
+    color: var(--text);
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    outline: none;
+}
+
+/* Maximise one pane inside the workspace; the topbar stays visible. */
+body.playground-fullscreen-editor .playground-main,
+body.playground-fullscreen-output .playground-main {
+    grid-template-columns: minmax(0, 1fr) !important;
+}
+
+body.playground-fullscreen-editor .pane-output,
+body.playground-fullscreen-editor .splitter,
+body.playground-fullscreen-output .pane-editor,
+body.playground-fullscreen-output .splitter {
+    display: none;
+}
+
 @media (max-width: 960px) {
     body.playground-body .topbar-nav {
         height: auto;
@@ -269,6 +316,11 @@ body.playground-body .topbar {
     cursor: not-allowed;
 }
 
+.file-bar .pane-fullscreen-btn {
+    margin-left: auto;
+    align-self: center;
+}
+
 /* ---- Horizontal splitter (editor | output) ---- */
 .splitter {
     width: 8px;
@@ -329,6 +381,7 @@ body.splitter-dragging .splitter {
 .playground-pane {
     min-width: 0;
     min-height: 0;
+    height: 100%;
     display: flex;
     flex-direction: column;
     border-right: none;
@@ -350,8 +403,7 @@ body.splitter-dragging .splitter {
     background: #c0392b;
 }
 
-.output-body,
-.errors-body {
+.output-body {
     margin: 0;
     padding: 12px 14px;
     font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
@@ -362,10 +414,13 @@ body.splitter-dragging .splitter {
     word-break: break-word;
 }
 
-/* The output pane reads as a console: normal output on the green-tinted
-   surface, program errors on their own red-tinted block, fatal
-   infrastructure errors in the stronger bar below the pane. */
+/* The output pane reads as a console: normal output and program
+   diagnostics share the green-tinted terminal surface, while fatal
+   infrastructure errors use the stronger bar below the pane. */
 .pane-output .pane-body {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
     background: var(--output-bg);
 }
 
@@ -373,14 +428,41 @@ body.splitter-dragging .splitter {
     color: var(--code-text);
 }
 
-.errors-body {
-    color: var(--error-text);
-    border-top: 1px solid var(--error-border);
-    background: var(--error-bg);
+.output-terminal {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 0;
+    overflow: hidden;
 }
 
-.output-body:empty,
-.errors-body:empty {
+.output-terminal .xterm {
+    box-sizing: border-box;
+    width: 100%;
+    height: 100%;
+    padding: 10px 12px;
+}
+
+.output-terminal .xterm-viewport,
+.output-terminal .xterm-screen,
+.output-terminal .xterm-screen canvas {
+    background-color: transparent !important;
+}
+
+.output-terminal .xterm-viewport {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+}
+
+.output-terminal .xterm-viewport::-webkit-scrollbar {
+    width: 8px;
+}
+
+.output-terminal .xterm-viewport::-webkit-scrollbar-thumb {
+    background: var(--border);
+    border-radius: 4px;
+}
+
+.output-body:empty {
     display: none;
 }
 
@@ -390,7 +472,7 @@ body.splitter-dragging .splitter {
 }
 
 /* Fatal strip: infrastructure failures only (WASM boot, worker crash).
-   Heavier than the #errors block — solid accent edge, stronger tint —
+   Heavier than program diagnostics — solid accent edge, stronger tint —
    so it never reads like an ordinary program diagnostic. */
 .playground-fatal {
     flex: 0 0 auto;
@@ -417,6 +499,93 @@ body.splitter-dragging .splitter {
 }
 
 /* ---- Config dialog (x.playground.toml modal) ---- */
+
+/* ---- Help dialog (keyboard shortcuts) ---- */
+
+.help-btn {
+    padding: 2px 9px;
+    font: inherit;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    cursor: pointer;
+}
+
+.help-btn:hover,
+.help-btn:focus-visible {
+    color: var(--text);
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    outline: none;
+}
+
+.config-dialog.help-dialog {
+    width: min(520px, 100%);
+}
+
+.help-intro {
+    margin: 0 0 12px;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--muted);
+}
+
+.help-shortcuts {
+    display: grid;
+    gap: 0;
+    margin: 0;
+}
+
+.help-shortcut {
+    display: grid;
+    grid-template-columns: 170px minmax(0, 1fr);
+    gap: 12px;
+    align-items: baseline;
+    padding: 8px 0;
+    border-top: 1px solid var(--border);
+}
+
+.help-shortcut dt,
+.help-shortcut dd {
+    margin: 0;
+}
+
+.help-shortcut dt {
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.help-shortcut dd {
+    color: var(--muted);
+    font-size: 12.5px;
+    line-height: 1.5;
+}
+
+.help-shortcut kbd {
+    display: inline-block;
+    padding: 1px 5px;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+        "Liberation Mono", monospace;
+    font-size: 11px;
+    color: var(--code-text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-bottom-width: 2px;
+    border-radius: 4px;
+}
+
+@media (max-width: 520px) {
+    .help-shortcut {
+        grid-template-columns: 1fr;
+        gap: 2px;
+    }
+}
 
 .config-backdrop {
     position: fixed;
@@ -658,74 +827,4 @@ body.splitter-dragging .splitter {
 
 #config-toggle[data-strict="true"] {
     color: var(--text);
-}
-
-/* ---- Diagnostic palette (CLI ANSI colours) ----
-   Structural colours mirror `render_block` in src/main.rs: bold red
-   label/caret, bold blue `-->`/`|` gutter, bold cyan line number, red
-   caret message, cyan `= note:` and green `= help:`. Ratios checked
-   >= 4.5:1 against --error-bg in both themes. */
-
-.errors-body {
-    --diag-red: #b3261e;
-    --diag-red-plain: #a32c24;
-    --diag-blue: #1355b3;
-    --diag-cyan: #0d6a72;
-    --diag-green: #1a7020;
-}
-
-[data-theme="dark"] .errors-body {
-    --diag-red: #ff8f8f;
-    --diag-red-plain: #f08080;
-    --diag-blue: #8ab8ff;
-    --diag-cyan: #7adbe0;
-    --diag-green: #8fd98f;
-}
-
-.diag-label {
-    color: var(--diag-red);
-    font-weight: 700;
-}
-
-.diag-marker {
-    color: var(--diag-blue);
-    font-weight: 700;
-}
-
-.diag-lineno {
-    color: var(--diag-cyan);
-    font-weight: 700;
-}
-
-.diag-caret {
-    color: var(--diag-red);
-    font-weight: 700;
-}
-
-.diag-msg {
-    color: var(--diag-red-plain);
-}
-
-.diag-note-label {
-    color: var(--diag-cyan);
-    font-weight: 700;
-}
-
-.diag-note {
-    color: var(--diag-cyan);
-}
-
-.diag-help-label {
-    color: var(--diag-green);
-    font-weight: 700;
-}
-
-.diag-help {
-    color: var(--diag-green);
-}
-
-/* Plain #errors writes (worker failure, timeout, format failure). */
-.diag-plain {
-    color: var(--diag-red);
-    font-weight: 700;
 }

@@ -257,7 +257,9 @@ fn parse_strict(source: &str) -> Result<x_lang::ast::Program, x_lang::parser::Pa
 fn top_level_return_is_rejected() {
     let error = parse_strict("return 1;").expect_err("top-level return should fail");
     assert!(
-        error.message.contains("'return' is only valid inside a function"),
+        error
+            .message
+            .contains("'return' is only valid inside a function"),
         "{}",
         error.message
     );
@@ -265,10 +267,11 @@ fn top_level_return_is_rejected() {
 
 #[test]
 fn return_inside_top_level_loop_is_rejected() {
-    let error =
-        parse_strict("while (true) { return 1; }").expect_err("loop return should fail");
+    let error = parse_strict("while (true) { return 1; }").expect_err("loop return should fail");
     assert!(
-        error.message.contains("'return' is only valid inside a function"),
+        error
+            .message
+            .contains("'return' is only valid inside a function"),
         "{}",
         error.message
     );
@@ -282,8 +285,9 @@ fn return_inside_function_is_accepted() {
 
 #[test]
 fn return_inside_nested_function_is_accepted() {
-    let program = parse_strict("function outer() { function inner() { return 1; } return inner(); }")
-        .expect("should parse");
+    let program =
+        parse_strict("function outer() { function inner() { return 1; } return inner(); }")
+            .expect("should parse");
     assert_eq!(program.declarations.len(), 1);
 }
 

@@ -15,11 +15,7 @@ fn run(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -152,7 +148,6 @@ function main() {
 // so `take(null)` for `string s` succeeds instead of raising
 // "Argument 1 of 'take' has type 'null', expected 'string'".
 #[test]
-#[ignore = "rust bug: no runtime argument type checks"]
 fn non_nullable_parameter_rejects_null_at_runtime() {
     err(
         "

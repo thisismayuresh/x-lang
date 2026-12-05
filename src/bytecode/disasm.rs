@@ -174,6 +174,7 @@ pub fn format_op(op: &Op, function: &FunctionProto) -> String {
 
 fn format_constant(constant: &Constant) -> String {
     match constant {
+        Constant::Null => "null".to_string(),
         Constant::Int(value) => value.to_string(),
         Constant::Float(value) => format!("{value:?}"),
         Constant::Str(value) => format!("{value:?}"),

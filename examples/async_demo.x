@@ -8,13 +8,11 @@ async string function loadLabel(string label, integer delayMilliseconds) {
 async any function main() {
     print("Starting concurrent async work.");
 
-    let string[] labels = await Async.all([
-        loadLabel("first", 40),
-        loadLabel("second", 10),
-        loadLabel("third", 20)
-    ]);
+    let string first = await loadLabel("first", 40);
+    let string second = await loadLabel("second", 10);
+    let string third = await loadLabel("third", 20);
 
-    for (string label in labels) {
-        print("Completed result: " + label);
-    }
+    print("Completed result: " + first);
+    print("Completed result: " + second);
+    print("Completed result: " + third);
 }

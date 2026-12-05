@@ -1,6 +1,7 @@
 //! Compiled program structure: constant pools, function prototypes, class
 //! prototypes, and exception handler tables.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::op::{Fallback, Op};
@@ -17,6 +18,7 @@ pub enum Visibility {
 /// A compile-time constant (the VM turns these into runtime values).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Constant {
+    Null,
     Int(i64),
     Float(f64),
     Str(String),
@@ -202,7 +204,21 @@ pub struct ClassProto {
     pub parent_name: Option<String>,
     pub methods: Vec<MethodProto>,
     pub fields: Vec<FieldProto>,
+    /// Classes declared inside this class body, built when the class is.
+    pub nested: Vec<NestedClassProto>,
+    /// `implements A, B` interface names (raw text, generics included).
+    pub implemented_types: Vec<String>,
+    /// `<T, U>` type parameter names; runtime validation treats them as
+    /// wildcards (the static checker enforces their use).
+    pub generic_parameters: Vec<String>,
     pub is_final: bool,
+}
+
+/// A nested class: its source name and the proto that builds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NestedClassProto {
+    pub name: String,
+    pub proto: u32,
 }
 
 /// A compiled function: code plus the metadata the VM and disassembler
@@ -215,6 +231,16 @@ pub struct FunctionProto {
     pub arity: u8,
     /// Parameter names, for error messages and default-argument support.
     pub params: Vec<String>,
+    /// Parameter type annotations, aligned with `params`; `None` means
+    /// unannotated. Used for runtime overload scoring and validation.
+    pub param_types: Vec<Option<String>>,
+    /// `<T, U>` type parameter names; runtime validation treats them as
+    /// wildcards.
+    pub generic_parameters: Vec<String>,
+    /// Local-slot type annotations, indexed by slot.
+    pub slot_types: Vec<Option<String>>,
+    /// Module-scope variable annotations, by name.
+    pub global_types: HashMap<String, String>,
     pub code: Vec<Op>,
     /// Source line for each entry of `code`.
     pub lines: Vec<u32>,
@@ -251,6 +277,9 @@ pub struct FunctionProto {
     /// Arrow functions capture `this` from the defining scope instead of
     /// receiving it as a hidden parameter.
     pub is_arrow: bool,
+    /// Whether this function was declared `async`; its `return` wraps the
+    /// result in a pending promise.
+    pub is_async: bool,
     /// Whether this is a class method / constructor.
     /// The VM fills the hidden `this`, `super`, and `__x_current_class__`
     /// slots when invoking one.
@@ -327,6 +356,10 @@ impl FunctionProto {
             name: name.into(),
             arity: 0,
             params: Vec::new(),
+            param_types: Vec::new(),
+            generic_parameters: Vec::new(),
+            slot_types: Vec::new(),
+            global_types: HashMap::new(),
             code: Vec::new(),
             lines: Vec::new(),
             columns: Vec::new(),
@@ -342,6 +375,7 @@ impl FunctionProto {
             handlers: Vec::new(),
             max_slots: 0,
             is_arrow: false,
+            is_async: false,
             is_method: false,
             this_slot: None,
             super_slot: None,
@@ -384,7 +418,11 @@ impl FunctionProto {
         let Some(file) = file else {
             return u32::MAX;
         };
-        if let Some(index) = self.file_table.iter().position(|entry| entry.as_ref() == file) {
+        if let Some(index) = self
+            .file_table
+            .iter()
+            .position(|entry| entry.as_ref() == file)
+        {
             return table_index(index, "file");
         }
         self.file_table.push(Rc::from(file));
@@ -398,7 +436,9 @@ impl FunctionProto {
         if id == u32::MAX {
             None
         } else {
-            self.file_table.get(id as usize).map(|file| file.as_ref())
+            self.file_table
+                .get(id as usize)
+                .map(std::convert::AsRef::as_ref)
         }
     }
 
@@ -418,6 +458,22 @@ impl FunctionProto {
         }
         self.constants.push(constant);
         table_index(self.constants.len() - 1, "constant")
+    }
+
+    /// Record the declared type of local slot `slot`.
+    pub fn set_slot_type(&mut self, slot: u16, type_name: Option<&str>) {
+        let index = slot as usize;
+        if self.slot_types.len() <= index {
+            self.slot_types.resize(index + 1, None);
+        }
+        self.slot_types[index] = type_name.map(str::to_string);
+    }
+
+    /// The declared type of local slot `slot`, if any.
+    pub fn slot_type(&self, slot: u16) -> Option<&str> {
+        self.slot_types
+            .get(slot as usize)
+            .and_then(Option::as_deref)
     }
 
     /// Record `name` as the label of local slot `slot`.

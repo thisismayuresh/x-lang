@@ -6,8 +6,9 @@
     <title>X playground</title>
     <link rel="icon" href="data:,">
     <meta name="description" content="Try the X programming language in your browser. Multi-file Monaco editor with format, live output. The compiler and VM run as WebAssembly (Rust).">
-    <link rel="stylesheet" href="styles.css?v=20261204c">
-    <link rel="stylesheet" href="playground/playground.css?v=20261204c">
+    <link rel="stylesheet" href="styles.css?v=20261205e">
+    <link rel="stylesheet" href="playground/xterm/xterm.css?v=20261205e">
+    <link rel="stylesheet" href="playground/playground.css?v=20261205e">
     <script>
         (function () {
             try {
@@ -54,8 +55,15 @@
     <section class="playground-pane pane-editor" aria-label="Editor">
         <div class="file-bar" id="file-bar" role="tablist" aria-label="Project files"></div>
         <div class="pane-head">
-            <span>Editor — <span id="active-file-name">main.x</span></span>
-            <span class="run-hint">Ctrl+Enter run · Ctrl+S format · Ctrl+Space hints</span>
+            <span id="active-file-name">main.x</span>
+            <div class="pane-head-actions">
+                <button class="help-btn" id="help-toggle" type="button"
+                        aria-haspopup="dialog" aria-controls="help-modal"
+                        title="Show keyboard shortcuts">? Shortcuts</button>
+                <button class="pane-fullscreen-btn" id="editor-fullscreen" type="button"
+                        aria-pressed="false" aria-label="Full screen editor"
+                        title="Full screen editor"><span aria-hidden="true">⛶</span></button>
+            </div>
         </div>
         <div class="pane-body editor-wrap" id="editor" aria-label="Code editor"></div>
     </section>
@@ -66,10 +74,15 @@
     <section class="playground-pane pane-output" aria-label="Output">
         <div class="pane-head">
             <span>Output</span>
+            <div class="pane-head-actions">
+                <button class="pane-fullscreen-btn" id="output-fullscreen" type="button"
+                        aria-pressed="false" aria-label="Full screen output"
+                        title="Full screen output"><span aria-hidden="true">⛶</span></button>
+            </div>
         </div>
         <div class="pane-body">
-            <pre class="output-body" id="output" aria-live="polite"></pre>
-            <pre class="errors-body" id="errors" aria-live="polite"></pre>
+            <div class="output-body output-terminal" id="output" role="log"
+                 aria-live="polite" aria-label="Program output and errors"></div>
         </div>
         <div class="playground-fatal" id="fatal-bar" role="alert" hidden></div>
     </section>
@@ -89,6 +102,45 @@
     </div>
 </div>
 
+<div class="config-backdrop" id="help-modal" hidden>
+    <div class="config-dialog help-dialog" id="help-dialog" role="dialog"
+         aria-modal="true" aria-labelledby="help-modal-title" tabindex="-1">
+        <div class="config-panel-head">
+            <span class="config-panel-title" id="help-modal-title">Help &amp; keyboard shortcuts</span>
+            <button class="config-panel-close" id="help-close" type="button"
+                    aria-label="Close help dialog">×</button>
+        </div>
+        <p class="help-intro">The playground runs the Rust X interpreter in your
+            browser. Run the active file, format it, or ask for completions
+            without leaving the editor.</p>
+        <dl class="help-shortcuts">
+            <div class="help-shortcut">
+                <dt><kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>Enter</kbd></dt>
+                <dd>Run the program.</dd>
+            </div>
+            <div class="help-shortcut">
+                <dt><kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>S</kbd></dt>
+                <dd>Format the active file.</dd>
+            </div>
+            <div class="help-shortcut">
+                <dt><kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>Space</kbd></dt>
+                <dd>Show completions for the current position.</dd>
+            </div>
+            <div class="help-shortcut">
+                <dt><kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + click</dt>
+                <dd>Go to a function, type, or variable definition (also <kbd>F12</kbd>).</dd>
+            </div>
+            <div class="help-shortcut">
+                <dt><kbd>Esc</kbd></dt>
+                <dd>Close this dialog or the Config dialog.</dd>
+            </div>
+        </dl>
+        <p class="config-hint">Use <strong>Config</strong> to edit the full
+            <code>x.playground.toml</code> document, and drag the splitter
+            between the editor and output to resize the panes.</p>
+    </div>
+</div>
+
 <div class="config-backdrop" id="config-modal" hidden>
     <div class="config-dialog" role="dialog" aria-modal="true" aria-labelledby="config-modal-title">
         <div class="config-panel-head">
@@ -100,8 +152,8 @@
             <label class="config-label" for="config-preset">Preset</label>
             <select id="config-preset" aria-label="Load a preconfigured x.playground.toml">
                 <option value="">Choose a preset…</option>
-                <option value="default">Default — strict_typing = false</option>
                 <option value="strict">Strict typing — strict_typing = true</option>
+                <option value="default">Default — strict_typing = false</option>
                 <option value="gates">All feature gates off</option>
             </select>
             <span class="config-hint">A preset replaces the text below — Cancel restores your saved config.</span>
@@ -125,8 +177,10 @@ strict_typing = false"></textarea>
     </div>
 </div>
 
-<script src="playground/completions.js?v=20261204c"></script>
-<script src="playground/examples.js?v=20261204c"></script>
+<script src="playground/xterm/xterm.js?v=20261205e"></script>
+<script src="playground/xterm/addon-fit.js?v=20261205e"></script>
+<script src="playground/completions.js?v=20261205e"></script>
+<script src="playground/examples.js?v=20261205e"></script>
 <script src="playground/monaco/vs/loader.js"></script>
 <script>
     window.MonacoEnvironment = {
@@ -135,6 +189,6 @@ strict_typing = false"></textarea>
         }
     };
 </script>
-<script src="playground/playground.js?v=20261204c"></script>
+<script src="playground/playground.js?v=20261205e"></script>
 </body>
 </html>

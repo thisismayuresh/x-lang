@@ -97,10 +97,7 @@ fn too_many_files_are_rejected() {
         .collect();
     let result = run_files(&files, None);
     assert!(!result.ok);
-    assert_eq!(
-        result.errors[0].message,
-        "At most 5 files are allowed"
-    );
+    assert_eq!(result.errors[0].message, "At most 5 files are allowed");
 }
 
 #[test]
@@ -372,4 +369,22 @@ fn optional_chain_errors_underline_the_base_expression() {
         "{}",
         error.message
     );
+}
+
+#[test]
+fn check_files_reports_parse_errors_without_running() {
+    let files = single("print(\"not executed\");\nlet x = ;");
+    let result = api::check_files(&files, Some("main.x"));
+    assert!(!result.ok);
+    assert!(result.output.is_empty(), "output: {:?}", result.output);
+    assert_eq!(result.errors[0].kind, "parse");
+}
+
+#[test]
+fn check_files_accepts_valid_source_without_output() {
+    let files = single("print(\"not executed\");");
+    let result = api::check_files(&files, Some("main.x"));
+    assert!(result.ok, "errors: {:?}", result.errors);
+    assert_eq!(result.output, [] as [String; 0]);
+    assert!(result.errors.is_empty());
 }

@@ -90,6 +90,12 @@ pub enum Op {
     /// consumed). Errors when the slot already holds a declaration
     /// (`let` twice in the same scope).
     InitLocal(u16),
+    /// Validate the top of the stack against the annotation stored at
+    /// `constants[i]` without consuming it (`slot` only names the binding
+    /// in diagnostics). Emitted immediately before a typed
+    /// [`Op::InitLocal`] so the check travels with the declaration rather
+    /// than the (reusable) slot.
+    CheckType(u32, u16),
     /// Merge the top-of-stack function into the binding named `names[i]`
     /// (same-name overload group): creates the group when the global is
     /// unbound, appends when it already holds a group, and errors when it
@@ -249,6 +255,9 @@ pub enum Op {
     /// Return the top of the stack (or `null` when the stack top is the
     /// implicit `Return` with no value — the compiler pushes `Null` first).
     Return,
+    /// Resolve an async result: a promise is marked awaited and replaced
+    /// by its value; any other value passes through unchanged.
+    Await,
 
     // ── classes ──────────────────────────────────────────────────────────
     /// Push the class described by class proto `index`. `extends` operands
@@ -365,6 +374,7 @@ impl Op {
             Self::SetGlobal(_) => "SET_GLOBAL",
             Self::DefineGlobal(_, _) => "DEFINE_GLOBAL",
             Self::InitLocal(_) => "INIT_LOCAL",
+            Self::CheckType(_, _) => "CHECK_TYPE",
             Self::MergeOverload(_) => "MERGE_OVERLOAD",
             Self::MergeOverloadLocal(_) => "MERGE_OVERLOAD_LOCAL",
             Self::MergeMemberOverload(_) => "MERGE_MEMBER_OVERLOAD",
@@ -423,6 +433,7 @@ impl Op {
             Self::AssertFunction(_) => "ASSERT_FUNCTION",
             Self::AssertClass(_) => "ASSERT_CLASS",
             Self::Return => "RETURN",
+            Self::Await => "AWAIT",
             Self::Class(_) => "CLASS",
             Self::Construct(_, _) => "CONSTRUCT",
             Self::ConstructSpread(_) => "CONSTRUCT_SPREAD",

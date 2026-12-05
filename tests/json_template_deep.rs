@@ -28,7 +28,7 @@
 //! 1. `parse_garbage_exact_messages_match_reference` — the port's
 //!    `JSON.parse` diagnostics are its own wording (`expected string
 //!    key`, `trailing characters`, …) where the reference quotes
-//!    CPython's `json` module (`Expecting property name enclosed in
+//!    `CPython`'s `json` module (`Expecting property name enclosed in
 //!    double quotes: line 1 column 2 (char 1)`, …). Call-site
 //!    line/column agree in both; only the message text differs.
 //! 2. `stringify_detects_cycles_at_call_site` — the reference raises
@@ -67,11 +67,7 @@ fn run(source: &str) -> api::RunResult {
 /// Run `source` and assert it succeeds with exactly `expected` stdout lines.
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -393,7 +389,7 @@ function main() {
 #[test]
 fn stringify_null_and_undefined_fields() {
     ok(
-        r#"
+        r"
 import System.utils.JSON
 function main() {
     print(JSON.toJSON({n: null}));
@@ -403,7 +399,7 @@ function main() {
     print(JSON.toJSON({fn: null, n: 1}));
     print(JSON.toJSON(undefined));
 }
-"#,
+",
         &[
             r#"{"n":null}"#,
             "[null,null]",
@@ -507,7 +503,7 @@ function main() {
 "#,
         &[
             "raw {{}} and {x} in string",
-            r#"$ {x} and \$9"#,
+            r"$ {x} and \$9",
             "escaped-brace {lit}}",
             "end}",
         ],
@@ -560,7 +556,7 @@ function main() {
             "if (x) { y() }",
             r#"fn main() { println!("{}"); } // {not code}"#,
             "template $inner { } ${ outer",
-            r#"[{code}, ${interp}, {{lit}}]"#,
+            r"[{code}, ${interp}, {{lit}}]",
         ],
     );
 }
@@ -584,7 +580,7 @@ function main() {
         &[
             "{ } and ${ and ` and {",
             "tmpl ${ } and ${ and ` and { end",
-            r#"[{, ${, {{, }]"#,
+            r"[{, ${, {{, }]",
             "count $4",
         ],
     );
@@ -602,10 +598,7 @@ function main() {
     print(t);
 }
 "#,
-        &[
-            "text with { } and ${",
-            "keep $text with { } and ${ intact",
-        ],
+        &["text with { } and ${", "keep $text with { } and ${ intact"],
     );
 }
 
@@ -614,11 +607,11 @@ fn template_escaped_dollar_still_interpolates() {
     // Probed: `\$` renders as `\$` but does NOT stop the following
     // `{…}` from being treated as an interpolation.
     err_at(
-        r#"
+        r"
 function main() {
     print(`esc \${notcode} end`);
 }
-"#,
+",
         "Name 'notcode' is not defined",
         2,
         19,
@@ -763,17 +756,16 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: toJSON does not detect circular structures (recurses until its depth cut-off and prints garbage)"]
 fn stringify_detects_cycles_at_call_site() {
     err_at(
-        r#"
+        r"
 import System.utils.JSON
 function main() {
     let cyc = {};
     cyc.self = cyc;
     print(JSON.toJSON(cyc));
 }
-"#,
+",
         "Converting circular structure to JSON",
         5,
         11,
@@ -781,7 +773,6 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: toJSON keeps function values instead of omitting them (object fields and array slots)"]
 fn stringify_omits_functions_like_reference() {
     ok(
         r#"
@@ -797,7 +788,6 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: toJSON indent=2 output has broken indentation (scalar array items lose their pad)"]
 fn stringify_pretty_indent_matches_reference() {
     ok(
         r#"

@@ -32,11 +32,12 @@ build.
 
 | Piece | Role |
 | --- | --- |
-| **`xrs.wasm`** | The `x-lang` crate (lexer → parser → compiler → VM) compiled to **WebAssembly** with `cargo build --release --target wasm32-unknown-unknown --lib`. Checked in at `docs-site/xrs.wasm`; exports the C-ABI (`xrs_alloc`, `xrs_execute`, `xrs_format`, …) that the worker calls. |
+| **`xrs.wasm`** | The `x-lang` crate (lexer → parser → compiler → VM) compiled to **WebAssembly** with `cargo build --release --target wasm32-unknown-unknown --lib`. Checked in at `docs-site/xrs.wasm`; exports the C-ABI (`xrs_alloc`, `xrs_execute`, `xrs_check`, `xrs_format`, …) that the worker calls. |
 | **ES-module Web Worker** | `docs-site/playground/worker.js` fetches and instantiates `xrs.wasm` off the main thread so an infinite loop can be terminated without freezing the tab. It is spawned as a **module** worker (`{ type: "module" }`). |
-| **Monaco editor** | Microsoft’s VS Code editor core, **vendored** under `docs-site/playground/monaco/` (no CDN). Light/dark (`vs` / `vs-dark`), X Monarch highlighting, auto-close brackets/quotes, completions. |
-| **Completions** | **Ctrl+Space** (or as you type): keywords, types, builtins, snippets **plus names declared across all open playground files** (variables, parameters, functions, classes/interfaces/enums, imports). After `.` the member list is picked from the receiver’s inferred type: catalog members (`let s = "hi"` → string methods, `let xs = [1]` → list methods), **user-declared enum members and class/interface fields** (`Gender.`, `IParticipantValue.` — including types imported from another file), and **object-literal keys** for `object`-inferred variables. Inside an object-destructuring pattern (`let { | } = person`, `({ | } = person)`) the right-hand object/class field names are suggested (already-used keys are omitted), and typing at least `im` pins `import` above `implements`. Inside `import` the path completes: other open file names first after `import ` (sort order `0…`), then `System` and the static `System.…` paths (`System.io`, `System.utils.Math`, `System.concurrent.Lock`, … — `System.io.FileSystem` is omitted because the wasm build compiles it out), then that file’s exported declarations plus `*` last (`~~~`) after `import util.`, and exported-namespace members after `import util.Ns.`. Outside imports, `Ns.` offers a namespace’s declared members — including through a dotted `import util.Ns` binding, an `as` alias (`Shapes as S` → `S.`), and nested `A.B.` chains — and `System.` chains walk the member catalog at any depth (`System.io.Console.` → `print`, `input`; `System.process.` → `exit`, `args`, `Environment`). Known catalog names without a local declaration (`Console.`, `Math.`, `Stack.`) resolve straight to their member lists. Plain and type-position suggestions (after `: `, `extends`, `implements`, bare `let x = `, parameter annotations) scan **every open file**, so a type, function, import, or variable declared in another tab appears here too. Static catalog: `playground/completions.js`; declared-name/member scan and `importCompletions` in `playground.js`. |
-| **`x_lang::api`** | Thin Rust API (`run_files`, `format_source`, JSON encoding) in `src/api.rs`, exposed to the worker through the C-ABI in `src/wasm_api.rs`. By default it runs with the crate’s interpreter defaults; the playground’s **Config** panel edits a full `x.playground.toml` document as text, and the worker hands that string to `xrs_set_config` before every execute, so the browser parses and validates configuration with the same loader as the CLI (`config::config_from_str`) — including `strict_typing` enforcement via `run_files_with_config` → `src/strict_typing.rs` and the conservative static type pass in `src/type_checker.rs`. |
+| **Monaco editor** | Microsoft’s VS Code editor core, **vendored** under `docs-site/playground/monaco/` (no CDN). Light/dark (`vs` / `vs-dark`), X Monarch highlighting, colourised matching bracket pairs, auto-close brackets/quotes, completions. Template `{expression}` interpolations are tokenized as real X expressions, including nested braces/templates and `{{`/`}}` literal-brace escapes. |
+| **Xterm.js terminal** | `@xterm/xterm` **6.0.0** + `@xterm/addon-fit` **0.11.0**, **vendored** under `docs-site/playground/xterm/` (no CDN). The output pane is an interactive terminal: program output and ANSI-coloured rustc-style diagnostics share it with an `x>` command prompt, command history, a blinking cursor, and dim inline completion (Tab accepts commands/files/history or lists ambiguous matches). Theme follows the docs light/dark palette and refits on pane resizes. |
+| **Completions** | **Ctrl+Space** (or as you type): keywords, types, builtins, snippets **plus names declared across all open playground files** (variables, parameters, functions, classes/interfaces/enums, imports). After `.` the member list is picked from the receiver’s inferred type: catalog members (`let s = "hi"` → string methods, `let xs = [1]` → list methods), **user-declared enum members and class/interface fields** (`Gender.`, `IParticipantValue.` — including types imported from another file), and **object-literal keys** for `object`-inferred variables. Inside an object-destructuring pattern (`let { | } = person`, `({ | } = person)`) the right-hand object/class field names are suggested (already-used keys are omitted), and typing at least `im` pins `import` above `implements`. Inside `import` the path completes: other open file names first after `import ` (sort order `0…`), then `System` and the static `System.…` paths (`System.io`, `System.utils.Math`, `System.concurrent.Lock`, … — `System.io.FileSystem` is omitted because the wasm build compiles it out), then that file’s exported declarations plus `*` last (`~~~`) after `import util.`, and exported-namespace members after `import util.Ns.`. Outside imports, `Ns.` offers a namespace’s declared members — including through a dotted `import util.Ns` binding, an `as` alias (`Shapes as S` → `S.`), and nested `A.B.` chains — and `System.` chains walk the member catalog at any depth (`System.io.Console.` → `print`, `input`; `System.process.` → `exit`, `args`, `Environment`). Known catalog names without a local declaration (`Console.`, `Math.`, `Stack.`) resolve straight to their member lists — including while typing a partial member (`Math.Inf` → `Math.Infinity`). Typing `Math` offers the module and accepting it auto-inserts `import System.utils.Math` when missing. Plain and type-position suggestions (after `: `, `extends`, `implements`, bare `let x = `, parameter annotations) scan **every open file**, so a type, function, import, or variable declared in another tab appears here too. Object/interface literals are shape-aware: a `UserDetails` return offers `name`/`gender`/`age`, `gender: ` offers `Gender.MALE`/`Gender.FEMALE`, and inside an interface body user-declared types sort first. Map literals (`object<string, UserDetails>`) suggest value fields inside each entry and at the top level instead of treating top-level keys as fields; one-argument `Object<UserDetails>` completes the single-object shape. The type checker explains two-argument maps and reports missing interface fields. String member completion covers the full runtime catalog, and a variable initialised from a function call uses that function’s declared return type (including after `await`). Static catalog: `playground/completions.js`; declared-name/member scan, shape resolution, and `importCompletions` in `playground.js`. |
+| **`x_lang::api`** | Thin Rust API (`run_files`, `check_files`, `format_source`, JSON encoding) in `src/api.rs`, exposed to the worker through the C-ABI in `src/wasm_api.rs` (`xrs_execute`, `xrs_check`, `xrs_format`). By default it runs with the crate’s interpreter defaults; the playground’s **Config** panel edits a full `x.playground.toml` document as text, and the worker hands that string to `xrs_set_config` before every execute/check, so the browser parses and validates configuration with the same loader as the CLI (`config::config_from_str`) — including `strict_typing` enforcement via `run_files_with_config` → `src/strict_typing.rs` and the conservative static type pass in `src/type_checker.rs`. |
 
 ### How interpreter changes reach WASM
 
@@ -51,21 +52,59 @@ cp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm
 The worker fetches `xrs.wasm` with `cache: "no-store"`, so a reload after
 a rebuild always runs the new interpreter.
 
+### Terminal commands
+
+The output pane is also a small CLI. Click it to focus the terminal, then
+type an `x` command and press Enter; Up/Down recall history, Tab completes
+commands/files/history, and Ctrl+C interrupts a running worker. The prompt
+starts as `x>` and every command leaves a fresh prompt when it finishes.
+
+| Command | Behaviour |
+| --- | --- |
+| `x help`, `x --help` | Print the command reference. |
+| `x --version`, `x -V` | Print `xrs 0.2.0` (from `X_VERSION` in `playground.js`). |
+| `x <file.x>`, `x run [file.x]` | Run an open file through the worker; defaults to `main.x`. |
+| `x check [file.x]` | Lex and parse only through the new `xrs_check` C-ABI export and report syntax diagnostics. |
+| `x format [file.x]` | Format an open file with `xrs_format`; the editor buffer updates and the terminal reports `Formatted <file>`. |
+| `x test [file.x]` | Browser mapping: runs the named file (or the active file). The CLI’s `x test` is a `[scripts]` shell command, which the WASM sandbox cannot spawn. |
+| `x repl` | Starts a multiline browser REPL; incomplete blocks continue with `...`, declarations accumulate and rerun in one `repl.x` session, and `.exit` / `exit` / Ctrl+D (or Ctrl+Z) leaves. |
+| `x watch [file.x]`, `x watch off` | Re-run the named/active file after a 500 ms debounce whenever the editor changes; `off` stops. |
+| `x clear` | Clear the terminal and print a fresh prompt. |
+
+While typing, the best command/file/history completion appears dim after the
+cursor; **Tab** accepts it, or lists every match when several share no longer
+prefix. Unknown commands print `command not found`. Commands resolve names
+against the open playground files (case-insensitive, `.x` added when omitted), so
+`x main.x` is the same implicit run as `x run main.x`. UI **Run** and
+**Format** keep working and also leave the terminal at a prompt.
+
 ### Multi-file projects, format, layout
 
-- Up to **5 files** under the `playground/` virtual folder (entry is
-  `main.x`). The entry file runs in full; the other files contribute
+- Up to **5 files** under the `playground/` virtual folder. The entry is the
+  file named `main.x` when present, otherwise the first file; any file name
+  works. The entry file runs in full; the other files contribute
   their declarations (and top-level `let`s) to the same program so
   cross-file references resolve. `import` linking is not implemented in
   this VM yet, so a helper file's own top-level statements do **not**
   run. Each file is a separate Monaco **model**.
-- **Format** (or **Ctrl+S**) runs the Rust formatter
+- **Format** (or **Ctrl+S**, or `x format [file]`) runs the Rust formatter
   (`x_lang::formatter`, a port of the reference token-stream printer) and
   replaces the buffer with the canonical form: two-space indentation, 80-column
   Prettier-style object expansion, match-arm patterns never broken, comments
   and string contents preserved verbatim, and idempotent. If the file has a
   lex or parse error, the buffer is left unchanged and the error is shown in
-  the output pane.
+  the output pane. `x check [file]` performs the CLI’s lex/parse-only pass.
+- The **? Shortcuts** button in the editor header opens a **Help** modal
+  listing **Ctrl/Cmd+Enter** (run), **Ctrl/Cmd+S** (format),
+  **Ctrl/Cmd+Space** (completions), **Ctrl/Cmd+click** or **F12** (go to
+  definition), and **Esc** (close). It closes with the × button, Esc, or a
+  backdrop click, and returns focus to the button.
+- **Ctrl/Cmd+click** or **F12** jumps to a function, type, variable, or
+  parameter definition, including definitions in another open file.
+- **Fullscreen buttons** at the far right of the editor file bar and the
+  Output header maximise that pane. The choice is stored in
+  `localStorage` under `x-playground-fullscreen`; clicking again (or Esc)
+  restores the split view.
 - Drag the vertical splitter between the editor and the output pane.
 - Every launch starts clean on the **Hello, world** example — the playground
   no longer restores a previous session from `localStorage`. **Reset** at any
@@ -85,7 +124,7 @@ a rebuild always runs the new interpreter.
   on`), so the next run’s setting is visible without opening the dialog.
   The worker passes the saved text to `xrs_set_config` on every run, and
   the Rust side parses/validates it with the CLI’s loader. A malformed
-  document is refused and reported as an error block pointing at
+  document is refused and reported in the output terminal pointing at
   `x.toml:line:col`; `strict_typing = true` runs the same enforcement
   pass as the CLI (`src/strict_typing.rs`) and reports missing return
   types, parameter types and variable types with the reference’s exact
@@ -102,26 +141,31 @@ a rebuild always runs the new interpreter.
 - Windows narrower than 820px get a dismissible **wider-window** notice;
   the layout still stacks and remains usable after “Continue anyway”.
 - The strip under the output pane is reserved for **fatal errors** (WASM
-  boot failure, worker crash). Ordinary program errors stay in the
-  `#errors` box above it, rendered like the CLI’s rustc-style blocks:
-  `-->` location, the offending source line, a `^^^` caret, and any
-  `= note:` / `= help:` follow-ups the checker produced — **coloured the
-  way the CLI colours a TTY**: bold red `error` label and caret run,
-  bold blue `-->`/`|` gutter, bold cyan line number, red trailing
-  message, cyan `= note:` and green `= help:` (all contrast-checked
-  ≥ 4.5:1 on the red block in both themes). The three
-  surfaces are colour-coded in both themes: plain program output on the
-  neutral green-tinted console background, `#errors` on its own
-  red-tinted block, and the fatal bar as a heavier red strip with a
-  solid accent edge and a bold `Fatal —` prefix so it never reads like
-  an ordinary diagnostic.
+  boot failure, worker crash). Ordinary program errors are written into
+  the **Xterm.js terminal** after the program output, rendered like the
+  CLI’s rustc-style blocks: `-->` location, the offending source line, a
+  `^^^` caret, and any `= note:` / `= help:` follow-ups the checker
+  produced — **coloured the way the CLI colours a TTY**: bold red
+  `error` label and caret run, bold blue `-->`/`|` gutter, bold cyan
+  line number, red trailing message, cyan `= note:` and green
+  `= help:` (all contrast-checked ≥ 4.5:1 against the terminal
+  background in both themes). Plain output and diagnostics share the
+  same terminal surface on the neutral green-tinted console background;
+  the fatal bar stays a heavier red strip with a solid accent edge and a
+  bold `Fatal —` prefix so it never reads like an ordinary diagnostic.
+  The terminal is cleared on every run and supports scrollback,
+  selection and copy; diagnostic text is part of the terminal stream, so
+  it can be selected and copied with the rest of the output.
 
-Network, OS threads, and the **host filesystem** are not available inside
-the WebAssembly sandbox: `System.io.Network` and thread demos will not run
-in the browser, and `System.io.FileSystem` is compiled out of `xrs.wasm`
-entirely (the `filesystem` feature is off, matching the reference
-playground). A program that imports it fails at bind time with the usual
-`has no member 'FileSystem'` diagnostic. Use the CLI for file I/O.
+Network, true OS threads, and the **host filesystem** are not available
+inside the WebAssembly sandbox: `System.io.Network` will not run in the
+browser, and `System.io.FileSystem` is compiled out of `xrs.wasm` entirely
+(the `filesystem` feature is off, matching the reference playground). A
+program that imports it fails at bind time with the usual `has no member
+'FileSystem'` diagnostic. `Thread.start`/`Lock` and the `Async` helpers do run in
+the browser, but the VM executes them eagerly on one thread — they are
+observable concurrency APIs, not parallel OS workers. Use the CLI for file
+I/O and real host processes.
 
 ### Serving the playground locally
 
@@ -178,10 +222,10 @@ an `./x` launcher at the repository root rebuilds it when `src/` changes
 and forwards its arguments (`./x main.x a b`, `./x check main.x`,
 `./x format main.x`, `./x version`, `./x help`). Bare `x` works once the
 repo is on your `PATH`. The command reference below is the full intended
-CLI surface; `lint`, `build`, `compile`, and `--watch`
-are **not yet implemented** in the Rust binary — the `x.toml`
-configuration surface is: discovery, `--config <path>`, `--no-config`,
-and `[scripts]`. The former Python package
+CLI surface; `lint`, `build`, and `compile` are **not yet implemented**
+in the Rust binary. `--watch` works for `run`, `check`, and `format`, and
+`x repl` is interactive. The `x.toml` configuration surface is discovery,
+`--config <path>`, `--no-config`, and `[scripts]`. The former Python package
 (`pyproject.toml`, `xlang/`) has been removed — there is nothing to
 `pip install`.
 
@@ -201,6 +245,7 @@ x --config path/to/x.toml --feature async=off check path/to/main.x
 x run --profile development path/to/main.x -- --verbose "value with spaces"
 x start
 x start -- extra script arguments
+x repl
 x version
 x help
 ```
@@ -208,6 +253,10 @@ x help
 - `run` executes an X source file and supplies remaining command-line values
   through the `string[] args` parameter to `main`.
 - Running `x file.x` is shorthand for `x run file.x`.
+- The entry file may have any name; `main.x` is only the CLI/playground
+  default. A zero- or one-argument `main` is auto-invoked when present;
+  top-level statements run without one, and other function names are not
+  auto-invoked.
 - `check` lexes and parses the entry file and its imports.
 - `lint` runs the `undeclared-variables` rule over the same loaded program:
   a name that resolves to no local, parameter, declaration, import, builtin,
@@ -246,10 +295,18 @@ x help
 - `-w`/`--watch` (also spelled `-watch`) runs the command once and re-runs it
   whenever the entry file, one of its imported files, or `x.toml` changes;
   press Ctrl+C to stop. Errors keep the watcher alive, so saving a fix
-  triggers the next run. Watch mode works with `run`, `check`, `build`,
-  `compile`, and `format` and must appear before the source file. Combined
+  triggers the next run. In the Rust binary watch mode works with `run`,
+  `check`, and `format`, and must appear before the source file. Combined
   with `format` (`x --watch format file.x`), the file is automatically
   reformatted every time you save it while typing.
+- `x repl` starts an interactive session. Declarations keep their state
+  between entries, a trailing expression prints its value, and an entry
+  continues onto the next line while brackets are open. `.help`, `.exit`,
+  `.suggest <prefix>`, `exit(code)`/`quit(code)`, and Ctrl-D work; on a
+  terminal, Tab completes names and Up/Down recall history. Each entry is
+  parsed and type-checked together with the earlier entries, using the same
+  `[features]` gates as `run` (pass `--no-config` or feature flags before
+  `repl` to change them).
 - Commands listed in the `[scripts]` table of `x.toml` run with `x <name>`,
   similar to `pnpm start` and package.json scripts.
 - The process exit code is taken from an integer returned by `main`; a `void`
@@ -513,7 +570,7 @@ function main() {
 | `boolean`               | `true`                    | `true` / `false`                                                     |
 | `var`                   | `let var x = 5`           | accepts any value                                                    |
 | `any`                   | `let any x = 5`           | opt out of checking                                                  |
-| `object<K, V>`          | `object<string, integer>` | dictionary annotation, keys and values checked at runtime            |
+| `object<K, V>`          | `object<string, integer>` | dictionary annotation; keys/values checked statically and at runtime |
 | `Function` / `function` | `Function f`              | a function value (callbacks)                                         |
 | `null` / `undefined`    | `null`                    | two distinct "absent" values, printed as `null` and `undefined`      |
 
@@ -1320,7 +1377,9 @@ v y
 ```
 
 `range(start, end, step)` is an end-exclusive range you can iterate — it
-prints as `range(0, 5)` because it is a lazy sequence, not an array:
+prints as `range(0, 5)` because it is a lazy sequence, not an array. It is
+finite-only: bounds and step must be integers, so `range(1, Math.Infinity)`
+is rejected instead of creating an unbounded sequence:
 
 ```x range.x
 function main() {
@@ -2942,20 +3001,17 @@ comes *after* the return type — exactly like a TypeScript method signature:
 ```x
 import System.concurrent.Async
 
-async function loadName(string name, integer delayMilliseconds) {
+async string function loadName(string name, integer delayMilliseconds) {
     await Async.delay(delayMilliseconds);
     return name;
 }
 
-async function main() {
-    let string[] names = await Async.all([
-        loadName("Ada", 30),
-        loadName("Grace", 10)
-    ]);
+async any function main() {
+    let string ada = await loadName("Ada", 30);
+    let string grace = await loadName("Grace", 10);
 
-    for (string name in names) {
-        print(name);
-    }
+    print(ada);
+    print(grace);
 }
 ```
 
@@ -2964,9 +3020,24 @@ Ada
 Grace
 ```
 
-**Promise types.** Every `async` function's call type is a `Promise<T>`,
-where `T` is the declared return type. The annotation may say `Promise<T>`
-explicitly or just `T` — the two are the same:
+**Promise values.** Every `async` function returns a `Promise<T>` value. A
+promise displays as `<Pending>` until `await` consumes it; the same binding
+then displays as `<Awaited>`. `typeOf` reports `"Promise"`.
+
+```x
+async integer function compute(integer n) { return n * 2; }
+
+async any function main() {
+    let p = compute(21);
+    print(typeOf(p));   // Promise
+    print(p);           // <Pending>
+    print(await p);     // 42
+    print(p);           // <Awaited>
+}
+```
+
+The annotation may say `Promise<T>` explicitly or just `T` — the two are the
+same:
 
 ```x
 async function loadName(string name) { return "Ada"; }   // call type Promise<string>
@@ -2988,8 +3059,8 @@ async function plainName() { return "Grace"; }  // call type is Promise<string>
   function is a normal function that *returns* a promise value (the result of
   calling an async function), exactly as in TypeScript; returning a plain
   value is a type error.
-- `await` on a promise call unwraps `T`; awaiting a plain (non-promise)
-  value yields the value itself, as in JavaScript.
+- `await` unwraps a `Promise` and marks it awaited; awaiting a plain
+  (non-promise) value yields the value itself, as in JavaScript.
 - Returning a promise from an `async` function body is awaited implicitly,
   so promise results flatten one level (JavaScript semantics).
 - `typeOf(promiseCall)` is `"Promise"`.
@@ -3002,30 +3073,40 @@ async function plainName() { return "Grace"; }  // call type is Promise<string>
   raises a runtime error suggesting `await` (or assigning the promise),
   because the work would otherwise be silently dropped.
 
-`Async.all` starts the provided awaitable operations concurrently and returns
-their results in input order. `await` is valid only inside an `async`
-function. The built-in `sleep(milliseconds)` returns an asynchronous
-operation that waits for the specified non-negative number of milliseconds
-(inf/NaN durations are rejected). Its API is:
+`Async.all` accepts one array and returns a pending `Promise` that resolves
+to the results in input order. `Async.race` resolves to the first result,
+`Async.any` to the first fulfilled result (identical in this eager VM), and
+`Async.allSettled` to `{status, value}` objects. Since async bodies run
+eagerly, these settle already-started work; they do not add parallelism.
+`await` is valid only inside an `async` function. The built-in
+`sleep(milliseconds)` waits for the specified non-negative number of
+milliseconds (inf/NaN durations are rejected). Its API is:
 
-| Method  | Signature                      | Behavior                                                                                              |
-| ------- | ------------------------------ | ----------------------------------------------------------------------------------------------------- |
-| `delay` | `delay(milliseconds, result?)` | Accepts a non-negative integer/float duration; resolves to the optional result, or `null`.            |
-| `all`   | `all(operations)`              | Accepts one array of values/awaitables; waits for every awaitable and returns results in input order. |
-| `sleep` | `sleep(milliseconds)`          | Waits asynchronously for the specified non-negative integer/float duration.                           |
+| Method | Signature | Behavior |
+| --- | --- | --- |
+| `delay` | `delay(milliseconds, result?)` | Sleeps, then returns a pending `Promise` for the optional result, or `null`. |
+| `all` | `all(operations)` | Returns a pending `Promise` resolving to every result in input order. |
+| `race` | `race(operations)` | Returns a pending `Promise` resolving to the first result. |
+| `allSettled` | `allSettled(operations)` | Returns a pending `Promise` of `{status, value}` objects. |
+| `any` | `any(operations)` | Returns a pending `Promise` resolving to the first fulfilled result. |
+| `sleep` | `sleep(milliseconds)` | Waits for the specified non-negative finite integer/float duration. |
 
-An `async main` is awaited by the interpreter. Async function bodies execute on
-Python worker threads because the current language interpreter evaluates
-statements synchronously; each `await` suspends that body while the awaited
-operation runs. This provides overlapping I/O-style work for awaitable
-operations. The *type-level* model is TypeScript's `Promise<T>`, but
-scheduling is not a microtask queue: CPU-heavy X code is not made faster by
+An `async main` runs eagerly; its result is a `Promise`. `await` unwraps a
+promise value and passes plain values through, but it does **not** suspend the
+current function: the async body has already run before `await` returns. This
+is eager promise compatibility, not a full event-loop/microtask scheduler.
+`Async.delay` sleeps the current thread. The *type-level* model is TypeScript's `Promise<T>`, but
+there is no microtask queue and CPU-heavy X code is not made faster by
 `async`.
 
-### OS threads
+### Worker threads
 
-Use `System.concurrent.Thread` to start an X function on a real operating
-system thread:
+The Rust VM is single-threaded: `Thread.start` runs the function immediately
+and stores its result or failure for `join`; `async` functions likewise run
+eagerly and `await` unwraps their `Promise` value. This preserves the
+program-visible worker
+API without OS-level parallelism. Use `System.concurrent.Thread` to start an
+X function on a worker handle:
 
 ```x
 import System.concurrent.Thread
@@ -3044,19 +3125,20 @@ function main() {
 42
 ```
 
-- `Thread.start(function, arguments?)` starts the function immediately. The
+- `Thread.start(function, arguments?)` runs the function immediately. The
   optional second argument is an array; when omitted, the function receives no
   arguments.
-- `worker.join()` waits until completion and returns the function result.
-  `worker.join(timeoutSeconds)` waits at most that long and returns `null` if
-  the worker is still running.
-- `worker.isAlive()` reports whether the worker is currently running.
-- A worker failure is reported when `join` is called after it has completed.
+- `worker.join()` returns the stored function result.
+  `worker.join(timeoutSeconds)` validates the timeout and returns the same
+  result because the worker has already completed.
+- `worker.isAlive()` is always `false` after `start` in this single-threaded
+  implementation.
+- A worker failure is reported when `join` is called.
 
 ### Locks
 
-`System.concurrent.Lock` is a re-entrant mutual-exclusion lock for
-coordinating shared mutable state between OS threads:
+`System.concurrent.Lock` is a re-entrant lock handle for coordinating
+logical workers (which currently run one at a time):
 
 ```x
 import System.concurrent.Thread
@@ -3092,10 +3174,10 @@ false
 
 | Method | Signature | Behavior |
 | --- | --- | --- |
-| `lock` | `lock()` | Blocks until the lock is acquired. Re-entrant: the same thread may lock repeatedly and must unlock the same number of times. |
-| `tryLock` | `tryLock()` / `tryLock(milliseconds)` | Non-blocking. With no argument, returns `true` if the lock was acquired immediately. With a non-negative finite timeout in milliseconds, waits at most that long and returns `false` if it expires. |
-| `unlock` | `unlock()` | Releases one acquisition. Unlocking from a thread that does not hold the lock raises a friendly error (not a Python traceback). |
-| `isLocked` | `isLocked()` | `true` while any thread holds the lock. |
+| `lock` | `lock()` | Acquires the lock and increments the holder count. Re-entrant: each successful lock needs one matching unlock. |
+| `tryLock` | `tryLock()` / `tryLock(milliseconds)` | Validates the optional non-negative finite timeout, acquires the lock, and returns `true`. There is no contention in the single-threaded VM, so it always succeeds. |
+| `unlock` | `unlock()` | Releases one acquisition. Unlocking when the holder count is zero raises a friendly error (not a host traceback). |
+| `isLocked` | `isLocked()` | `true` while the holder count is greater than zero. |
 
 - Creating a lock needs no import beyond the qualified path —
   `System.concurrent.Lock()` works anywhere (import `System.concurrent.Lock`
@@ -3104,11 +3186,10 @@ false
 - Durations are validated: `tryLock(inf)`/`tryLock(NaN)` report
   `Lock.tryLock duration must be a finite number of milliseconds`.
 
-X threads share the same interpreter and object values. `Lock` protects the
-sections you annotate with it; collections are still not thread-safe
-internally, so guard every read-modify-write of shared state. Prefer
-returning results and collecting them through `join` where a lock is not
-needed.
+Worker handles share the same interpreter and object values. Because workers
+currently run one at a time, `Lock` mainly preserves the reference API and its
+balanced `unlock` checks; it does not add protection for future parallel
+execution. Collections have no separate thread-safe wrappers.
 
 ## Runtime types and typed objects
 
@@ -3300,13 +3381,14 @@ System/
 │   ├── FileSystem                 # file operations, plus every *Async twin
 │   │   ├── exists, isFile, isDirectory
 │   │   ├── readText, writeText, appendText
+│   │   ├── size, readBytes, writeBytes, appendBytes
 │   │   ├── createDirectory, listDirectory
 │   │   ├── deleteFile, deleteDirectory
 │   │   └── existsAsync, readTextAsync, writeTextAsync, ...
 │   └── Network/
 │       └── http                   # fetch(url, options) — see HTTP client
 ├── concurrent/
-│   ├── Async                      # Async.all for concurrent results
+│   ├── Async                      # async combinators and delay helpers
 │   └── Thread                     # Thread.start and Thread.join
 ├── Throwable/                     # the exception hierarchy, node for node
 │   ├── Error/                     #   DatabaseError
@@ -3323,7 +3405,9 @@ System/
     │   ├── TreeMap, TreeSet, LinkedHashMap, LRUCache
     │   └── ThreadSafeMap, ThreadSafeSet
     ├── Math                       # abs, sqrt, pow, sin, cos, log, max, ...
-    └── JSON                       # toJSON(value, indent?), parse(text)
+    ├── JSON                       # toJSON(value, indent?), parse(text)
+    └── Crypto                     # host only: randomBytes, sha256,
+                                   #   hmacSha256, pbkdf2, streamXor
 ```
 
 Top-level globals that need no namespace and no import: `print`, `range`,
@@ -3379,6 +3463,10 @@ Text operations use UTF-8. **CLI only:** the browser playground compiles
 | `readText`        | `string readText(string path)`                 | Reads a UTF-8 text file; reports missing, unreadable, or invalid UTF-8 files.             |
 | `writeText`       | `void writeText(string path, string content)`  | Creates or replaces a UTF-8 text file. Its parent directory must already exist.           |
 | `appendText`      | `void appendText(string path, string content)` | Appends UTF-8 text, creating the file if needed. Its parent directory must already exist. |
+| `size`            | `integer size(string path)`                    | Returns the file size in bytes.                                                           |
+| `readBytes`       | `integer[] readBytes(string path, integer offset, integer length)` | Reads up to `length` raw bytes at `offset`; each element is `0..255`. Capped at 64 MiB per call. |
+| `writeBytes`      | `void writeBytes(string path, integer[] bytes)` | Creates or replaces a file with raw bytes (or a string's UTF-8 bytes).                    |
+| `appendBytes`     | `void appendBytes(string path, integer[] bytes)` | Appends raw bytes, creating the file if needed.                                          |
 | `createDirectory` | `void createDirectory(string path)`            | Creates a directory and missing parent directories; succeeds if it already exists.        |
 | `listDirectory`   | `string[] listDirectory(string path)`          | Returns immediate entry names in sorted order.                                            |
 | `deleteFile`      | `void deleteFile(string path)`                 | Deletes one file; it does not recursively delete directories.                             |
@@ -3427,6 +3515,36 @@ async function main() {
 ```output
 First line.
 ```
+
+`readText` and `writeText` are for UTF-8 text. For arbitrary binary data — or
+to stream a file that is too large to fit in memory — use `size`, `readBytes`,
+and `writeBytes`/`appendBytes`. Byte values are ordinary integers, so a chunk
+round-trips through `readBytes` and `writeBytes` without becoming text:
+
+```x
+import System.io.FileSystem
+
+function main() {
+    let string path = "build/chunk.bin";
+    FileSystem.createDirectory("build");
+    FileSystem.writeBytes(path, [0, 159, 146, 150]);
+    FileSystem.appendBytes(path, [255, 0]);
+    print(FileSystem.size(path));               // 6
+    print(FileSystem.readBytes(path, 1, 3));    // [159, 146, 150]
+    FileSystem.deleteFile(path);
+}
+```
+
+```output
+6
+[159, 146, 150]
+```
+
+The built-in `System.utils.Crypto` namespace provides the host-only building
+blocks used by the file-vault example: `randomBytes`, `sha256`, `hmacSha256`,
+`pbkdf2`, `streamXor` (HMAC-SHA-256 counter-mode keystream), and
+`aes256CtrXor`/`aes256EncryptBlock` (AES-256). Like `FileSystem`, it is
+compiled out of the browser playground.
 
 File-system errors are reported as X runtime errors with the attempted
 operation and path. File access is **not sandboxed**: X programs run with the
@@ -4448,12 +4566,13 @@ declarations stay private to their file at runtime — the type checker's
 per-file visibility and the runtime scope now agree. Programs built by hand
 (the REPL) keep the single flat scope.
 
-The synchronous evaluator is the common execution engine. Async X functions
-produce Python awaitables; the runtime uses `asyncio` for delays and
-`Async.all`, and dispatches their synchronous statement execution through
-Python's worker-thread executor. `Thread.start` instead creates a dedicated
-`threading.Thread` handle. Both concurrency APIs are prototype runtime
-facilities, not a static concurrency or memory-safety model.
+The Rust VM is single-threaded. Async functions compile like ordinary
+functions and run eagerly, `await` unwraps their `Promise` value (marking it
+awaited), `Async.delay` sleeps the current thread, and `Thread.start` runs the
+worker eagerly and stores its outcome for `join`.
+`Lock` tracks holders so `isLocked` and unbalanced `unlock` still behave like
+the reference. This is observable compatibility, not a parallelism or
+memory-safety model.
 
 ## Tests
 
@@ -4467,6 +4586,10 @@ golden-parses every program under `examples/`. One command runs everything:
 ```sh
 cargo test --release
 ```
+
+The release suite currently contains **3,473 tests** (3,414 passing,
+59 ignored), including generated expression matrices for numbers, strings,
+arrays, nullish/object behaviour, and Math/type operations.
 
 ### Continuous integration
 
@@ -4508,6 +4631,27 @@ The demo creates `build/filesystem-demo/notes.txt`, writes and appends text,
 reads and lists it, then removes the file and its now-empty directory. The
 `build/` directory is ignored by Git.
 
+### Password-protected file vault
+
+```sh
+x run examples/file_vault/file_vault.x split archive.tar --pieces 8
+x run examples/file_vault/file_vault.x info archive.tar.xvault.json
+x run examples/file_vault/file_vault.x merge archive.tar.xvault.json
+```
+
+[`examples/file_vault/`](../examples/file_vault/) splits a file or folder into N
+encrypted pieces plus an authenticated JSON manifest, then verifies and merges
+them back with the same password. It streams through bounded
+`readBytes`/`appendBytes` chunks, so multi-gigabyte inputs do not have to fit in
+memory, and it encrypts pieces with `System.concurrent.Thread` workers (bounded
+by `--workers`). The manifest records the PBKDF2-HMAC-SHA-256 salt/iterations,
+the AES-256-CTR nonce, the original name/kind/size, folder entries and empty
+directories, per-piece lengths and HMAC tags, and a manifest MAC. A wrong
+password, a missing piece, or a modified byte fails the merge and removes the
+partial plaintext. See
+[`examples/file_vault/README.md`](../examples/file_vault/README.md) for the
+format, the worker model, and security notes.
+
 ### HTTP fetch demo
 
 ```sh
@@ -4525,12 +4669,20 @@ unavailable the same program reports the `HttpException` and still runs its
 x run examples/oop_demo.x
 x run examples/rest_spread_demo.x
 x run examples/async_demo.x
+x run examples/async_eager_demo.x
+x run examples/async_batch_pipeline.x
 x run examples/thread_demo.x
+x run examples/lock_demo.x
+x run examples/thread_race_pipeline.x
 ```
 
 These examples demonstrate `new`, overloaded constructor dispatch, explicit
-`super` calls, rest/spread parameters and values, concurrent `Async.all`, and
-OS thread creation and joining.
+`super` calls, rest/spread parameters and values, eager async/await and
+combinators, serialized `Thread.start` worker handles, and the re-entrant
+`System.concurrent.Lock` guard. The two long pipeline examples deliberately
+include unsynchronized shared-counter paths that would race in a truly
+parallel runtime; the VM is single-threaded, so workers and async bodies run
+eagerly and the output is deterministic until real parallelism lands.
 
 The multi-file [payment project](./examples/payment_project/) exercises the
 whole object model in one runnable program: an `interface` (`Gateway`), an
@@ -4770,10 +4922,11 @@ Implemented and currently demonstrated features:
       enum.
 - [x] A compact `Object` helper namespace: `keys`, `values`, `entries`, `assign`,
       and `hasOwn`.
-- [x] `async` functions returning TypeScript-style `Promise<T>` call types,
-      `await` (with implicit promise flattening on `return`), concurrent
-      `Async.all`, OS threads through `Thread.start` and `join`, and re-entrant
-      `System.concurrent.Lock` mutexes (`lock`/`tryLock`/`unlock`/`isLocked`).
+- [x] `async` functions and `await` (`Promise` values with `<Pending>`/`<Awaited>`
+      display), `Async.delay`/`all`/`race`/`allSettled`/`any`, `for await (...)`,
+      serialized `Thread.start`
+      worker handles (`join`/`isAlive`), and re-entrant `System.concurrent.Lock`
+      handles (`lock`/`tryLock`/`unlock`/`isLocked`).
 - [x] Program arguments through `args`, plus the `print`, `range`, and `Exception`
       built-ins, and the `typeOf` runtime type helper.
 - [x] Project-relative named imports, grouped imports, wildcard imports,
@@ -4787,12 +4940,19 @@ Implemented and currently demonstrated features:
 The interpreter executes code dynamically. `x run` applies the ported
 pre-execution checks first: the conservative static type pass in
 `src/type_checker.rs` rejects definite annotation/initializer, return,
-assignment, and call-argument mismatches, while `strict_typing` requires
-explicit annotations. The reference's full checker (generics, interface
-conformance, definite assignment, overloads) is not ported yet, so
-`x check` remains a lex/parse check and `x run` can still accept type
-errors the reference would reject. Runtime failures still stop execution
-at the point of failure.
+assignment, and call-argument mismatches, and checks object literals
+against `object<K, V>` maps and interface shapes (one-argument `Object<T>`
+is the single-object shape `T`), while `strict_typing` requires explicit
+annotations.
+When that static pass is skipped (the bare library API, or a checker
+gap), the VM validates declaration and argument annotations at runtime
+(`check_runtime_type` in `src/vm.rs`), including typed-array element
+checks and static-field assignments; disabling `type_checker` disables
+both passes.
+The reference's full checker (generic classes, definite assignment,
+overloads) is not ported yet, so `x check` remains a lex/parse check and
+`x run` can still accept type errors the reference would reject. Runtime
+failures still stop execution at the point of failure.
 
 ### Diagnostics
 
@@ -4945,9 +5105,10 @@ remaining implementation goals and documented constraints:
       `[key: number]: IParticipant` member reports `Expected a name`; declare
       the map as an alias over the builtin instead:
       `type Participants = object<integer, IParticipant>`
-- [ ] Atomics, thread-safe collection wrappers, and task cancellation —
-      `System.concurrent.Lock` and `Promise<T>` async exist; there are no
-      lock-free primitives or `AbortController`-style cancellation yet
+- [ ] True parallel threads, atomics, thread-safe collection wrappers, and
+      task cancellation — `Thread.start`, `Lock`, and `Promise<T>` async
+      exist, but workers run serially and there are no lock-free primitives or
+      `AbortController`-style cancellation yet
 - [ ] A broader standard library beyond the built-ins documented here
 
 ### Collections (see full list in [Collections Implementation Status](#collections-implementation-status))
@@ -5023,19 +5184,26 @@ be relied upon.
 ## Editor support (VS Code)
 
 A bundled extension in [`vscode-xlang/`](./vscode-xlang/) provides syntax
-highlighting, diagnostics, completions, hover, go-to-definition and Find All
-References for `.x` files. It is installed as `xlang.xlang@0.1.5` and
+highlighting, diagnostics, completions (including auto-import edits), hover,
+go-to-definition, Find All References, and import quick fixes for `.x` files. It is installed as `xlang.xlang@0.1.7` and
 activates automatically when you open any `.x` file — no manual step, and
 nothing to re-do after a reboot. Reload the VS Code window after upgrading so
-the bundled `xlsp` binary is restarted.
+the bundled `xlsp` binary is restarted. For the full architecture — the
+historical Python/pygls server, the current Rust `xlsp` request pipeline,
+feature parity, and the migration map — see
+[VS Code extension architecture](?page=about/vscode-extension.md).
 
 Editor diagnostics come from the Rust `xlsp` server (`src/lsp/`): lexer and
 parser errors always show, compiler errors show on a clean parse, and the
-`strict_typing` walk runs when both `xlang.enableTypeChecking` and
-`xlang.strictTyping` are on. The conservative `src/type_checker.rs` pass is
-currently wired into `xrs run`/the playground, not the LSP. The server loads
-the document through the module loader, so classes and interfaces brought in
-through `import` are visible to completion and diagnostics.
+conservative `src/type_checker.rs` pass runs when
+`xlang.enableTypeChecking` is on, and `strict_typing` runs when
+`xlang.strictTyping` is also on. Settings are explicit editor overrides on top
+of the nearest `x.toml`; a removed VS Code setting clears its override.
+Completion offers
+exported names from sibling modules, and accepting one (or a quick fix that
+adds an import) can insert the `import` statement automatically. Diagnostics
+remain single-file; only definition and member completion follow direct
+imports.
 
 Go-to-definition (Ctrl+Click / F12) resolves functions, methods,
 constructors, parameters, fields, variables and enum members inside the
@@ -5046,6 +5214,6 @@ clicked name in the current document.
 
 See **[`vscode-xlang/README.md`](./vscode-xlang/README.md)** for the full
 report: architecture, every defect that was fixed, what was installed where,
-how to rebuild it, and the current limitations (go-to-definition resolves
-direct imports but does no scope analysis; Find All References is
+how to rebuild it, and the current limitations (definition/member completion
+follow one direct import but do no scope analysis; Find All References is
 single-file and word-based).

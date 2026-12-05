@@ -11,7 +11,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::ast::{self, Decl, DeclKind, StmtKind};
+use crate::ast::{
+    self, ClassDecl, Decl, DeclKind, Expr, ExprKind, FunctionDecl, ImportDecl, ImportTarget,
+    Pattern, Stmt, StmtKind, VarDecl,
+};
 use crate::compiler;
 use crate::config;
 use crate::diagnostics::{Diagnostic, Span};
@@ -124,15 +127,43 @@ pub fn run_files_with_config(
     stdin: bool,
     config: Option<&config::Config>,
 ) -> RunResult {
-    run_files_limited_stream_config(
-        files,
-        entry,
-        args,
-        stdin,
-        MAX_FILES,
-        None,
-        config,
-    )
+    run_files_limited_stream_config(files, entry, args, stdin, MAX_FILES, None, config)
+}
+
+/// Lex and parse a small project without executing it.
+///
+/// This is the browser playground's `x check`: it reports every recoverable
+/// lexer/parser error but never compiles or runs the program. Feature gates
+/// from `config` are enforced exactly as they are during a run.
+#[must_use]
+pub fn check_files(files: &[FilePair], entry: Option<&str>) -> RunResult {
+    check_files_with_config(files, entry, None)
+}
+
+/// Like [`check_files`], with project configuration for `[features]` gates.
+#[must_use]
+pub fn check_files_with_config(
+    files: &[FilePair],
+    entry: Option<&str>,
+    config: Option<&config::Config>,
+) -> RunResult {
+    let mut result = RunResult::default();
+    let Some(ordered) = prepare_files(files, entry, MAX_FILES, &mut result.errors) else {
+        return result;
+    };
+    let features: BTreeMap<String, bool> = config
+        .map(|config| config.features.iter().cloned().collect())
+        .unwrap_or_default();
+    for (name, content) in &ordered {
+        match parse_file(name, content, &features) {
+            ParseOutcome::Failed(errors) | ParseOutcome::Recovered(errors) => {
+                result.errors.extend(errors);
+            }
+            ParseOutcome::Collected(_) => {}
+        }
+    }
+    result.ok = result.errors.is_empty();
+    result
 }
 
 /// Like [`run_files_with`], but with an explicit file-count ceiling.
@@ -240,6 +271,14 @@ pub fn run_files_limited_stream_config(
     // Files never named by an import still contribute afterwards (the
     // playground stages files explicitly).
     let mut visited: Vec<bool> = vec![false; parsed.len()];
+    let mut selections: Vec<Option<HashSet<String>>> = vec![None; parsed.len()];
+    collect_import_selections(
+        0,
+        &parsed,
+        &index,
+        &mut selections,
+        &mut vec![false; parsed.len()],
+    );
     let mut synthesized: HashSet<(String, String)> = HashSet::new();
     let mut declarations = Vec::new();
     splice_declarations(
@@ -247,6 +286,7 @@ pub fn run_files_limited_stream_config(
         &parsed,
         &index,
         &mut visited,
+        &selections,
         &mut declarations,
         true,
         true,
@@ -258,6 +298,7 @@ pub fn run_files_limited_stream_config(
             &parsed,
             &index,
             &mut visited,
+            &selections,
             &mut declarations,
             false,
             false,
@@ -265,12 +306,18 @@ pub fn run_files_limited_stream_config(
         );
     }
 
+    // `[imports].default`: prepend the configured stdlib aliases, exactly
+    // like a top-level `import System.x` line. Skip an alias the program
+    // already imports.
+    if let Some(config) = config {
+        inject_default_imports(&mut declarations, &config.default_imports);
+    }
+
     // Bind every statement-free `import` (System.* rebinds, local no-ops)
     // before any top-level code runs. Imports carrying an inline call keep
     // their position — the call is executable and must run where written.
-    declarations.sort_by_key(|declaration| match &declaration.kind {
-        DeclKind::Import(import) if import.statement.is_none() => false,
-        _ => true,
+    declarations.sort_by_key(|declaration| {
+        !matches!(&declaration.kind, DeclKind::Import(import) if import.statement.is_none())
     });
 
     // `[features] strict_typing` — the reference's pre-execution type
@@ -312,6 +359,9 @@ pub fn run_files_limited_stream_config(
         let mut machine = Vm::new(&mut host);
         machine.install_builtins();
         machine.set_source_name(&entry_name);
+        if config.is_some_and(|config| !config.enabled("type_checker")) {
+            machine.set_runtime_type_checks(false);
+        }
         match machine.run(&bytecode) {
             Err(unwind) => {
                 // `System.process.exit(code)` surfaces as a typed SystemExit
@@ -534,6 +584,443 @@ fn is_stdlib_module(module_path: &str) -> bool {
     module_path == "System" || module_path.starts_with("System.")
 }
 
+/// Pre-pass over the import graph: which top-level exports each file must
+/// contribute. A plain/wildcard import selects everything (`None`); a
+/// member import selects just that name (namespace chains select the first
+/// hop). Unions accumulate when one file is imported several ways.
+fn collect_import_selections(
+    position: usize,
+    parsed: &[(String, Vec<Decl>)],
+    index: &HashMap<String, usize>,
+    selections: &mut [Option<HashSet<String>>],
+    visiting: &mut [bool],
+) {
+    if visiting[position] {
+        return;
+    }
+    visiting[position] = true;
+    for declaration in &parsed[position].1 {
+        let DeclKind::Import(import) = &declaration.kind else {
+            continue;
+        };
+        for target in &import.targets {
+            if is_stdlib_module(&target.path) {
+                continue;
+            }
+            let Some((target_position, cut)) =
+                resolve_import_prefix(&target.path, import.wildcard, index)
+            else {
+                continue;
+            };
+            let parts: Vec<&str> = target
+                .path
+                .split('.')
+                .filter(|part| !part.is_empty())
+                .collect();
+            let remaining = &parts[cut..];
+            let requested = if import.wildcard || remaining.is_empty() {
+                None
+            } else {
+                Some(remaining[0].to_string())
+            };
+            match (&mut selections[target_position], requested.as_ref()) {
+                (_, None) => selections[target_position] = None,
+                (Some(names), Some(name)) => {
+                    names.insert(name.clone());
+                }
+                (slot @ None, Some(name)) => {
+                    let mut names = HashSet::new();
+                    names.insert(name.clone());
+                    *slot = Some(names);
+                }
+            }
+            collect_import_selections(target_position, parsed, index, selections, visiting);
+        }
+    }
+}
+
+/// Closure of `seeds` over one module's declarations: a selected export
+/// plus every module-local declaration it references (private helpers,
+/// types, nested constants), so a member import never leaks unrelated
+/// exports or unexported siblings.
+fn collect_selected_declarations(
+    declarations: &[Decl],
+    seeds: &HashSet<String>,
+    included: &mut HashSet<String>,
+) {
+    let by_name: HashMap<&str, &Decl> = declarations
+        .iter()
+        .filter_map(|declaration| decl_name(declaration).map(|name| (name, declaration)))
+        .collect();
+    let mut queue: Vec<String> = seeds.iter().cloned().collect();
+    while let Some(name) = queue.pop() {
+        if !included.insert(name.clone()) {
+            continue;
+        }
+        let Some(declaration) = by_name.get(name.as_str()) else {
+            continue;
+        };
+        let mut references = HashSet::new();
+        collect_decl_references(declaration, &mut references);
+        for reference in references {
+            if by_name.contains_key(reference.as_str()) && !included.contains(&reference) {
+                queue.push(reference);
+            }
+        }
+    }
+}
+
+fn collect_type_references(text: &str, out: &mut HashSet<String>) {
+    for word in text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')) {
+        if !word.is_empty() && !word.starts_with(|ch: char| ch.is_ascii_digit()) {
+            out.insert(word.to_string());
+        }
+    }
+}
+
+fn collect_decl_references(declaration: &Decl, out: &mut HashSet<String>) {
+    match &declaration.kind {
+        DeclKind::Function(function) => collect_function_references(function, out),
+        DeclKind::Class(class) => collect_class_references(class, out),
+        DeclKind::Enum(item) => {
+            for member in &item.members {
+                if let Some(value) = &member.value {
+                    collect_expr_references(value, out);
+                }
+            }
+        }
+        DeclKind::TypeAlias(alias) => collect_type_references(&alias.type_name, out),
+        DeclKind::Namespace(namespace) => {
+            for declaration in &namespace.declarations {
+                collect_decl_references(declaration, out);
+            }
+        }
+        DeclKind::Statement(statement) => collect_stmt_references(statement, out),
+        DeclKind::Import(_) | DeclKind::Package(_) => {}
+    }
+}
+
+fn collect_function_references(function: &FunctionDecl, out: &mut HashSet<String>) {
+    for decorator in &function.decorators {
+        collect_expr_references(decorator, out);
+    }
+    if let Some(return_type) = &function.return_type {
+        collect_type_references(return_type, out);
+    }
+    for parameter in &function.parameters {
+        if let Some(type_name) = &parameter.type_name {
+            collect_type_references(type_name, out);
+        }
+        if let Some(default) = &parameter.default_value {
+            collect_expr_references(default, out);
+        }
+    }
+    for statement in &function.body {
+        collect_stmt_references(statement, out);
+    }
+}
+
+fn collect_class_references(class: &ClassDecl, out: &mut HashSet<String>) {
+    if let Some(parent) = &class.parent_name {
+        collect_type_references(parent, out);
+    }
+    for implemented in &class.implemented_types {
+        collect_type_references(implemented, out);
+    }
+    for decorator in &class.decorators {
+        collect_expr_references(decorator, out);
+    }
+    for member in &class.members {
+        match &member.kind {
+            ast::ClassMemberKind::Field(field) => collect_var_references(field, out),
+            ast::ClassMemberKind::Method(method) => collect_function_references(method, out),
+            ast::ClassMemberKind::MapEntry(entry) => {
+                collect_type_references(&entry.key_type, out);
+                for field in &entry.members {
+                    collect_var_references(field, out);
+                }
+            }
+            ast::ClassMemberKind::NestedClass(nested) => collect_class_references(nested, out),
+        }
+    }
+}
+
+fn collect_var_references(variable: &VarDecl, out: &mut HashSet<String>) {
+    if let Some(type_name) = &variable.type_name {
+        collect_type_references(type_name, out);
+    }
+    if let Some(initializer) = &variable.initializer {
+        collect_expr_references(initializer, out);
+    }
+    if let Some(pattern) = &variable.pattern {
+        collect_pattern_references(pattern, out);
+    }
+}
+
+fn collect_pattern_references(pattern: &Pattern, out: &mut HashSet<String>) {
+    match pattern {
+        Pattern::Enum { enum_name, .. } => {
+            out.insert(enum_name.clone());
+        }
+        Pattern::Array { items, .. } => {
+            for item in items {
+                collect_pattern_references(item, out);
+            }
+        }
+        Pattern::Object { fields, .. } => {
+            for field in fields {
+                collect_pattern_references(&field.pattern, out);
+            }
+        }
+        Pattern::Default {
+            pattern,
+            default_value,
+        } => {
+            collect_pattern_references(pattern, out);
+            collect_expr_references(default_value, out);
+        }
+        Pattern::Or(alternatives) => {
+            for alternative in alternatives {
+                collect_pattern_references(alternative, out);
+            }
+        }
+        Pattern::Wildcard | Pattern::Binding(_) | Pattern::Literal(_) | Pattern::Undefined => {}
+    }
+}
+
+fn collect_stmt_references(statement: &Stmt, out: &mut HashSet<String>) {
+    match &statement.kind {
+        StmtKind::Expression(expression) => collect_expr_references(expression, out),
+        StmtKind::Block(statements) => {
+            for statement in statements {
+                collect_stmt_references(statement, out);
+            }
+        }
+        StmtKind::Variable(variable) => collect_var_references(variable, out),
+        StmtKind::Function(function) => collect_function_references(function, out),
+        StmtKind::Enum(item) => {
+            for member in &item.members {
+                if let Some(value) = &member.value {
+                    collect_expr_references(value, out);
+                }
+            }
+        }
+        StmtKind::If(if_statement) => {
+            collect_expr_references(&if_statement.condition, out);
+            for statement in &if_statement.then_branch {
+                collect_stmt_references(statement, out);
+            }
+            if let Some(else_branch) = &if_statement.else_branch {
+                collect_stmt_references(else_branch, out);
+            }
+        }
+        StmtKind::While(while_statement) => {
+            collect_expr_references(&while_statement.condition, out);
+            for statement in &while_statement.body {
+                collect_stmt_references(statement, out);
+            }
+        }
+        StmtKind::DoWhile(do_while) => {
+            for statement in &do_while.body {
+                collect_stmt_references(statement, out);
+            }
+            collect_expr_references(&do_while.condition, out);
+        }
+        StmtKind::For(for_loop) => {
+            collect_expr_references(&for_loop.iterable, out);
+            for statement in &for_loop.body {
+                collect_stmt_references(statement, out);
+            }
+            if let Some(pattern) = &for_loop.binding_pattern {
+                collect_pattern_references(pattern, out);
+            }
+        }
+        StmtKind::ClassicFor(for_loop) => {
+            if let Some(initializer) = &for_loop.initializer {
+                match initializer {
+                    ast::ClassicForInit::Variable(variable) => {
+                        collect_var_references(variable, out);
+                    }
+                    ast::ClassicForInit::Expression(expression) => {
+                        collect_expr_references(expression, out);
+                    }
+                }
+            }
+            if let Some(condition) = &for_loop.condition {
+                collect_expr_references(condition, out);
+            }
+            if let Some(increment) = &for_loop.increment {
+                collect_expr_references(increment, out);
+            }
+            for statement in &for_loop.body {
+                collect_stmt_references(statement, out);
+            }
+        }
+        StmtKind::Switch { expression, cases } => {
+            collect_expr_references(expression, out);
+            for case in cases {
+                if let Some(value) = &case.value {
+                    collect_expr_references(value, out);
+                }
+                for statement in &case.body {
+                    collect_stmt_references(statement, out);
+                }
+            }
+        }
+        StmtKind::Return(return_statement) => {
+            if let Some(value) = &return_statement.value {
+                collect_expr_references(value, out);
+            }
+        }
+        StmtKind::Throw { value } => collect_expr_references(value, out),
+        StmtKind::Try(try_statement) => {
+            for statement in &try_statement.body {
+                collect_stmt_references(statement, out);
+            }
+            for catch in &try_statement.catches {
+                for statement in &catch.body {
+                    collect_stmt_references(statement, out);
+                }
+            }
+            if let Some(finally_body) = &try_statement.finally_body {
+                for statement in finally_body {
+                    collect_stmt_references(statement, out);
+                }
+            }
+            for resource in &try_statement.resources {
+                collect_expr_references(&resource.value, out);
+            }
+        }
+        StmtKind::Break | StmtKind::Continue => {}
+    }
+}
+
+fn collect_expr_references(expression: &Expr, out: &mut HashSet<String>) {
+    match &expression.kind {
+        ExprKind::Identifier(name) => {
+            out.insert(name.clone());
+        }
+        ExprKind::Template(parts) => {
+            for part in parts {
+                if let ast::TemplatePart::Expression(expression) = part {
+                    collect_expr_references(expression, out);
+                }
+            }
+        }
+        ExprKind::Array(array) => {
+            for item in &array.items {
+                collect_expr_references(item, out);
+            }
+        }
+        ExprKind::Object(object) => {
+            for entry in &object.entries {
+                collect_expr_references(&entry.value, out);
+            }
+        }
+        ExprKind::Spread(inner)
+        | ExprKind::Unary { operand: inner, .. }
+        | ExprKind::Await(inner) => collect_expr_references(inner, out),
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_references(left, out);
+            collect_expr_references(right, out);
+        }
+        ExprKind::Conditional(conditional) => {
+            collect_expr_references(&conditional.condition, out);
+            collect_expr_references(&conditional.when_true, out);
+            collect_expr_references(&conditional.when_false, out);
+        }
+        ExprKind::Assignment(assignment) => {
+            match &assignment.target {
+                ast::AssignmentTarget::Expr(target) => collect_expr_references(target, out),
+                ast::AssignmentTarget::Pattern(pattern) => collect_pattern_references(pattern, out),
+            }
+            collect_expr_references(&assignment.value, out);
+        }
+        ExprKind::Call {
+            callee,
+            arguments,
+            type_arguments,
+        } => {
+            collect_expr_references(callee, out);
+            for argument in arguments {
+                collect_expr_references(argument, out);
+            }
+            for argument in type_arguments {
+                collect_type_references(argument, out);
+            }
+        }
+        ExprKind::Member { object, .. } => collect_expr_references(object, out),
+        ExprKind::Index { object, index } => {
+            collect_expr_references(object, out);
+            collect_expr_references(index, out);
+        }
+        ExprKind::OptionalChain(chain) => {
+            collect_expr_references(&chain.object, out);
+            for segment in &chain.segments {
+                match &segment.kind {
+                    ast::SegmentKind::Member(_) => {}
+                    ast::SegmentKind::Index(index) => collect_expr_references(index, out),
+                    ast::SegmentKind::Call(arguments) => {
+                        for argument in arguments {
+                            collect_expr_references(argument, out);
+                        }
+                    }
+                }
+            }
+        }
+        ExprKind::New {
+            class_name,
+            arguments,
+        } => {
+            out.insert(class_name.clone());
+            for argument in arguments {
+                collect_expr_references(argument, out);
+            }
+        }
+        ExprKind::Function(function) => {
+            for parameter in &function.parameters {
+                if let Some(type_name) = &parameter.type_name {
+                    collect_type_references(type_name, out);
+                }
+                if let Some(default) = &parameter.default_value {
+                    collect_expr_references(default, out);
+                }
+            }
+            if let Some(return_type) = &function.return_type {
+                collect_type_references(return_type, out);
+            }
+            for statement in &function.body {
+                collect_stmt_references(statement, out);
+            }
+        }
+        ExprKind::Match(match_expression) => {
+            collect_expr_references(&match_expression.value, out);
+            for arm in &match_expression.arms {
+                collect_pattern_references(&arm.pattern, out);
+                if let Some(guard) = &arm.guard {
+                    collect_expr_references(guard, out);
+                }
+                match &arm.body {
+                    ast::MatchArmBody::Block(statements) => {
+                        for statement in statements {
+                            collect_stmt_references(statement, out);
+                        }
+                    }
+                    ast::MatchArmBody::Expression(expression) => {
+                        collect_expr_references(expression, out);
+                    }
+                }
+            }
+        }
+        ExprKind::ImportCall(call) => {
+            for argument in &call.arguments {
+                collect_expr_references(argument, out);
+            }
+        }
+        ExprKind::Literal(_) | ExprKind::This { .. } => {}
+    }
+}
+
 /// Depth-first merge of one file into `out`: its own declarations in
 /// source order, with each local `import` splicing the target file first
 /// (so the target's top-level bindings exist before the importer's next
@@ -548,6 +1035,7 @@ fn splice_declarations(
     parsed: &[(String, Vec<Decl>)],
     index: &HashMap<String, usize>,
     visited: &mut [bool],
+    selections: &[Option<HashSet<String>>],
     out: &mut Vec<Decl>,
     is_entry: bool,
     executed: bool,
@@ -557,9 +1045,21 @@ fn splice_declarations(
         return;
     }
     visited[position] = true;
+    let selected = selections[position].as_ref().map(|seeds| {
+        let mut included = HashSet::new();
+        collect_selected_declarations(&parsed[position].1, seeds, &mut included);
+        included
+    });
     for declaration in &parsed[position].1 {
-        if !(is_entry || executed) && !contributes(&declaration.kind) {
+        if !is_entry && !executed && !contributes(&declaration.kind) {
             continue;
+        }
+        if let Some(selected) = &selected {
+            if let Some(name) = decl_name(declaration) {
+                if !selected.contains(name) {
+                    continue;
+                }
+            }
         }
         if let DeclKind::Import(import) = &declaration.kind {
             for target in &import.targets {
@@ -574,6 +1074,7 @@ fn splice_declarations(
                         parsed,
                         index,
                         visited,
+                        selections,
                         out,
                         false,
                         executed,
@@ -606,10 +1107,10 @@ fn splice_declarations(
 /// as the on-disk `_path_for_module` rule, folded onto the sanitized
 /// basename map the playground/CLI both use. The remainder `parts[cut..]`
 /// is the chain still to resolve inside that file.
-fn resolve_import_prefix<'a>(
+fn resolve_import_prefix(
     path: &str,
     wildcard: bool,
-    index: &'a HashMap<String, usize>,
+    index: &HashMap<String, usize>,
 ) -> Option<(usize, usize)> {
     let parts: Vec<&str> = path.split('.').filter(|part| !part.is_empty()).collect();
     if parts.is_empty() {
@@ -712,9 +1213,8 @@ fn namespace_chain<'a>(
     let mut scope = file_decls;
     let mut chain = Vec::with_capacity(hops.len());
     for (position, hop) in hops.iter().enumerate() {
-        let not_a_namespace = || {
-            format!("'{hop}' does not name a namespace in module '{source_module}'")
-        };
+        let not_a_namespace =
+            || format!("'{hop}' does not name a namespace in module '{source_module}'");
         let declaration = find_decl(scope, hop).ok_or_else(not_a_namespace)?;
         let namespace = namespace_of(declaration).ok_or_else(not_a_namespace)?;
         if position == 0 && !decl_exported(declaration) {
@@ -807,9 +1307,8 @@ fn validate_target(
         }
         match namespace_chain(file_decls, remaining, &source_module) {
             Ok(chain) => {
-                let namespace = match chain.last().and_then(|decl| namespace_of(decl)) {
-                    Some(namespace) => namespace,
-                    None => return, // namespace_chain guarantees one
+                let Some(namespace) = chain.last().and_then(|decl| namespace_of(decl)) else {
+                    return; // namespace_chain guarantees one
                 };
                 let members: Vec<String> = namespace
                     .declarations
@@ -849,7 +1348,11 @@ fn validate_target(
         return;
     };
     if remaining.len() > 1 {
-        match namespace_chain(file_decls, &remaining[..remaining.len() - 1], &source_module) {
+        match namespace_chain(
+            file_decls,
+            &remaining[..remaining.len() - 1],
+            &source_module,
+        ) {
             Ok(chain) => {
                 let scope = chain
                     .last()
@@ -886,6 +1389,51 @@ fn validate_target(
 /// flattened names register globally. Returns false when an error was
 /// pushed (files the entry never imports are not validated — the loader
 /// never loads them).
+/// Prepend `[imports].default` entries as statement-free imports.
+fn inject_default_imports(declarations: &mut Vec<Decl>, defaults: &[String]) {
+    if defaults.is_empty() {
+        return;
+    }
+    let mut bound: HashSet<String> = HashSet::new();
+    for declaration in declarations.iter() {
+        let DeclKind::Import(import) = &declaration.kind else {
+            continue;
+        };
+        for target in &import.targets {
+            bound.insert(target.alias.clone().unwrap_or_else(|| {
+                target
+                    .path
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&target.path)
+                    .to_string()
+            }));
+        }
+    }
+    let span = declarations
+        .first()
+        .map_or_else(|| Span::at(1, 1), |declaration| declaration.span);
+    let mut injected = Vec::new();
+    for path in defaults {
+        let alias = path.rsplit('.').next().unwrap_or(path).to_string();
+        if !bound.insert(alias.clone()) {
+            continue;
+        }
+        injected.push(Decl::new(
+            DeclKind::Import(ImportDecl {
+                targets: vec![ImportTarget {
+                    path: path.clone(),
+                    alias: Some(alias),
+                }],
+                wildcard: false,
+                statement: None,
+            }),
+            span,
+        ));
+    }
+    declarations.splice(0..0, injected);
+}
+
 fn validate_imports(
     parsed: &[(String, Vec<Decl>)],
     index: &HashMap<String, usize>,
@@ -904,7 +1452,10 @@ fn validate_imports(
         if on_stack[position] {
             if let Some((declaration, importer)) = edge {
                 errors.push(import_error(
-                    format!("Circular module import detected at '{}'", parsed[position].0),
+                    format!(
+                        "Circular module import detected at '{}'",
+                        parsed[position].0
+                    ),
                     &parsed[importer].0,
                     &declaration.span,
                 ));
@@ -926,6 +1477,14 @@ fn validate_imports(
                 let Some((file_position, cut)) =
                     resolve_import_prefix(&target.path, import.wildcard, index)
                 else {
+                    errors.push(import_error(
+                        format!(
+                            "cannot resolve import '{}' from '{}'",
+                            target.path, parsed[position].0
+                        ),
+                        &parsed[position].0,
+                        &declaration.span,
+                    ));
                     continue;
                 };
                 visit(
@@ -996,7 +1555,7 @@ fn module_namespace(
         kind: DeclKind::Namespace(ast::NamespaceDecl {
             name: name.to_string(),
             declarations: members,
-            modifiers: Default::default(),
+            modifiers: ast::Modifiers::default(),
         }),
         span: *span,
         source_name: Some(source_name.to_string()),
@@ -1073,9 +1632,8 @@ fn rewrite_import_targets(
                 }
                 continue;
             }
-            let chain = match namespace_chain(file_decls, remaining, &source_module) {
-                Ok(chain) => chain,
-                Err(_) => continue, // validation reported it (or the file is unreachable)
+            let Ok(chain) = namespace_chain(file_decls, remaining, &source_module) else {
+                continue; // validation reported it (or the file is unreachable)
             };
             let chain_path = remaining.join(".");
             // The reference appends the namespace itself so flat aliases
@@ -1181,11 +1739,7 @@ enum ParseOutcome {
     Recovered(Vec<ErrorItem>),
 }
 
-fn parse_file(
-    name: &str,
-    content: &str,
-    features: &BTreeMap<String, bool>,
-) -> ParseOutcome {
+fn parse_file(name: &str, content: &str, features: &BTreeMap<String, bool>) -> ParseOutcome {
     let lexer_options = LexerOptions {
         source_name: Some(name.to_string()),
         // Recover like the reference loader: a bad character is reported
@@ -1223,12 +1777,7 @@ fn parse_file(
             ParseOutcome::Collected(program)
         }
         Ok(_) => {
-            errors.extend(
-                parser
-                    .errors()
-                    .iter()
-                    .map(|error| parse_error(error, name)),
-            );
+            errors.extend(parser.errors().iter().map(|error| parse_error(error, name)));
             ParseOutcome::Recovered(errors)
         }
         Err(error) => {

@@ -11,8 +11,8 @@
 use std::path::Path;
 use std::process::Command;
 
-use x_lang::config::{self, Config};
 use x_lang::api;
+use x_lang::config::{self, Config};
 
 fn config_with(feature: &str, enabled: bool) -> Config {
     let toml = format!("[features]\n{feature} = {enabled}\n");
@@ -26,9 +26,9 @@ fn run(source: &str, cfg: &Config) -> api::RunResult {
 
 fn gate_message(result: &api::RunResult, feature: &str) -> bool {
     result.errors.iter().any(|error| {
-        error
-            .message
-            .contains(&format!("Language feature '{feature}' is disabled in x.toml"))
+        error.message.contains(&format!(
+            "Language feature '{feature}' is disabled in x.toml"
+        ))
     })
 }
 
@@ -66,12 +66,18 @@ fn samples() -> &'static [(&'static str, &'static str)] {
             "exceptions",
             "try { print(1); } catch (Exception e) { print(e.message); }\n",
         ),
-        ("unions", "function f(integer | null x) { print(x); }\nf(1);\n"),
+        (
+            "unions",
+            "function f(integer | null x) { print(x); }\nf(1);\n",
+        ),
         (
             "generics",
             "function <T> T identity(T value) { return value; }\n",
         ),
-        ("records", "function f(record{integer id} r) { print(r.id); }\n"),
+        (
+            "records",
+            "function f(record{integer id} r) { print(r.id); }\n",
+        ),
         (
             "decorators",
             "function tag(var target) { return target; }\n\
@@ -129,8 +135,7 @@ fn gates_are_silent_when_the_feature_is_enabled() {
 // ── CLI parity ─────────────────────────────────────────────────────────
 
 fn scratch(label: &str) -> std::path::PathBuf {
-    static COUNTER: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "xrs-config-features-{label}-{}-{unique}",
@@ -181,4 +186,24 @@ fn cli_run_and_check_honour_a_feature_gate() {
         "stderr: {}",
         String::from_utf8_lossy(&default.stderr)
     );
+}
+
+#[test]
+fn default_imports_are_injected_and_existing_aliases_win() {
+    let toml = "[imports]\ndefault = [\"System.utils.Math\", \"System.utils.JSON\"]\n";
+    let cfg = config::config_from_str(toml, Path::new("x.toml")).expect("valid config");
+
+    let implicit = run(
+        "int function main() { print(Math.max(3, 10)); return 0; }\n",
+        &cfg,
+    );
+    assert!(implicit.errors.is_empty(), "{:?}", implicit.errors);
+    assert_eq!(implicit.output, ["10"]);
+
+    let explicit = run(
+        "import System.utils.Math\nint function main() { print(Math.min(3, 10)); return 0; }\n",
+        &cfg,
+    );
+    assert!(explicit.errors.is_empty(), "{:?}", explicit.errors);
+    assert_eq!(explicit.output, ["3"]);
 }

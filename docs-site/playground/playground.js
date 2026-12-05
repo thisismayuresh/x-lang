@@ -1,6 +1,6 @@
-/* X playground UI: multi-file editor (Monaco), formatter, Rust WASM worker host. */
+/* X playground UI: multi-file editor (Monaco), formatter, interactive Xterm terminal, Rust WASM worker host. */
 
-/* global require, monaco, X_PLAYGROUND_EXAMPLES */
+/* global require, monaco, X_PLAYGROUND_EXAMPLES, Terminal, FitAddon */
 
 "use strict";
 
@@ -9,6 +9,14 @@
   var MAX_FILES = 5;
   var DEFAULT_ENTRY = "main.x";
   var MONACO_BASE = "playground/monaco/vs";
+  var X_VERSION = "0.2.0";
+  var TERMINAL_HISTORY_LIMIT = 100;
+  var TERMINAL_COMMANDS = [
+    "help", "version", "run", "check", "format", "fmt",
+    "repl", "test", "watch", "clear", "cls"
+  ];
+  var TERMINAL_FLAGS = ["--help", "-h", "--version", "-V"];
+  var FULLSCREEN_STORAGE_KEY = "x-playground-fullscreen";
 
   var editor = null;
   var models = Object.create(null);
@@ -21,6 +29,25 @@
   var lastRunStrict = false;
   var project = { files: [{ name: DEFAULT_ENTRY, content: "" }], active: 0 };
   var suppressChange = false;
+  var outputTerminal = null;
+  var terminalHasError = false;
+  var terminalCommand = "";
+  var terminalHistory = [];
+  var terminalHistoryIndex = 0;
+  var terminalBusy = false;
+  var terminalPromptVisible = false;
+  var replMode = false;
+  var replSource = "";
+  var replPending = "";
+  var replCandidate = "";
+  var replContinuation = false;
+  var watchEntry = null;
+  var watchTimer = null;
+  var activeRequestKind = "run";
+  var formatTarget = null;
+  var formatFromTerminal = false;
+  var checkTarget = null;
+  var fullscreenMode = "";
 
   var els = {};
 
@@ -57,6 +84,762 @@
     }
   }
 
+  function themeValue(styles, name, fallback) {
+    var value = (styles.getPropertyValue(name) || "").trim();
+    return value || fallback;
+  }
+
+  function terminalTheme() {
+    var styles = getComputedStyle(document.documentElement);
+    var background = themeValue(styles, "--output-bg",
+      themeValue(styles, "--bg", "#151515"));
+    var foreground = themeValue(styles, "--code-text",
+      themeValue(styles, "--text", "#d8d8d6"));
+    var dark = currentTheme() === "dark";
+    var red = dark ? "#ff8f8f" : "#b3261e";
+    var green = dark ? "#8fd98f" : "#1a7020";
+    var blue = dark ? "#8ab8ff" : "#1355b3";
+    var cyan = dark ? "#7adbe0" : "#0d6a72";
+    var yellow = themeValue(styles, "--fn", "#d9a44a");
+    var magenta = themeValue(styles, "--dec", "#e0a176");
+    return {
+      background: background,
+      foreground: foreground,
+      cursor: themeValue(styles, "--accent", foreground),
+      cursorAccent: background,
+      selectionBackground: themeValue(styles, "--accent-soft", "#444444"),
+      black: foreground,
+      red: red,
+      green: green,
+      yellow: yellow,
+      blue: blue,
+      magenta: magenta,
+      cyan: cyan,
+      white: foreground,
+      brightBlack: themeValue(styles, "--muted", "#97979b"),
+      brightRed: red,
+      brightGreen: green,
+      brightYellow: yellow,
+      brightBlue: blue,
+      brightMagenta: magenta,
+      brightCyan: cyan,
+      brightWhite: themeValue(styles, "--text", foreground)
+    };
+  }
+
+  function syncTerminalThemes() {
+    var theme = terminalTheme();
+    if (outputTerminal) {
+      outputTerminal.options.theme = theme;
+    }
+  }
+
+  function createTerminal(host, options) {
+    if (!host || typeof Terminal !== "function") {
+      return null;
+    }
+    var terminal = new Terminal(Object.assign({
+      convertEol: true,
+      disableStdin: false,
+      cursorBlink: true,
+      cursorStyle: "block",
+      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+      fontSize: 13,
+      lineHeight: 1.45,
+      scrollback: 5000,
+      theme: terminalTheme()
+    }, options || {}));
+    var fit = null;
+    if (typeof FitAddon !== "undefined" && FitAddon && FitAddon.FitAddon) {
+      fit = new FitAddon.FitAddon();
+      terminal.loadAddon(fit);
+    }
+    terminal.open(host);
+    function fitNow() {
+      if (fit) {
+        try {
+          fit.fit();
+        } catch (ignore) { /* hidden host or zero metrics */ }
+      }
+    }
+    requestAnimationFrame(fitNow);
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(fitNow).observe(host);
+    } else {
+      window.addEventListener("resize", fitNow);
+    }
+    return { terminal: terminal, fit: fit };
+  }
+
+  function initOutputTerminal() {
+    var created = createTerminal($("output"), {
+      fontSize: 13.5,
+      scrollback: 5000
+    });
+    if (created) {
+      outputTerminal = created.terminal;
+      outputTerminal.onData(handleTerminalData);
+      var host = $("output");
+      if (host) {
+        host.addEventListener("mousedown", function () {
+          outputTerminal.focus();
+        });
+      }
+    }
+  }
+
+  function clearOutput() {
+    if (outputTerminal) {
+      outputTerminal.reset();
+    } else if (els.output) {
+      els.output.textContent = "";
+    }
+    terminalHasError = false;
+  }
+
+  function writeOutput(text, dim) {
+    if (outputTerminal) {
+      outputTerminal.write(dim ? "\x1b[2m" + text + "\x1b[0m" : text);
+    } else if (els.output) {
+      els.output.textContent += stripAnsi(text);
+    }
+  }
+
+  /* ---------- terminal command mode ---------- */
+
+  function terminalPromptText() {
+    if (!replMode) {
+      return "x> ";
+    }
+    return replContinuation ? "... " : ">> ";
+  }
+
+  function showTerminalPrompt(first) {
+    terminalBusy = false;
+    if (!outputTerminal) {
+      return;
+    }
+    terminalCommand = "";
+    terminalHistoryIndex = terminalHistory.length;
+    terminalPromptVisible = true;
+    outputTerminal.write((first ? "" : "\r\n") + terminalPromptText());
+  }
+
+  function commonPrefix(items) {
+    if (!items.length) {
+      return "";
+    }
+    var prefix = items[0];
+    for (var i = 1; i < items.length; i += 1) {
+      while (prefix && items[i].toLowerCase().indexOf(prefix.toLowerCase()) !== 0) {
+        prefix = prefix.slice(0, -1);
+      }
+    }
+    return prefix;
+  }
+
+  function terminalTokenContext(line) {
+    var match = /(?:^|\s)(\S*)$/.exec(line);
+    var token = match ? match[1] : "";
+    var start = line.length - token.length;
+    return {
+      token: token,
+      before: line.slice(0, start).trim()
+    };
+  }
+
+  function terminalFileNames() {
+    return project.files.map(function (file) { return file.name; });
+  }
+
+  function uniqueSorted(items) {
+    var seen = Object.create(null);
+    var out = [];
+    items.forEach(function (item) {
+      var key = item.toLowerCase();
+      if (!seen[key]) {
+        seen[key] = true;
+        out.push(item);
+      }
+    });
+    out.sort(function (a, b) { return a.localeCompare(b); });
+    return out;
+  }
+
+  function terminalCompletions(line) {
+    var context = terminalTokenContext(line);
+    var token = context.token;
+    var before = context.before;
+    var pool = [];
+    var commandPosition = before === "" || before === "x" || before === "xrs" ||
+      before === "./x";
+
+    if (commandPosition) {
+      pool = TERMINAL_COMMANDS.concat(TERMINAL_FLAGS, terminalFileNames());
+    } else {
+      var words = before.split(/\s+/);
+      var command = words[0] === "x" || words[0] === "xrs" || words[0] === "./x"
+        ? words[1]
+        : words[0];
+      if (["run", "check", "format", "fmt", "test", "watch"].indexOf(command) !== -1) {
+        pool = terminalFileNames();
+        if (command === "watch") {
+          pool = pool.concat(["off", "stop"]);
+        }
+      }
+    }
+
+    var lowered = token.toLowerCase();
+    return uniqueSorted(pool.filter(function (item) {
+      return item.toLowerCase().indexOf(lowered) === 0 &&
+        item.toLowerCase() !== lowered;
+    }));
+  }
+
+  function terminalSuggestion(line) {
+    if (replMode || !line) {
+      return "";
+    }
+    var context = terminalTokenContext(line);
+    var matches = terminalCompletions(line);
+    if (matches.length === 1) {
+      return matches[0].slice(context.token.length);
+    }
+    if (matches.length > 1) {
+      var prefix = commonPrefix(matches);
+      return prefix.length > context.token.length
+        ? prefix.slice(context.token.length)
+        : "";
+    }
+    var lowered = line.toLowerCase();
+    for (var i = terminalHistory.length - 1; i >= 0; i -= 1) {
+      var entry = terminalHistory[i];
+      if (entry.length > line.length && entry.toLowerCase().indexOf(lowered) === 0) {
+        return entry.slice(line.length);
+      }
+    }
+    return "";
+  }
+
+  function redrawTerminalLine(includeSuggestion) {
+    if (!outputTerminal) {
+      return;
+    }
+    var suggestion = includeSuggestion === false ? "" : terminalSuggestion(terminalCommand);
+    outputTerminal.write("\r\x1b[2K" + terminalPromptText() + terminalCommand);
+    if (suggestion) {
+      outputTerminal.write("\x1b[2m" + suggestion + "\x1b[0m");
+      outputTerminal.write("\x1b[" + suggestion.length + "D");
+    }
+  }
+
+  function handleTerminalTab() {
+    if (replMode) {
+      return;
+    }
+    var context = terminalTokenContext(terminalCommand);
+    var matches = terminalCompletions(terminalCommand);
+    if (matches.length === 1) {
+      terminalCommand += matches[0].slice(context.token.length);
+      redrawTerminalLine();
+      return;
+    }
+    if (matches.length > 1) {
+      var prefix = commonPrefix(matches);
+      if (prefix.length > context.token.length) {
+        terminalCommand += prefix.slice(context.token.length);
+        redrawTerminalLine();
+        return;
+      }
+      outputTerminal.write("\r\n" + matches.join("  ") + "\r\n");
+      redrawTerminalLine();
+      return;
+    }
+    var suggestion = terminalSuggestion(terminalCommand);
+    if (suggestion) {
+      terminalCommand += suggestion;
+      redrawTerminalLine();
+    }
+  }
+
+  function finishTerminalCommand() {
+    showTerminalPrompt(false);
+  }
+
+  function terminalError(message) {
+    writeOutput(paint("1;31", message), false);
+    finishTerminalCommand();
+  }
+
+  function splitCommandLine(line) {
+    var tokens = [];
+    var current = "";
+    var quote = null;
+    for (var i = 0; i < line.length; i += 1) {
+      var ch = line[i];
+      if (quote) {
+        if (ch === quote) {
+          quote = null;
+        } else {
+          current += ch;
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (/\s/.test(ch)) {
+        if (current) {
+          tokens.push(current);
+          current = "";
+        }
+      } else {
+        current += ch;
+      }
+    }
+    if (current) {
+      tokens.push(current);
+    }
+    return tokens;
+  }
+
+  function findProjectFile(name) {
+    var raw = String(name || "").trim();
+    if (!raw) {
+      return null;
+    }
+    var candidates = [raw];
+    if (!/\.x$/i.test(raw)) {
+      candidates.push(raw + ".x");
+    }
+    var safe = safeFileName(raw);
+    if (candidates.indexOf(safe) === -1) {
+      candidates.push(safe);
+    }
+    for (var c = 0; c < candidates.length; c += 1) {
+      var wanted = candidates[c];
+      for (var i = 0; i < project.files.length; i += 1) {
+        if (project.files[i].name === wanted) {
+          return project.files[i];
+        }
+      }
+      for (var j = 0; j < project.files.length; j += 1) {
+        if (project.files[j].name.toLowerCase() === wanted.toLowerCase()) {
+          return project.files[j];
+        }
+      }
+    }
+    return null;
+  }
+
+  function contentForProjectFile(file) {
+    if (!file) {
+      return "";
+    }
+    if (file === activeFile() && editor && editor.getModel()) {
+      return editor.getModel().getValue();
+    }
+    return file.content || "";
+  }
+
+  function terminalHelpText() {
+    return [
+      "X language playground CLI",
+      "",
+      "Usage:",
+      "  x <file.x>             Run a file",
+      "  x run [file.x]         Run a file (default: main.x)",
+      "  x check [file.x]       Lex and parse only; report syntax errors",
+      "  x format [file.x]      Format a file",
+      "  x repl                 Start a browser REPL (multiline)",
+      "  x test [file.x]        Run a file (browser test mapping)",
+      "  x watch [file.x]       Re-run after editor changes",
+      "  x watch off            Stop watching",
+      "  x version              Print the version",
+      "  x help                 Show this help",
+      "",
+      "Tab completes commands, files, and history; suggestions appear dim.",
+      "REPL: .exit, exit, or Ctrl+D/Ctrl+Z leaves; Ctrl+C cancels continuation.",
+      "Ctrl+C interrupts a running program."
+    ].join("\n");
+  }
+
+  function printTerminalHelp() {
+    writeOutput(terminalHelpText(), false);
+    finishTerminalCommand();
+  }
+
+  function terminalRun(name) {
+    var wanted = name || entryFileName();
+    var file = findProjectFile(wanted);
+    if (!file) {
+      terminalError("x: cannot read '" + wanted + "': no such file");
+      return;
+    }
+    run(file.name);
+  }
+
+  function terminalTest(name) {
+    var wanted = name || activeFile().name;
+    var file = findProjectFile(wanted);
+    if (!file) {
+      terminalError("x: cannot read '" + wanted + "': no such file");
+      return;
+    }
+    run(file.name);
+  }
+
+  function terminalCheck(name) {
+    var wanted = name || activeFile().name;
+    var file = findProjectFile(wanted);
+    if (!file) {
+      terminalError("x: cannot read '" + wanted + "': no such file");
+      return;
+    }
+    if (!worker) {
+      spawnWorker();
+    }
+    checkTarget = file.name;
+    activeRequestKind = "check";
+    activeRunId = nextMessageId();
+    terminalBusy = true;
+    els.run.disabled = true;
+    if (els.format) {
+      els.format.removeAttribute("data-busy");
+    }
+    setStatus("Checking " + file.name + "…", "busy");
+    worker.postMessage({
+      type: "check",
+      id: activeRunId,
+      files: [{ name: file.name, content: contentForProjectFile(file) }],
+      entry: file.name,
+      config: configText()
+    });
+    armRunTimer();
+  }
+
+  function terminalFormat(name) {
+    var wanted = name || activeFile().name;
+    var file = findProjectFile(wanted);
+    if (!file) {
+      terminalError("x: cannot read '" + wanted + "': no such file");
+      return;
+    }
+    formatFile(file.name, true);
+  }
+
+  function terminalWatch(name) {
+    var raw = String(name || "").trim();
+    if (raw === "off" || raw === "stop") {
+      watchEntry = null;
+      if (watchTimer) {
+        clearTimeout(watchTimer);
+        watchTimer = null;
+      }
+      writeOutput("Stopped watching.", false);
+      finishTerminalCommand();
+      return;
+    }
+    var file = raw ? findProjectFile(raw) : activeFile();
+    if (!file) {
+      terminalError("x: cannot read '" + (raw || activeFile().name) + "': no such file");
+      return;
+    }
+    watchEntry = file.name;
+    writeOutput("Watching " + file.name + ". Edit it to re-run; x watch off stops.", false);
+    finishTerminalCommand();
+  }
+
+  function scheduleWatchRun() {
+    if (!watchEntry) {
+      return;
+    }
+    if (watchTimer) {
+      clearTimeout(watchTimer);
+    }
+    watchTimer = setTimeout(function () {
+      watchTimer = null;
+      if (watchEntry) {
+        run(watchEntry);
+      }
+    }, 500);
+  }
+
+  function leaveTerminalRepl() {
+    replMode = false;
+    replSource = "";
+    replPending = "";
+    replCandidate = "";
+    replContinuation = false;
+    writeOutput("Leaving REPL.", false);
+    finishTerminalCommand();
+  }
+
+  function startTerminalRepl() {
+    replMode = true;
+    replSource = "";
+    replPending = "";
+    replCandidate = "";
+    replContinuation = false;
+    terminalHistory = [];
+    terminalHistoryIndex = 0;
+    clearOutput();
+    writeOutput("X REPL (browser). Type .exit, exit, or Ctrl+D/Ctrl+Z to leave.", false);
+    showTerminalPrompt(false);
+  }
+
+  function replErrorIsIncomplete(error, source) {
+    var message = String((error && error.message) || "").toLowerCase();
+    if (/unexpected end of file|unexpected token ['"]?eof|unterminated (template literal|template interpolation|block comment)|expected ['"]?\}['"]? after type body|expected ['"]?\{['"]? before block/.test(message)) {
+      return true;
+    }
+    var lines = String(source || "").split("\n");
+    var line = error && error.line;
+    if (typeof line !== "number") {
+      return false;
+    }
+    if (line > lines.length) {
+      return true;
+    }
+    if (line === lines.length) {
+      var column = typeof error.column === "number" ? error.column : 0;
+      return column >= lines[lines.length - 1].length + 1;
+    }
+    return false;
+  }
+
+  function runReplSource() {
+    if (!worker) {
+      spawnWorker();
+    }
+    activeRequestKind = "repl";
+    activeRunId = nextMessageId();
+    terminalBusy = true;
+    els.run.disabled = true;
+    if (els.format) {
+      els.format.removeAttribute("data-busy");
+    }
+    setStatus("Running REPL…", "busy");
+    worker.postMessage({
+      type: "run",
+      id: activeRunId,
+      files: [{ name: "repl.x", content: replSource }],
+      entry: "repl.x",
+      config: configText()
+    });
+    armRunTimer();
+  }
+
+  function handleReplCheckResult(result) {
+    var errors = result && result.errors ? result.errors : [];
+    var incomplete = !result.ok && errors.length && errors.every(function (error) {
+      return replErrorIsIncomplete(error, replCandidate);
+    });
+    if (result.ok) {
+      replSource = replCandidate;
+      replPending = "";
+      replCandidate = "";
+      replContinuation = false;
+      runReplSource();
+      return;
+    }
+    if (incomplete) {
+      replContinuation = true;
+      setStatus("REPL — continue input", "idle");
+      showTerminalPrompt(false);
+      return;
+    }
+    terminalHasError = true;
+    var blocks = errors.map(function (error) { return renderDiagnostic(error); });
+    writeOutput(blocks.join("\n\n") || "REPL check failed.", false);
+    replPending = "";
+    replCandidate = "";
+    replContinuation = false;
+    setStatus("REPL syntax error", "error");
+    finishTerminalCommand();
+  }
+
+  function handleReplLine(line) {
+    var trimmed = line.trim();
+    if (trimmed === ".exit" || trimmed === ".quit" || trimmed === ":q" ||
+        trimmed === "exit" || trimmed === "quit") {
+      leaveTerminalRepl();
+      return;
+    }
+    if (!trimmed && !replPending) {
+      showTerminalPrompt(true);
+      return;
+    }
+    replPending += (replPending ? "\n" : "") + line;
+    replCandidate = replSource ? replSource + "\n" + replPending : replPending;
+    if (!worker) {
+      spawnWorker();
+    }
+    activeRequestKind = "repl-check";
+    activeRunId = nextMessageId();
+    terminalBusy = true;
+    els.run.disabled = true;
+    if (els.format) {
+      els.format.removeAttribute("data-busy");
+    }
+    setStatus("Checking REPL…", "busy");
+    worker.postMessage({
+      type: "check",
+      id: activeRunId,
+      files: [{ name: "repl.x", content: replCandidate }],
+      entry: "repl.x",
+      config: configText()
+    });
+    armRunTimer();
+  }
+
+  function executeTerminalCommand(line) {
+    var tokens = splitCommandLine(line);
+    if (!tokens.length) {
+      showTerminalPrompt(true);
+      return;
+    }
+    if (tokens[0] === "x" || tokens[0] === "xrs" || tokens[0] === "./x") {
+      tokens.shift();
+    }
+    if (!tokens.length) {
+      printTerminalHelp();
+      return;
+    }
+    var command = tokens[0];
+    var argument = tokens[1] || "";
+
+    if (command === "help" || command === "--help" || command === "-h") {
+      printTerminalHelp();
+    } else if (command === "version" || command === "--version" || command === "-V") {
+      writeOutput("xrs " + X_VERSION, false);
+      finishTerminalCommand();
+    } else if (command === "clear" || command === "cls") {
+      clearOutput();
+      showTerminalPrompt(true);
+    } else if (command === "run") {
+      terminalRun(argument);
+    } else if (command === "test") {
+      terminalTest(argument);
+    } else if (command === "check") {
+      terminalCheck(argument);
+    } else if (command === "format" || command === "fmt") {
+      terminalFormat(argument);
+    } else if (command === "repl") {
+      startTerminalRepl();
+    } else if (command === "watch") {
+      terminalWatch(argument);
+    } else if (findProjectFile(command)) {
+      terminalRun(command);
+    } else {
+      writeOutput("command not found", false);
+      finishTerminalCommand();
+    }
+  }
+
+  function submitTerminalLine() {
+    var line = terminalCommand;
+    terminalPromptVisible = false;
+    if (outputTerminal) {
+      outputTerminal.write("\r\x1b[2K" + terminalPromptText() + line + "\r\n");
+    }
+    terminalCommand = "";
+    if (replMode) {
+      handleReplLine(line);
+      return;
+    }
+    if (!line.trim()) {
+      showTerminalPrompt(true);
+      return;
+    }
+    terminalHistory.push(line);
+    if (terminalHistory.length > TERMINAL_HISTORY_LIMIT) {
+      terminalHistory.shift();
+    }
+    terminalHistoryIndex = terminalHistory.length;
+    executeTerminalCommand(line);
+  }
+
+  function handleTerminalData(data) {
+    if (!outputTerminal) {
+      return;
+    }
+    if (data === "\x03") {
+      outputTerminal.write("\r\x1b[2K" + terminalPromptText() + terminalCommand + "^C\r\n");
+      terminalCommand = "";
+      if (replMode) {
+        replPending = "";
+        replCandidate = "";
+        replContinuation = false;
+      }
+      if (terminalBusy) {
+        terminalBusy = false;
+        setStatus("Stopped", "error");
+        spawnWorker();
+      } else {
+        showTerminalPrompt(true);
+      }
+      return;
+    }
+    if (terminalBusy) {
+      return;
+    }
+    if (replMode && (data === "\x04" || data === "\x1a")) {
+      outputTerminal.write("\r\x1b[2K" + terminalPromptText() + terminalCommand +
+        (data === "\x04" ? "^D" : "^Z") + "\r\n");
+      terminalCommand = "";
+      leaveTerminalRepl();
+      return;
+    }
+    if (data === "\r") {
+      submitTerminalLine();
+      return;
+    }
+    if (data === "\t") {
+      handleTerminalTab();
+      return;
+    }
+    if (data === "\x7f") {
+      if (terminalCommand) {
+        terminalCommand = terminalCommand.slice(0, -1);
+        redrawTerminalLine();
+      }
+      return;
+    }
+    if (data === "\x1b[A" || data === "\x1b[B") {
+      if (!terminalHistory.length) {
+        return;
+      }
+      if (data === "\x1b[A" && terminalHistoryIndex > 0) {
+        terminalHistoryIndex -= 1;
+      } else if (data === "\x1b[B" && terminalHistoryIndex < terminalHistory.length) {
+        terminalHistoryIndex += 1;
+      }
+      terminalCommand = terminalHistoryIndex < terminalHistory.length
+        ? terminalHistory[terminalHistoryIndex]
+        : "";
+      redrawTerminalLine();
+      return;
+    }
+    if (data === "\x0c") {
+      clearOutput();
+      showTerminalPrompt(true);
+      return;
+    }
+    if (data.indexOf("\r") !== -1 || data.indexOf("\n") !== -1) {
+      var parts = data.split(/\r\n|\r|\n/);
+      for (var i = 0; i < parts.length; i += 1) {
+        terminalCommand += parts[i];
+        if (i < parts.length - 1) {
+          submitTerminalLine();
+        }
+      }
+      return;
+    }
+    var printable = data.replace(/[\x00-\x1f\x7f]/g, "");
+    if (printable) {
+      terminalCommand += printable;
+      redrawTerminalLine();
+    }
+  }
+
   function currentTheme() {
     return document.documentElement.getAttribute("data-theme") === "dark"
       ? "dark"
@@ -80,6 +863,7 @@
         localStorage.setItem("x-docs-theme", next);
       } catch (error) { /* private mode */ }
       label();
+      syncTerminalThemes();
     });
     label();
   }
@@ -182,6 +966,7 @@
     if (!bar) {
       return;
     }
+    var fullscreen = $("editor-fullscreen");
     bar.textContent = "";
 
     var folder = document.createElement("span");
@@ -227,6 +1012,11 @@
     add.disabled = project.files.length >= MAX_FILES;
     add.addEventListener("click", function () { addFile(); });
     bar.appendChild(add);
+
+    // Keep the editor fullscreen control at the far right of the file bar.
+    if (fullscreen) {
+      bar.appendChild(fullscreen);
+    }
 
     if (els.activeFileName) {
       els.activeFileName.textContent = activeFile().name;
@@ -481,6 +1271,9 @@
   }
 
   function fileContentFor(name) {
+    if (name === "repl.x") {
+      return replSource;
+    }
     var files = project.files || [];
     for (var i = 0; i < files.length; i++) {
       if (files[i].name === name) {
@@ -502,44 +1295,36 @@
     return out;
   }
 
-  /* HTML-escape user-supplied text (messages, file names, source lines)
-     before it goes into #errors as markup. */
-  function esc(text) {
-    return String(text)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+  function ansiSafe(text) {
+    return String(text).replace(/\x1b/g, "\\x1b");
   }
 
-  /* Wrap a plain (unstructured) message in the CLI's bold-red label
-     colour — worker failures, timeouts, format errors. */
-  function diagPlain(text) {
-    return '<span class="diag-plain">' + esc(text) + "</span>";
+  function paint(code, text) {
+    return "\x1b[" + code + "m" + ansiSafe(text) + "\x1b[0m";
   }
 
-  function hintLines(notes, helps, gutter) {
+  function stripAnsi(text) {
+    return String(text).replace(/\x1b\[[0-9;]*m/g, "");
+  }
+
+  function hintLinesAnsi(notes, helps, gutter) {
     var lines = [];
-    var prefix = gutter ? esc(gutter) + " " : "";
-    var continuation = gutter ? esc(gutter) + "   " : "  ";
-    [["note", notes || [], "diag-note-label", "diag-note"],
-     ["help", helps || [], "diag-help-label", "diag-help"]].forEach(
+    var prefix = gutter ? gutter + " " : "";
+    var continuation = gutter ? gutter + "   " : "  ";
+    [["note", notes || [], "1;36", "36"],
+     ["help", helps || [], "1;32", "32"]].forEach(
       function (pair) {
-        var kind = pair[0];
         var items = pair[1];
-        var label = '<span class="' + pair[2] + '">' +
-          esc("= " + kind + ":") + "</span>";
+        var label = paint(pair[2], "= " + pair[0] + ":");
         items.forEach(function (item) {
           String(item).split("\n").forEach(function (text, index) {
             if (index === 0) {
               lines.push(text
-                ? prefix + label + ' <span class="' + pair[3] + '">' +
-                  esc(text) + "</span>"
+                ? prefix + label + " " + paint(pair[3], text)
                 : prefix + label);
             } else {
               lines.push(text
-                ? continuation + '<span class="' + pair[3] + '">' +
-                  esc(text) + "</span>"
+                ? continuation + paint(pair[3], text)
                 : continuation.replace(/ +$/, ""));
             }
           });
@@ -551,25 +1336,25 @@
 
   /* One rustc-style block, mirroring `render_block` in src/main.rs:
      bold-red `error` label, bold-blue `-->`/`|` gutter, bold-cyan line
-     number, bold-red caret run with a red trailing message, and
-     cyan `= note:` / green `= help:` follow-ups. Returns HTML; every
-     dynamic fragment goes through esc(). */
+     number, bold-red caret run with a red trailing message, and cyan
+     `= note:` / green `= help:` follow-ups. Returns ANSI text so it can
+     be written directly into the Xterm output pane. */
   function renderDiagnostic(error) {
     var name = error.file || activeFile().name;
     var sourceText = fileContentFor(error.file);
     var sourceLines = sourceText ? sourceText.split("\n") : [];
     var messageLines = String(error.message == null ? "" : error.message)
       .split("\n");
-    var label = '<span class="diag-label">error</span>';
+    var label = paint("1;31", "error");
     var lines = [
       messageLines[0]
-        ? label + ": " + esc(messageLines[0])
+        ? label + ": " + ansiSafe(messageLines[0])
         : label + ":"
     ];
     // Continuation lines indent under the label ("error" + ": ").
     var headerIndent = " ".repeat(7);
     for (var m = 1; m < messageLines.length; m++) {
-      lines.push(headerIndent + esc(messageLines[m]));
+      lines.push(headerIndent + ansiSafe(messageLines[m]));
     }
     var gutter = "";
     if (error.line != null) {
@@ -578,10 +1363,9 @@
       if (error.column != null) {
         location += ":" + error.column;
       }
-      lines.push(esc(gutter) +
-        '<span class="diag-marker">--></span> ' + esc(location));
+      lines.push(gutter + paint("1;34", "-->") + " " + ansiSafe(location));
     } else {
-      lines.push('<span class="diag-marker">--></span> ' + esc(name));
+      lines.push(paint("1;34", "-->") + " " + ansiSafe(name));
     }
     if (error.line != null && error.line >= 1 &&
         error.line <= sourceLines.length) {
@@ -599,42 +1383,48 @@
         1,
         expandTabs(rawLine.slice(column - 1, endInclusive)).length
       );
-      var pipe = '<span class="diag-marker">|</span>';
-      lines.push(esc(gutter) + " " + pipe);
+      var pipe = paint("1;34", "|");
+      lines.push(gutter + " " + pipe);
       lines.push(
-        '<span class="diag-lineno">' + esc(String(error.line)) + "</span> " +
-        pipe + " " + esc(expandTabs(rawLine))
+        paint("1;36", String(error.line)) + " " +
+        pipe + " " + ansiSafe(expandTabs(rawLine))
       );
-      var base = esc(gutter) + " " + pipe + " " +
+      var base = gutter + " " + pipe + " " +
         " ".repeat(caretStart);
-      var caret = '<span class="diag-caret">' +
-        "^".repeat(caretLength) + "</span>";
+      var caret = paint("1;31", "^".repeat(caretLength));
       var first = messageLines[0] || "";
       lines.push(
         base + caret +
-        (first ? ' <span class="diag-msg">' + esc(first) + "</span>" : "")
+        (first ? " " + paint("31", first) : "")
       );
       for (var c = 1; c < messageLines.length; c++) {
         var rest = messageLines[c];
         lines.push(rest
-          ? base + '  <span class="diag-msg">' + esc(rest) + "</span>"
+          ? base + "  " + paint("31", rest)
           : (base + "  ").replace(/ +$/, ""));
       }
     }
     return lines
-      .concat(hintLines(error.notes, error.helps, gutter))
+      .concat(hintLinesAnsi(error.notes, error.helps, gutter))
       .join("\n");
   }
 
+  function showTerminalError(text) {
+    clearOutput();
+    writeOutput(paint("1;31", text), false);
+    terminalHasError = true;
+  }
+
   function renderOutput(result) {
-    els.output.textContent = "";
-    els.errors.textContent = "";
+    clearOutput();
+    var hadOutput = false;
 
     if (result.output && result.output.length) {
-      els.output.textContent = result.output.join("\n");
+      writeOutput(result.output.join("\n"), false);
+      hadOutput = true;
       els.output.classList.remove("output-pane-empty");
     } else if (result.ok) {
-      els.output.textContent = "(no output)";
+      writeOutput("(no output)", true);
       els.output.classList.add("output-pane-empty");
     } else {
       els.output.classList.remove("output-pane-empty");
@@ -648,7 +1438,11 @@
         }
         return renderDiagnostic(error);
       });
-      els.errors.innerHTML = blocks.join("\n\n");
+      terminalHasError = true;
+      if (hadOutput) {
+        writeOutput("\n\n", false);
+      }
+      writeOutput(blocks.join("\n\n"), false);
     }
 
     var ms = typeof result.durationMs === "number" ? result.durationMs : null;
@@ -658,6 +1452,32 @@
     } else {
       setStatus((ms != null ? "Failed in " + ms + " ms" : "Failed") + strictNote, "error");
     }
+  }
+
+  function renderCheckResult(result, name) {
+    clearOutput();
+    clearLinters();
+    var target = name || activeFile().name;
+    var errors = result && result.errors ? result.errors : [];
+    var ms = result && typeof result.durationMs === "number" ? result.durationMs : null;
+    if (result && result.ok) {
+      writeOutput(target + ": syntax is valid", false);
+      setStatus((ms != null ? "Checked in " + ms + " ms" : "Checked") + " — " + target, "ok");
+      return;
+    }
+    terminalHasError = true;
+    var blocks = errors.map(function (error) {
+      if (!error.file || error.file === activeFile().name) {
+        markError(error);
+      }
+      return renderDiagnostic(error);
+    });
+    if (blocks.length) {
+      writeOutput(blocks.join("\n\n"), false);
+    } else {
+      writeOutput("Check failed.", false);
+    }
+    setStatus((ms != null ? "Failed in " + ms + " ms" : "Failed") + " — " + target, "error");
   }
 
   /* ---------- worker ---------- */
@@ -682,6 +1502,9 @@
           updateConfigIndicator();
           setStatus(idleStatus(), "idle");
           els.run.disabled = false;
+          if (!terminalBusy) {
+            showTerminalPrompt(!(outputTerminal && outputTerminal.buffer.active.length > 1));
+          }
         } else if (data.type === "error") {
           setStatus("Runtime failed to load", "error");
           setFatal(
@@ -709,20 +1532,28 @@
       }
       els.run.disabled = false;
       if (data.type === "result") {
-        if (els.format && els.format.getAttribute("data-busy") === "1") {
+        if (activeRequestKind === "format") {
           handleFormatResult(data.result);
+        } else if (activeRequestKind === "check") {
+          renderCheckResult(data.result, checkTarget);
+        } else if (activeRequestKind === "repl-check") {
+          handleReplCheckResult(data.result);
+          return;
         } else {
           renderOutput(data.result);
         }
+        showTerminalPrompt(false);
       } else if (data.type === "error") {
         setStatus("Runner error", "error");
-        els.errors.innerHTML = diagPlain(data.message || String(data));
+        showTerminalError(data.message || String(data));
+        showTerminalPrompt(false);
       }
     });
     worker.addEventListener("error", function (event) {
       setStatus("Worker error", "error");
       setFatal(event.message || "The playground worker crashed.");
       els.run.disabled = false;
+      showTerminalPrompt(false);
     });
     worker.postMessage({ type: "boot" });
   }
@@ -732,7 +1563,30 @@
     return pendingRunId;
   }
 
-  function run() {
+  function armRunTimer() {
+    if (runTimer) {
+      clearTimeout(runTimer);
+      runTimer = null;
+    }
+    var timedOutId = activeRunId;
+    runTimer = setTimeout(function () {
+      if (activeRunId !== timedOutId) {
+        return;
+      }
+      terminalBusy = false;
+      setStatus("Stopped after " + RUN_TIMEOUT_MS / 1000 + "s (possible infinite loop)", "error");
+      showTerminalError(
+        "Execution timed out. The program was terminated so the page stays responsive."
+      );
+      spawnWorker();
+      els.run.disabled = false;
+    }, RUN_TIMEOUT_MS);
+  }
+
+  function run(entryName) {
+    if (entryName && typeof entryName !== "string") {
+      entryName = null;
+    }
     if (!worker) {
       spawnWorker();
     }
@@ -741,7 +1595,9 @@
       runTimer = null;
     }
 
+    activeRequestKind = "run";
     activeRunId = nextMessageId();
+    terminalBusy = true;
     els.run.disabled = true;
     if (els.format) {
       els.format.removeAttribute("data-busy");
@@ -755,72 +1611,140 @@
       type: "run",
       id: activeRunId,
       files: collectFilesForRun(),
-      entry: entryFileName(),
+      entry: entryName || entryFileName(),
       config: runConfig
     });
 
-    runTimer = setTimeout(function () {
-      if (activeRunId !== pendingRunId) {
-        return;
-      }
-      setStatus("Stopped after " + RUN_TIMEOUT_MS / 1000 + "s (possible infinite loop)", "error");
-      els.errors.innerHTML = diagPlain(
-        "Execution timed out. The program was terminated so the page stays responsive."
-      );
-      els.output.textContent = "";
-      spawnWorker();
-      els.run.disabled = false;
-    }, RUN_TIMEOUT_MS);
+    armRunTimer();
   }
 
   function handleFormatResult(result) {
+    var targetName = formatTarget || activeFile().name;
     if (els.format) {
       els.format.removeAttribute("data-busy");
     }
     if (!result || result.ok === false) {
+      formatTarget = null;
+      formatFromTerminal = false;
       setStatus("Format failed", "error");
-      els.errors.innerHTML = diagPlain(
+      showTerminalError(
         (result && result.error) || "Could not format this file."
       );
       return;
     }
     var formatted = result.source;
-    if (typeof formatted === "string" && editor) {
-      var model = editor.getModel();
-      if (model) {
+    if (typeof formatted === "string") {
+      var model = models[targetName];
+      if (targetName === activeFile().name && editor) {
+        model = editor.getModel();
+      }
+      if (model && !model.isDisposed()) {
         suppressChange = true;
-        var pos = editor.getPosition();
+        var pos = targetName === activeFile().name && editor
+          ? editor.getPosition()
+          : null;
         model.setValue(formatted);
-        if (pos) {
+        if (pos && editor) {
           editor.setPosition({
             lineNumber: Math.min(pos.lineNumber, model.getLineCount()),
             column: 1
           });
         }
-        syncActiveFromEditor();
         suppressChange = false;
       }
-      setStatus("Formatted " + activeFile().name, "ok");
-      els.errors.textContent = "";
+      var file = findProjectFile(targetName);
+      if (file) {
+        file.content = formatted;
+      }
+      if (targetName === activeFile().name) {
+        syncActiveFromEditor();
+      }
+      setStatus("Formatted " + targetName, "ok");
+      if (terminalHasError) {
+        clearOutput();
+      }
+      if (formatFromTerminal) {
+        writeOutput("Formatted " + targetName, false);
+      }
     }
+    formatTarget = null;
+    formatFromTerminal = false;
   }
 
-  function formatActive() {
-    if (!worker || !workerReady) {
-      setStatus("Runtime still loading…", "busy");
+  function formatFile(name, fromTerminal) {
+    var file = findProjectFile(name);
+    if (!file) {
+      terminalError("x: cannot read '" + name + "': no such file");
       return;
     }
+    if (!worker || !workerReady) {
+      formatFromTerminal = false;
+      setStatus("Runtime still loading…", "busy");
+      writeOutput("Runtime still loading; try again.", false);
+      finishTerminalCommand();
+      return;
+    }
+    formatFromTerminal = !!fromTerminal;
     syncActiveFromEditor();
+    formatTarget = file.name;
+    activeRequestKind = "format";
     activeRunId = nextMessageId();
+    terminalBusy = true;
     if (els.format) {
       els.format.setAttribute("data-busy", "1");
     }
-    setStatus("Formatting " + activeFile().name + "…", "busy");
+    setStatus("Formatting " + file.name + "…", "busy");
     worker.postMessage({
       type: "format",
       id: activeRunId,
-      source: activeFile().content || "",
-      name: activeFile().name
+      source: contentForProjectFile(file),
+      name: file.name
+    });
+    armRunTimer();
+  }
+
+  function formatActive() {
+    formatFile(activeFile().name, false);
+  }
+
+  /* ---------- help / keyboard shortcuts modal ---------- */
+
+  function initHelpModal() {
+    var toggle = $("help-toggle");
+    var modal = $("help-modal");
+    var dialog = $("help-dialog");
+    var closeBtn = $("help-close");
+    if (!toggle || !modal) {
+      return;
+    }
+    function setOpen(open) {
+      modal.hidden = !open;
+      if (open) {
+        if (dialog) {
+          dialog.focus();
+        }
+      } else {
+        toggle.focus();
+      }
+    }
+    toggle.addEventListener("click", function () {
+      setOpen(modal.hidden);
+    });
+    if (closeBtn) {
+      closeBtn.addEventListener("click", function () {
+        setOpen(false);
+      });
+    }
+    modal.addEventListener("mousedown", function (event) {
+      if (event.target === modal) {
+        setOpen(false);
+      }
+    });
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && !modal.hidden) {
+        event.preventDefault();
+        setOpen(false);
+      }
     });
   }
 
@@ -928,6 +1852,73 @@
     } catch (ignore) {
       return null;
     }
+  }
+
+  /* ---------- pane fullscreen ---------- */
+
+  function setFullscreenMode(mode, persist) {
+    if (mode !== "editor" && mode !== "output") {
+      mode = "";
+    }
+    fullscreenMode = mode;
+    document.body.classList.toggle("playground-fullscreen-editor", mode === "editor");
+    document.body.classList.toggle("playground-fullscreen-output", mode === "output");
+
+    function sync(button, own) {
+      if (!button) {
+        return;
+      }
+      var active = mode === own;
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+      button.title = active ? "Restore " + own + " pane" : "Full screen " + own;
+      button.setAttribute("aria-label", button.title);
+    }
+
+    sync($("editor-fullscreen"), "editor");
+    sync($("output-fullscreen"), "output");
+
+    if (persist) {
+      try {
+        if (mode) {
+          localStorage.setItem(FULLSCREEN_STORAGE_KEY, mode);
+        } else {
+          localStorage.removeItem(FULLSCREEN_STORAGE_KEY);
+        }
+      } catch (ignore) { /* private mode */ }
+    }
+
+    requestAnimationFrame(function () {
+      if (editor) {
+        editor.layout();
+      }
+      window.dispatchEvent(new Event("resize"));
+    });
+  }
+
+  function initFullscreen() {
+    var editorButton = $("editor-fullscreen");
+    var outputButton = $("output-fullscreen");
+    if (editorButton) {
+      editorButton.addEventListener("click", function () {
+        setFullscreenMode(fullscreenMode === "editor" ? "" : "editor", true);
+      });
+    }
+    if (outputButton) {
+      outputButton.addEventListener("click", function () {
+        setFullscreenMode(fullscreenMode === "output" ? "" : "output", true);
+      });
+    }
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && fullscreenMode) {
+        setFullscreenMode("", true);
+      }
+    });
+    try {
+      var saved = localStorage.getItem(FULLSCREEN_STORAGE_KEY);
+      if (saved === "editor" || saved === "output") {
+        setFullscreenMode(saved, false);
+      }
+    } catch (ignore) { /* private mode */ }
   }
 
   function initViewportGate() {
@@ -1126,9 +2117,6 @@
     items.forEach(function (item) {
       var name = item.displayText || item.text;
       var lowerName = name.toLowerCase();
-      if (lowerName === lowered) {
-        return;
-      }
       if (lowerName.indexOf(lowered) === 0) {
         starts.push(item);
       } else if (lowerName.indexOf(lowered) !== -1) {
@@ -1141,7 +2129,11 @@
   function dottedChain(linePrefix) {
     var chain = [];
     var re = /([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*$/;
-    var cursor = linePrefix;
+    // Drop the member/identifier currently being typed so `Math.Inf`
+    // still resolves the receiver chain `Math`; otherwise only complete
+    // `Math.` chains would use Math members and partial members would fall
+    // back to the global `*` list.
+    var cursor = linePrefix.replace(/[A-Za-z_][A-Za-z0-9_]*\s*$/, "");
     while (true) {
       var match = cursor.match(re);
       if (!match) {
@@ -1162,6 +2154,220 @@
       /\([^()]*[A-Za-z_][A-Za-z0-9_]*\s*:\s*[A-Za-z_]*$/.test(before);
   }
 
+  function splitTopLevel(text, separator) {
+    var parts = [];
+    var depth = 0;
+    var start = 0;
+    for (var i = 0; i < text.length; i += 1) {
+      var ch = text[i];
+      if (ch === "<" || ch === "(" || ch === "[" || ch === "{") {
+        depth += 1;
+      } else if (ch === ">" || ch === ")" || ch === "]" || ch === "}") {
+        depth -= 1;
+      } else if (ch === separator && depth === 0) {
+        parts.push(text.slice(start, i));
+        start = i + 1;
+      }
+    }
+    parts.push(text.slice(start));
+    return parts;
+  }
+
+  // Resolve an annotation such as `UserDetails`, `Object<UserDetails>`, or a
+  // simple `type Participants = Object<integer, Participant>` alias to the
+  // interface/class members an object literal should provide.
+  function shapeForType(typeText, decls, depth) {
+    if (!typeText || depth > 4) {
+      return null;
+    }
+    var text = typeText.trim().replace(/^export\s+/, "");
+    var alias = decls.typeAliases && decls.typeAliases[text];
+    if (alias) {
+      return shapeForType(alias, decls, depth + 1);
+    }
+    var generic = /^[Oo]bject\s*<([\s\S]*)>$/.exec(text);
+    if (generic) {
+      var args = splitTopLevel(generic[1], ",").map(function (part) {
+        return part.trim();
+      }).filter(Boolean);
+      if (args.length === 1) {
+        // `Object<T>` is the single-object form: complete the shape of T.
+        return shapeForType(args[0], decls, depth + 1);
+      }
+      var valueType = args.length > 1 ? args[1] : args[0];
+      var valueShape = shapeForType(valueType, decls, depth + 1);
+      if (!valueShape) {
+        return null;
+      }
+      return {
+        kind: "map",
+        members: [],
+        memberTypes: {},
+        valueType: valueType,
+        valueShape: valueShape
+      };
+    }
+    var owner = decls.typeMembers[text];
+    if (owner && owner.members) {
+      return {
+        kind: owner.kind,
+        members: owner.members,
+        memberTypes: owner.memberTypes || {}
+      };
+    }
+    return null;
+  }
+
+  function lastFunctionReturnType(before) {
+    var re = /(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_<>,|.\[\] ]*?)\s+function\s+[A-Za-z_]\w*\s*\([^)]*\)/g;
+    var match;
+    var last = null;
+    while ((match = re.exec(before)) !== null) {
+      last = match[1].trim().replace(
+        /^(?:export|public|private|protected|static|final|abstract|virtual|override|async)\s+/,
+        ""
+      );
+    }
+    if (!last || isCatalogKeyword(last)) {
+      return null;
+    }
+    return last;
+  }
+
+  function objectLiteralTarget(before, decls) {
+    var ret = /return\s*\{[^}]*$/.exec(before);
+    if (ret) {
+      var returnType = lastFunctionReturnType(before);
+      var returnShape = shapeForType(returnType, decls, 0);
+      if (returnShape) {
+        return {
+          shape: returnShape,
+          open: before.lastIndexOf("{"),
+          topOpen: ret.index + ret[0].indexOf("{")
+        };
+      }
+    }
+    var typed = /(?:let|const|var)\s+([A-Za-z_]\w*)\s*:\s*([A-Za-z_][A-Za-z0-9_<>,|.\[\] ]*?)\s*=\s*\{[^}]*$/.exec(before);
+    if (typed) {
+      var typedShape = shapeForType(typed[2], decls, 0);
+      if (typedShape) {
+        return {
+          shape: typedShape,
+          open: before.lastIndexOf("{"),
+          topOpen: typed.index + typed[0].indexOf("{")
+        };
+      }
+    }
+    var declared = /(?:let|const|var)\s+([A-Za-z_][A-Za-z0-9_<>,|.\[\] ]*?)\s+([A-Za-z_]\w*)\s*=\s*\{[^}]*$/.exec(before);
+    if (declared) {
+      var declaredShape = shapeForType(declared[1], decls, 0);
+      if (declaredShape) {
+        return {
+          shape: declaredShape,
+          open: before.lastIndexOf("{"),
+          topOpen: declared.index + declared[0].indexOf("{")
+        };
+      }
+    }
+    return null;
+  }
+
+  function objectLiteralContext(before, decls) {
+    var target = objectLiteralTarget(before, decls);
+    if (!target || target.open < 0) {
+      return null;
+    }
+    var segment = before.slice(target.open + 1);
+    var shape = target.shape;
+    if (shape.kind === "map") {
+      shape = shape.valueShape;
+    }
+    if (target.open !== target.topOpen) {
+      var parentKey = /([A-Za-z_]\w*)\s*:\s*$/.exec(before.slice(0, target.open));
+      if (shape.kind === "map") {
+        shape = shape.valueShape;
+      } else if (parentKey) {
+        shape = shapeForType(shape.memberTypes[parentKey[1]], decls, 0) || shape;
+      }
+    }
+    var used = {};
+    var keyRe = /(?:^|,)\s*([A-Za-z_]\w*)\s*:/g;
+    var match;
+    while ((match = keyRe.exec(segment)) !== null) {
+      used[match[1]] = true;
+    }
+    var valueMatch = /(?:^|,)\s*([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)?\s*$/.exec(segment);
+    if (valueMatch) {
+      return {
+        kind: "value",
+        key: valueMatch[1],
+        fieldType: shape.kind === "map"
+          ? shape.valueType
+          : shape.memberTypes[valueMatch[1]],
+        shape: shape
+      };
+    }
+    if (shape.kind === "map") {
+      return null;
+    }
+    return { kind: "key", used: used, shape: shape };
+  }
+
+  function enumValueItems(typeName, decls) {
+    var owner = decls.typeMembers && decls.typeMembers[typeName];
+    if (!owner || owner.kind !== "enum" || !owner.members) {
+      return null;
+    }
+    return owner.members.map(function (member) {
+      return {
+        text: typeName + "." + member,
+        type: "enumMember",
+        detail: "enum member"
+      };
+    });
+  }
+
+  function insideInterfaceBody(before) {
+    return /\binterface\s+[A-Za-z_]\w*[^{]*\{[^}]*$/.test(before);
+  }
+
+  function inInterfaceTypePosition(linePrefix, before) {
+    if (!insideInterfaceBody(before)) {
+      return false;
+    }
+    var rest = linePrefix.replace(/^\s+/, "");
+    return /^[A-Za-z_]\w*\s*:\s*[A-Za-z_]*$/.test(rest) ||
+      /^[A-Za-z_]\w*\s+[A-Za-z_]*$/.test(rest) ||
+      /^[A-Za-z_]*$/.test(rest);
+  }
+
+  function normalizeTypeName(typeText) {
+    if (!typeText) {
+      return typeText;
+    }
+    var text = String(typeText).trim();
+    var lower = text.toLowerCase();
+    var primitives = {
+      string: "string",
+      str: "string",
+      integer: "integer",
+      int: "integer",
+      float: "float",
+      number: "number",
+      boolean: "boolean",
+      bool: "boolean",
+      any: "any",
+      void: "void"
+    };
+    if (primitives[lower]) {
+      return primitives[lower];
+    }
+    if (/^object\s*</.test(text)) {
+      return "object";
+    }
+    return text;
+  }
+
   function inferVarType(content, name) {
     if (!name) {
       return null;
@@ -1171,26 +2377,30 @@
       "(?:let|const|var)\\s+" + name + "\\s*:\\s*([A-Za-z_][A-Za-z0-9_]*)"
     ).exec(content);
     if (declared && declared[1]) {
-      return declared[1];
+      return normalizeTypeName(declared[1]);
     }
     var spaced = new RegExp(
       "(?:let|const|var)\\s+(object\\s*<[^>]+>|[A-Za-z_][A-Za-z0-9_]*)" +
         "\\s+" + name + "\\b"
     ).exec(content);
     if (spaced && spaced[1]) {
-      return /^object\b/.test(spaced[1]) ? "object" : spaced[1];
+      return /^object\b/.test(spaced[1]) ? "object" : normalizeTypeName(spaced[1]);
     }
     var typed = new RegExp(
       "\\b(integer|int|float|string|boolean|any|void)\\s+" + name + "\\b"
     ).exec(content);
     if (typed) {
-      return typed[1] === "int" ? "integer" : typed[1];
+      return normalizeTypeName(typed[1]);
     }
     var init = new RegExp(
       "(?:let|const|var)\\s+" + name + "\\s*=\\s*([^;\\n]+)"
     ).exec(content);
     if (init) {
       var rhs = init[1].trim();
+      var awaited = /^await\s+([\s\S]+)$/.exec(rhs);
+      if (awaited) {
+        rhs = awaited[1].trim();
+      }
       if (/^["'`]/.test(rhs)) {
         return "string";
       }
@@ -1208,13 +2418,24 @@
       }
       var newCall = /^new\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(rhs);
       if (newCall) {
-        return newCall[1];
+        return normalizeTypeName(newCall[1]);
       }
       var enumRef = /^([A-Za-z_][A-Za-z0-9_]*)\.[A-Za-z_]/.exec(rhs);
       if (enumRef) {
-        return enumRef[1];
+        return normalizeTypeName(enumRef[1]);
       }
-      if (/^[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(rhs)) {
+      var call = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhs);
+      if (call) {
+        var decls = collectDeclarations(content);
+        var fn = decls.functionReturns && decls.functionReturns[call[1]];
+        if (fn) {
+          if (fn.isAsync && !awaited) {
+            return "Promise";
+          }
+          if (fn.type) {
+            return normalizeTypeName(fn.type);
+          }
+        }
         return "function";
       }
     }
@@ -1736,10 +2957,18 @@
     var variables = [];
     var types = [];
     var typeMembers = {};
+    var typeAliases = {};
+    var functionReturns = {};
     var seenVar = {};
     var seenType = {};
     if (!content) {
-      return { variables: variables, types: types, typeMembers: typeMembers };
+      return {
+        variables: variables,
+        types: types,
+        typeMembers: typeMembers,
+        typeAliases: typeAliases,
+        functionReturns: functionReturns
+      };
     }
     content = content
       .replace(/\/\*[\s\S]*?\*\//g, " ")
@@ -1767,9 +2996,26 @@
       addType(match[2], match[1]);
     }
 
+    var aliasRe = /\btype\s+([A-Za-z_]\w*)\s*=\s*([^;\n]+)/g;
+    while ((match = aliasRe.exec(content)) !== null) {
+      typeAliases[match[1]] = match[2].trim();
+    }
+
     var fnRe = /\bfunction(?:\s*<[^<>]*>)?\s+([A-Za-z_][A-Za-z0-9_]*)/g;
     while ((match = fnRe.exec(content)) !== null) {
       addVar(match[1], "function", "method");
+    }
+
+    var typedFnRe =
+      /(?:^|\n)\s*(?:export\s+)?(?:(async)\s+)?([A-Za-z_][A-Za-z0-9_<>,|.\[\]\s?]*?)\s+function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+    while ((match = typedFnRe.exec(content)) !== null) {
+      var returnType = match[2] && match[2].trim() !== "async"
+        ? normalizeTypeName(match[2])
+        : null;
+      functionReturns[match[3]] = {
+        type: returnType,
+        isAsync: Boolean(match[1]) || String(match[2] || "").trim() === "async"
+      };
     }
 
     var colonVarRe = /\b(?:let|const|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:/g;
@@ -1817,6 +3063,7 @@
         continue;
       }
       var classMembers = [];
+      var memberTypes = {};
       match[2].split(/[,;\n]/).forEach(function (piece) {
         var text = piece
           .replace(
@@ -1835,15 +3082,17 @@
           return;
         }
         var fieldText = text.replace(/=.*$/, "").trim();
-        var fieldMatch = /^.*\s([A-Za-z_][A-Za-z0-9_]*)$/.exec(fieldText);
+        var fieldMatch = /^(.*?)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(fieldText);
         if (fieldMatch) {
-          classMembers.push(fieldMatch[1]);
+          classMembers.push(fieldMatch[2]);
+          memberTypes[fieldMatch[2]] = fieldMatch[1].trim();
         }
       });
       typeMembers[match[1]] = {
         kind: match[0].indexOf("interface") === 0 ||
           /\binterface\b/.test(match[0]) ? "interface" : "class",
-        members: classMembers
+        members: classMembers,
+        memberTypes: memberTypes
       };
     }
 
@@ -1919,7 +3168,13 @@
       registerNamespace(nsStack.pop());
     }
 
-    return { variables: variables, types: types, typeMembers: typeMembers };
+    return {
+      variables: variables,
+      types: types,
+      typeMembers: typeMembers,
+      typeAliases: typeAliases,
+      functionReturns: functionReturns
+    };
   }
 
   function dedupeItems(items) {
@@ -1934,6 +3189,17 @@
       unique.push(item);
     });
     return unique;
+  }
+
+  function prioritizeItems(items, group) {
+    return (items || []).map(function (item, index) {
+      var copy = {};
+      Object.keys(item).forEach(function (key) {
+        copy[key] = item[key];
+      });
+      copy.sortText = String(group) + String(1000 + index).slice(1);
+      return copy;
+    });
   }
 
   function kindForType(type) {
@@ -1951,13 +3217,37 @@
     }
   }
 
-  function toCompletion(item, range) {
+  function autoImportEdit(model, path) {
+    if (!model || !path) {
+      return null;
+    }
+    var escaped = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    var imported = new RegExp(
+      "^\\s*import\\s+" + escaped + "\\s*(?:as\\s+[A-Za-z_][A-Za-z0-9_]*)?\\s*;?\\s*$",
+      "m"
+    ).test(model.getValue());
+    if (imported) {
+      return null;
+    }
+    return {
+      range: new monaco.Range(1, 1, 1, 1),
+      text: "import " + path + "\n"
+    };
+  }
+
+  function toCompletion(item, range, model) {
     var result = {
       label: item.displayText || item.text,
       kind: kindForType(item.type),
       insertText: item.snippet || item.text,
       range: range
     };
+    if (item.importPath) {
+      var importEdit = autoImportEdit(model, item.importPath);
+      if (importEdit) {
+        result.additionalTextEdits = [importEdit];
+      }
+    }
     if (item.detail) {
       result.detail = item.detail;
       result.documentation = { value: item.detail };
@@ -1992,7 +3282,7 @@
     var importPath = /\bimport\s+([A-Za-z0-9_.]*)$/.exec(linePrefix);
     if (importPath) {
       return importCompletions(importPath[1], model).map(function (item) {
-        return toCompletion(item, range);
+        return toCompletion(item, range, model);
       });
     }
 
@@ -2000,7 +3290,7 @@
       linePrefix, model.getLineContent(position.lineNumber), content
     );
     if (destructured) {
-      return destructured.map(function (item) { return toCompletion(item, range); });
+      return destructured.map(function (item) { return toCompletion(item, range, model); });
     }
 
     if (chain.length || /\.\s*[A-Za-z0-9_]*$/.test(linePrefix)) {
@@ -2016,45 +3306,187 @@
       // All open files: a type/import declared in another tab belongs in
       // this file's suggestions too.
       var projectDecls = collectDeclarations(allProjectContent());
-      if (inTypePosition(linePrefix)) {
-        var typePool = (catalog().types || [])
-          .concat(catalog().keywords || [])
-          .concat(projectDecls.types);
-        var rest = prefixFilter(
-          (catalog().builtins || [])
+      var cursorIndex = model.getOffsetAt(position);
+      var before = content.slice(0, cursorIndex);
+      var objectCtx = objectLiteralContext(before, projectDecls);
+      var typeContext = inTypePosition(linePrefix) ||
+        inInterfaceTypePosition(linePrefix, before);
+      if (objectCtx && objectCtx.kind === "key") {
+        var keyItems = (objectCtx.shape.members || []).filter(function (name) {
+          return !objectCtx.used[name];
+        }).map(function (name) {
+          return { text: name, type: "property", detail: "field" };
+        });
+        list = prefixFilter(keyItems, wordPrefix);
+      } else if (objectCtx && objectCtx.kind === "value") {
+        var enumItems = enumValueItems(objectCtx.fieldType, projectDecls);
+        if (enumItems) {
+          list = prefixFilter(enumItems, wordPrefix);
+        } else {
+          typeContext = true;
+        }
+      }
+      if (!list) {
+        if (typeContext) {
+          // User-declared interfaces/enums come before the static catalog so
+          // Ctrl+Space in an empty type slot surfaces `Gender` immediately.
+          var typePool = prioritizeItems(projectDecls.types || [], 0)
+            .concat(prioritizeItems(catalog().types || [], 1))
+            .concat(prioritizeItems(catalog().keywords || [], 2));
+          var rest = prioritizeItems(prefixFilter(
+            (catalog().builtins || [])
+              .concat(catalog().classes || [])
+              .concat(catalog().snippets || [])
+              .concat(projectDecls.variables),
+            wordPrefix
+          ), 3);
+          list = prefixFilter(dedupeItems(typePool), wordPrefix).concat(rest);
+        } else {
+          var pool = []
+            .concat(catalog().types || [])
+            .concat(catalog().keywords || [])
+            .concat(catalog().builtins || [])
             .concat(catalog().classes || [])
             .concat(catalog().snippets || [])
-            .concat(projectDecls.variables),
-          wordPrefix
-        );
-        list = prefixFilter(dedupeItems(typePool), wordPrefix).concat(rest);
-      } else {
-        var pool = []
-          .concat(catalog().types || [])
-          .concat(catalog().keywords || [])
-          .concat(catalog().builtins || [])
-          .concat(catalog().classes || [])
-          .concat(catalog().snippets || [])
-          .concat(projectDecls.types)
-          .concat(projectDecls.variables);
-        list = prefixFilter(dedupeItems(pool), wordPrefix);
-        if (
-          wordPrefix.length >= 2 &&
-          "import".indexOf(wordPrefix.toLowerCase()) === 0
-        ) {
-          list.forEach(function (item) {
-            if (item.text === "import") {
-              item.sortText = "0import";
-            }
-          });
+            .concat(projectDecls.types)
+            .concat(projectDecls.variables);
+          list = prefixFilter(dedupeItems(pool), wordPrefix);
+          if (
+            wordPrefix.length >= 2 &&
+            "import".indexOf(wordPrefix.toLowerCase()) === 0
+          ) {
+            list.forEach(function (item) {
+              if (item.text === "import") {
+                item.sortText = "0import";
+              }
+            });
+          }
         }
       }
     }
 
-    return list.map(function (item) { return toCompletion(item, range); });
+    return list.map(function (item) { return toCompletion(item, range, model); });
   }
 
   /* ---------- Monaco language + editor ---------- */
+
+  function maskComments(content) {
+    return content
+      .replace(/\/\*[\s\S]*?\*\//g, function (match) {
+        return match.replace(/[^\n]/g, " ");
+      })
+      .replace(/\/\/[^\n]*/g, function (match) {
+        return new Array(match.length + 1).join(" ");
+      });
+  }
+
+  function collectDefinitionIndex(content) {
+    var index = Object.create(null);
+    if (!content) {
+      return index;
+    }
+    var text = maskComments(content);
+    function add(name, offset) {
+      if (name && index[name] === undefined) {
+        index[name] = offset;
+      }
+    }
+    var match;
+    var typeRe = /\b(function|class|interface|enum|type|namespace)\s+([A-Za-z_][A-Za-z0-9_]*)/g;
+    while ((match = typeRe.exec(text)) !== null) {
+      add(match[2], match.index + match[0].lastIndexOf(match[2]));
+    }
+    var varRe = /\b(let|const|var)\s+([^=;\n]+)/g;
+    while ((match = varRe.exec(text)) !== null) {
+      var lhs = match[2].trim();
+      if (!lhs || lhs.charAt(0) === "{" || lhs.charAt(0) === "[") {
+        continue;
+      }
+      var name = null;
+      if (lhs.indexOf(":") >= 0) {
+        var colonName = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(lhs);
+        name = colonName ? colonName[1] : null;
+      } else {
+        var ids = lhs.match(/[A-Za-z_][A-Za-z0-9_]*/g);
+        name = ids && ids.length ? ids[ids.length - 1] : null;
+      }
+      if (name) {
+        var lhsStart = match.index + match[0].indexOf(match[2]);
+        var local = lhs.indexOf(":") >= 0 ? lhs.indexOf(name) : lhs.lastIndexOf(name);
+        add(name, lhsStart + local);
+      }
+    }
+    var fnParamRe = /\bfunction(?:\s*<[^<>]*>)?\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]*)\)/g;
+    while ((match = fnParamRe.exec(text)) !== null) {
+      var params = match[1].split(",");
+      var paramsStart = match.index + match[0].indexOf("(");
+      params.forEach(function (part) {
+        var paramIds = part.match(/[A-Za-z_][A-Za-z0-9_]*/g);
+        if (!paramIds || !paramIds.length) {
+          return;
+        }
+        var paramName = paramIds[paramIds.length - 1];
+        add(paramName, paramsStart + match[1].indexOf(part) + part.lastIndexOf(paramName));
+      });
+    }
+    return index;
+  }
+
+  function findDefinition(model, position) {
+    if (!model) {
+      return null;
+    }
+    var word = model.getWordAtPosition(position);
+    if (!word) {
+      return null;
+    }
+    var name = word.word;
+    function locationFor(source, offset) {
+      var pos = source.getPositionAt(offset);
+      return {
+        uri: source.uri || source.getUri(),
+        range: new monaco.Range(
+          pos.lineNumber,
+          pos.column,
+          pos.lineNumber,
+          pos.column + name.length
+        )
+      };
+    }
+    var current = collectDefinitionIndex(model.getValue());
+    if (current[name] !== undefined) {
+      return locationFor(model, current[name]);
+    }
+    var files = project.files || [];
+    for (var i = 0; i < files.length; i += 1) {
+      var other = models[files[i].name] || getModelFor(files[i]);
+      if (!other || other === model || other.isDisposed()) {
+        continue;
+      }
+      var otherIndex = collectDefinitionIndex(other.getValue());
+      if (otherIndex[name] !== undefined) {
+        return locationFor(other, otherIndex[name]);
+      }
+    }
+    return null;
+  }
+
+  function revealDefinitionAt(position) {
+    if (!editor || !position) {
+      return false;
+    }
+    var definition = findDefinition(editor.getModel(), position);
+    if (!definition) {
+      return false;
+    }
+    editor.setPosition({
+      lineNumber: definition.range.startLineNumber,
+      column: definition.range.startColumn
+    });
+    editor.revealPositionInCenterIfOutsideViewport(editor.getPosition());
+    editor.focus();
+    return true;
+  }
 
   function registerXLanguage() {
     if (monaco.languages.getLanguages().some(function (l) { return l.id === "x"; })) {
@@ -2154,16 +3586,16 @@
           [/'/, { token: "string.quote", bracket: "@close", next: "@pop" }]
         ],
         templateString: [
-          [/[^\\`$]+/, "string"],
+          [/[^\\`{]+/, "string"],
           [/\\./, "string.escape"],
-          [/`\{/, { token: "delimiter", next: "@templateExpr" }],
+          [/\{\{/, "string"],
+          [/\{/, { token: "delimiter.bracket", next: "@templateExpr" }],
           [/`/, { token: "string.quote", bracket: "@close", next: "@pop" }]
         ],
         templateExpr: [
-          [/`/, "delimiter"],
-          [/[{}]/, "delimiter"],
-          [/[^`{}]+/, "expression"],
-          [/`/, { token: "string.quote", next: "@pop" }]
+          [/\{/, { token: "delimiter.bracket", next: "@templateExpr" }],
+          [/\}/, { token: "delimiter.bracket", next: "@pop" }],
+          { include: "@root" }
         ]
       }
     });
@@ -2174,6 +3606,12 @@
       triggerCharacters: ["."],
       provideCompletionItems: function (model, position) {
         return { suggestions: buildCompletions(model, position) };
+      }
+    });
+
+    monaco.languages.registerDefinitionProvider("x", {
+      provideDefinition: function (model, position) {
+        return findDefinition(model, position);
       }
     });
   }
@@ -2200,6 +3638,8 @@
       lineNumbers: "on",
       renderLineHighlight: "all",
       matchBrackets: "always",
+      bracketPairColorization: { enabled: true },
+      guides: { bracketPairs: true },
       autoClosingBrackets: "always",
       autoClosingQuotes: "always",
       autoSurround: "languageDefined",
@@ -2216,6 +3656,7 @@
     editor.onDidChangeModelContent(function () {
       if (!suppressChange) {
         syncActiveFromEditor();
+        scheduleWatchRun();
       }
     });
 
@@ -2229,6 +3670,34 @@
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Space, function () {
       editor.trigger("playground", "editor.action.triggerSuggest", {});
     });
+    editor.addCommand(monaco.KeyCode.F12, function () {
+      revealDefinitionAt(editor.getPosition());
+    });
+
+    // The vendored Monaco build does not expose the definition action on
+    // every platform, so wire Ctrl/Cmd+click directly to the provider.
+    editor.onMouseDown(function (event) {
+      var browserEvent = event.event;
+      if (!browserEvent || (!browserEvent.ctrlKey && !browserEvent.metaKey)) {
+        return;
+      }
+      var position = event.target && event.target.position;
+      if (!position) {
+        return;
+      }
+      var definition = findDefinition(editor.getModel(), position);
+      if (!definition) {
+        return;
+      }
+      browserEvent.preventDefault();
+      browserEvent.stopPropagation();
+      editor.setPosition({
+        lineNumber: definition.range.startLineNumber,
+        column: definition.range.startColumn
+      });
+      editor.revealPositionInCenterIfOutsideViewport(editor.getPosition());
+      editor.focus();
+    });
   }
 
   function init() {
@@ -2236,7 +3705,6 @@
       run: $("run"),
       status: $("run-status"),
       output: $("output"),
-      errors: $("errors"),
       examples: $("examples"),
       reset: $("reset"),
       format: $("format"),
@@ -2245,9 +3713,12 @@
       fatal: $("fatal-bar")
     };
 
+    initOutputTerminal();
     initThemeToggle();
     initSplitter();
+    initFullscreen();
     initViewportGate();
+    initHelpModal();
     initConfigPanel();
 
     setStatus("Loading editor…", "busy");
@@ -2274,6 +3745,7 @@
         populateExamples();
         loadInitialCode();
         renderFileBar();
+        setFullscreenMode(fullscreenMode, false);
       } catch (error) {
         setFatal("Editor failed to start: " + (error && error.message ? error.message : error));
         setStatus("Editor failed to load", "error");

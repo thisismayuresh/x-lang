@@ -6,10 +6,10 @@
 //!   `test_locks.py` (todos #22/#23), `test_http.py`, `test_corpus.py`,
 //!   `test_repl.py`, `test_lint.py`, `test_formatter.py` (covered by
 //!   `tests/formatter.rs`), CLI usage-text assertions (in
-//!   `src/main.rs` cli_render_tests) — see the skip list in
+//!   `src/main.rs` `cli_render_tests`) — see the skip list in
 //!   `tests/lang_behavior.rs`.
 //! - Rust does not validate type annotations at runtime — no
-//!   `has the wrong type` assertions here (typecheck gap, PORT_GAPS.md).
+//!   `has the wrong type` assertions here (typecheck gap, `PORT_GAPS.md`).
 
 use x_lang::api::{self, run_files};
 
@@ -17,22 +17,15 @@ use x_lang::api::{self, run_files};
 
 fn run(source: &str) -> api::RunResult {
     run_files(
-        &[(
-            "main.x".to_string(),
-            format!("{source}\n"),
-        )],
+        &[("main.x".to_string(), format!("{source}\n"))],
         Some("main.x"),
     )
 }
 
 fn ok(source: &str, lines: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
-    let expected: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
+    let expected: Vec<String> = lines.iter().map(std::string::ToString::to_string).collect();
     assert_eq!(
         result.output, expected,
         "source:\n{source}\noutput mismatch"
@@ -342,7 +335,6 @@ function main() { print(new Sum().add(2, 3)); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn bare_inner_instantiation() {
     ok(
         "
@@ -358,7 +350,6 @@ function main() { print(new Outer().make()); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn qualified_inner_instantiation() {
     ok(
         "
@@ -371,7 +362,6 @@ function main() { let i = new Outer.Inner(3); print(i.get()); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn three_level_nesting() {
     ok(
         "
@@ -390,7 +380,6 @@ function main() { print(new A().get()); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn four_level_nesting() {
     ok(
         "
@@ -412,7 +401,6 @@ function main() { print(new L1().get()); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn nested_field_mutation_from_outside() {
     ok(
         "
@@ -425,7 +413,6 @@ function main() { let i = new Outer.Inner(); i.v = 9; print(i.v); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn sibling_access_between_inner_classes() {
     ok(
         "
@@ -442,7 +429,6 @@ function main() { print(new Outer().use()); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn inner_shadows_outer_name() {
     ok(
         "
@@ -459,7 +445,6 @@ function main() { print(new Outer().get()); print(new Item().id); }
 
 // rust bug: nested classes parsed but discarded
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn nested_class_constructor_args() {
     ok(
         "

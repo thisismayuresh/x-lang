@@ -12,6 +12,7 @@
 //! stringification, index rejection, `_SetKey` membership).
 
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::rc::Rc;
 
 use crate::runtime::{
@@ -142,9 +143,9 @@ fn python_str_within(value: &Value, seen: &mut Vec<usize>) -> String {
         Value::Bool(true) => "True".to_string(),
         Value::Bool(false) => "False".to_string(),
         Value::Null => "None".to_string(),
-        Value::Undefined => format!(
-            "<xlang.runtime._UndefinedValue object at 0x{UNDEFINED_ADDRESS:x}>"
-        ),
+        Value::Undefined => {
+            format!("<xlang.runtime._UndefinedValue object at 0x{UNDEFINED_ADDRESS:x}>")
+        }
         Value::Unbound => "<unbound>".to_string(),
         Value::Array(items) => {
             let pointer = Rc::as_ptr(items) as usize;
@@ -192,11 +193,10 @@ fn python_str_within(value: &Value, seen: &mut Vec<usize>) -> String {
             "XExceptionValue(message={}, name={}, cause={}, stack={})",
             python_string_repr(&exception.message),
             python_string_repr(&exception.name),
-            exception
-                .cause
-                .as_ref()
-                .map(|cause| python_str_within(cause, seen))
-                .unwrap_or_else(|| "None".to_string()),
+            exception.cause.as_ref().map_or_else(
+                || "None".to_string(),
+                |cause| python_str_within(cause, seen)
+            ),
             python_string_repr(exception.stack.borrow().as_deref().unwrap_or("")),
         ),
         Value::Collection(collection) => format!(
@@ -251,6 +251,18 @@ fn python_str_within(value: &Value, seen: &mut Vec<usize>) -> String {
         Value::Super(super_value) => format!(
             "<xlang.runtime.Super object at 0x{:x}>",
             Rc::as_ptr(super_value) as usize
+        ),
+        Value::ThreadHandle(handle) => format!(
+            "<xlang.runtime.XThreadHandle object at 0x{:x}>",
+            Rc::as_ptr(handle) as usize
+        ),
+        Value::LockHandle(handle) => format!(
+            "<xlang.runtime.XLockHandle object at 0x{:x}>",
+            Rc::as_ptr(handle) as usize
+        ),
+        Value::Promise(promise) => format!(
+            "<xlang.runtime.XPromise object at 0x{:x}>",
+            Rc::as_ptr(promise) as usize
         ),
     }
 }
@@ -330,7 +342,7 @@ fn object_key_repr(key: &ObjectKey) -> String {
 }
 
 /// Python's `repr` for strings: single quotes unless the text contains
-/// `'` and no `"`, with CPython's escape set (`\n`, `\xNN` for other
+/// `'` and no `"`, with `CPython`'s escape set (`\n`, `\xNN` for other
 /// controls, `\\`, and the active quote).
 fn python_string_repr(text: &str) -> String {
     let double_quotes = text.contains('\'') && !text.contains('"');
@@ -350,7 +362,7 @@ fn python_string_repr(text: &str) -> String {
             '\'' if quote == '\'' => out.push_str("\\'"),
             '"' if quote == '"' => out.push_str("\\\""),
             _ if (character as u32) < 0x20 || (0x7f..=0x9f).contains(&(character as u32)) => {
-                out.push_str(&format!("\\x{:02x}", character as u32));
+                let _ = write!(out, "\\x{:02x}", character as u32);
             }
             _ => out.push(character),
         }
@@ -378,7 +390,10 @@ pub fn py_float_repr(number: f64) -> String {
         Some(rest) => ("-", rest),
         None => ("", mantissa),
     };
-    let digits: String = mantissa.chars().filter(|character| *character != '.').collect();
+    let digits: String = mantissa
+        .chars()
+        .filter(|character| *character != '.')
+        .collect();
     if (-4..=15).contains(&exponent) {
         // Fixed notation, always with a fraction (CPython appends `.0`).
         let mut out = String::from(sign);
@@ -494,9 +509,7 @@ fn methods(kind: CollectionKind) -> &'static [&'static str] {
             "groupBy",
             "partition",
         ],
-        CollectionKind::Stack => &[
-            "push", "pop", "peek", "size", "isEmpty", "clear", "toArray",
-        ],
+        CollectionKind::Stack => &["push", "pop", "peek", "size", "isEmpty", "clear", "toArray"],
         CollectionKind::Queue | CollectionKind::PriorityQueue => &[
             "enqueue", "dequeue", "peek", "size", "isEmpty", "clear", "toArray",
         ],
@@ -529,21 +542,8 @@ fn methods(kind: CollectionKind) -> &'static [&'static str] {
 /// `_ARRAY_METHODS` entries a `LinkedList` inherits (its own same-named
 /// members — `indexOf`, `contains`, `reverse`, `isEmpty`, `clear` — win).
 pub const LINKEDLIST_ARRAY_DOUBLES: &[&str] = &[
-    "map",
-    "filter",
-    "reduce",
-    "forEach",
-    "find",
-    "some",
-    "every",
-    "sort",
-    "slice",
-    "concat",
-    "join",
-    "first",
-    "last",
-    "push",
-    "pop",
+    "map", "filter", "reduce", "forEach", "find", "some", "every", "sort", "slice", "concat",
+    "join", "first", "last", "push", "pop",
 ];
 
 /// True when a `LinkedList` dot-call routes to the array-method
@@ -686,12 +686,7 @@ fn iterable_values(value: &Value) -> Option<Vec<Value>> {
                 .map(|character| Value::string(character.to_string()))
                 .collect(),
         ),
-        Value::Object(map) => Some(
-            map.borrow()
-                .keys()
-                .map(key_to_value)
-                .collect(),
-        ),
+        Value::Object(map) => Some(map.borrow().keys().map(key_to_value).collect()),
         Value::Range(start, stop, step) => {
             if *step == 0 {
                 return Some(Vec::new());
@@ -828,9 +823,7 @@ fn stack_call(method: &str, data: &Value, args: &[Value]) -> Result<Value, XErro
             no_args(LABEL, method, args)?;
             Ok(Value::Array(Rc::clone(&items)))
         }
-        other => Err(XError::runtime(format!(
-            "Stack has no method '{other}'"
-        ))),
+        other => Err(XError::runtime(format!("Stack has no method '{other}'"))),
     }
 }
 
@@ -876,9 +869,7 @@ fn queue_call(method: &str, data: &Value, args: &[Value]) -> Result<Value, XErro
             no_args(LABEL, method, args)?;
             Ok(Value::Array(Rc::clone(&items)))
         }
-        other => Err(XError::runtime(format!(
-            "Queue has no method '{other}'"
-        ))),
+        other => Err(XError::runtime(format!("Queue has no method '{other}'"))),
     }
 }
 
@@ -900,9 +891,7 @@ fn linkedlist_call(method: &str, data: &Value, args: &[Value]) -> Result<Value, 
             one_arg(LABEL, method, args, "expects a value argument")?;
             let sought = &args[0];
             let mut items = items.borrow_mut();
-            let found = items.iter().position(|value| {
-                strict_equal(value, sought)
-            });
+            let found = items.iter().position(|value| strict_equal(value, sought));
             match found {
                 Some(index) => {
                     items.remove(index);
@@ -970,9 +959,7 @@ fn linkedlist_call(method: &str, data: &Value, args: &[Value]) -> Result<Value, 
             one_arg(LABEL, method, args, "expects a value argument")?;
             let sought = &args[0];
             let items = items.borrow();
-            let found = items
-                .iter()
-                .position(|value| strict_equal(value, sought));
+            let found = items.iter().position(|value| strict_equal(value, sought));
             Ok(if method == "contains" {
                 Value::Bool(found.is_some())
             } else {
@@ -997,7 +984,8 @@ fn linkedlist_call(method: &str, data: &Value, args: &[Value]) -> Result<Value, 
 #[allow(clippy::too_many_lines)]
 fn hashmap_call(method: &str, data: &Value, args: &[Value]) -> Result<Value, XError> {
     const LABEL: &str = "HashMap";
-    let map = map_data(data).ok_or_else(|| XError::runtime("HashMap expects a HashMap instance"))?;
+    let map =
+        map_data(data).ok_or_else(|| XError::runtime("HashMap expects a HashMap instance"))?;
     match method {
         "set" => {
             if args.len() != 2 {
@@ -1051,7 +1039,10 @@ fn hashmap_call(method: &str, data: &Value, args: &[Value]) -> Result<Value, XEr
         "values" => {
             no_args(LABEL, method, args)?;
             Ok(Value::array(
-                map.borrow().iter().map(|(_, value)| value.clone()).collect(),
+                map.borrow()
+                    .iter()
+                    .map(|(_, value)| value.clone())
+                    .collect(),
             ))
         }
         "entries" => {
@@ -1072,9 +1063,7 @@ fn hashmap_call(method: &str, data: &Value, args: &[Value]) -> Result<Value, XEr
             let mut result = map.borrow().clone();
             for other in args {
                 let other_map = match other {
-                    Value::Collection(collection)
-                        if collection.kind == CollectionKind::HashMap =>
-                    {
+                    Value::Collection(collection) if collection.kind == CollectionKind::HashMap => {
                         map_data(&collection.data.borrow()).expect("HashMap data")
                     }
                     Value::Object(other) => Rc::clone(other),
@@ -1113,16 +1102,12 @@ fn hashmap_call(method: &str, data: &Value, args: &[Value]) -> Result<Value, XEr
         "putAll" => {
             one_arg(LABEL, method, args, "expects another HashMap")?;
             let other_map = match &args[0] {
-                Value::Collection(collection)
-                    if collection.kind == CollectionKind::HashMap =>
-                {
+                Value::Collection(collection) if collection.kind == CollectionKind::HashMap => {
                     map_data(&collection.data.borrow()).expect("HashMap data")
                 }
                 Value::Object(other) => Rc::clone(other),
                 _ => {
-                    return Err(XError::runtime(
-                        "HashMap.putAll expects HashMap instances",
-                    ));
+                    return Err(XError::runtime("HashMap.putAll expects HashMap instances"));
                 }
             };
             let updates: Vec<(ObjectKey, Value)> = other_map
@@ -1140,9 +1125,7 @@ fn hashmap_call(method: &str, data: &Value, args: &[Value]) -> Result<Value, XEr
         "filter" | "map" | "reduce" | "computeIfAbsent" | "computeIfPresent" => Err(
             XError::runtime(format!("HashMap.{method} requires the VM dispatch")),
         ),
-        other => Err(XError::runtime(format!(
-            "HashMap has no method '{other}'"
-        ))),
+        other => Err(XError::runtime(format!("HashMap has no method '{other}'"))),
     }
 }
 
@@ -1242,9 +1225,7 @@ fn set_call(method: &str, data: &Value, args: &[Value]) -> Result<Value, XError>
             };
             Ok(instance(CollectionKind::Set, Value::array(kept)))
         }
-        other => Err(XError::runtime(format!(
-            "Set has no method '{other}'"
-        ))),
+        other => Err(XError::runtime(format!("Set has no method '{other}'"))),
     }
 }
 
@@ -1300,9 +1281,7 @@ fn trie_call(method: &str, data: &Value, args: &[Value]) -> Result<Value, XError
                 Some(node) => Ok(Value::array(trie_words_from(&node, prefix.as_ref()))),
             }
         }
-        other => Err(XError::runtime(format!(
-            "Trie has no method '{other}'"
-        ))),
+        other => Err(XError::runtime(format!("Trie has no method '{other}'"))),
     }
 }
 
@@ -1437,8 +1416,7 @@ fn trie_remove(root: &Rc<RefCell<ObjectMap>>, word: &str) -> bool {
             };
             root.borrow_mut()
                 .set(ObjectKey::Str(Rc::from("count")), Value::Int(count));
-            return trie_children(node)
-                .is_none_or(|children| children.borrow().is_empty());
+            return trie_children(node).is_none_or(|children| children.borrow().is_empty());
         }
         let character = word[index];
         let Some(children) = trie_children(node) else {
@@ -1455,8 +1433,7 @@ fn trie_remove(root: &Rc<RefCell<ObjectMap>>, word: &str) -> bool {
         let should_delete = remove_helper(root, &child, word, index + 1);
         if should_delete {
             children.borrow_mut().remove(&key);
-            let child_count =
-                trie_children(node).map_or(0, |rest| rest.borrow().len());
+            let child_count = trie_children(node).map_or(0, |rest| rest.borrow().len());
             return child_count == 0 && !trie_is_end(node);
         }
         false
@@ -1506,8 +1483,6 @@ fn priorityqueue_call(method: &str, data: &Value, args: &[Value]) -> Result<Valu
                 "PriorityQueue.{method} requires the VM dispatch"
             )))
         }
-        other => Err(XError::runtime(format!(
-            "{LABEL} has no method '{other}'"
-        ))),
+        other => Err(XError::runtime(format!("{LABEL} has no method '{other}'"))),
     }
 }

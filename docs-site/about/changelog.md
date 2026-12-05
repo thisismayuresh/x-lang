@@ -15,15 +15,256 @@ on its own (`vscode-xlang/package.json`).
 ## Current version
 
 - **`x-lang` crate — `0.2.0`** (`Cargo.toml`; the Python `x` CLI package
-  and `pyproject.toml` are gone — the Rust `xrs` binary now implements
-  `run` / `check` / `format` / `version` / `help`)
-- **VS Code extension — `0.1.3`** (`vscode-xlang/package.json`; still
-  spawns the Python language server)
+  and `pyproject.toml` are gone — the Rust `xrs` binary implements
+  `run` / `check` / `format` / `repl` / `version` / `help`, plus
+  `--watch` for `run`, `check`, and `format`)
+- **VS Code extension — `0.1.7`** (`vscode-xlang/package.json`; bundles
+  the Rust `xlsp` language server; the Python server is gone)
 - In progress lands under **Unreleased** below.
+
+## VS Code extension 0.1.6 — Rust-only language server (2026-12-04)
+
+### Editor support
+
+- **VS Code extension `0.1.6` is Rust-only and bundles `xlsp`.** The
+  extension now spawns the native `server/xlsp` binary over stdio instead of a
+  Python/pygls process. `vscode-xlang/server/server.py`,
+  `server/pyproject.toml`, and `server/README.md` were removed; there is no
+  Python interpreter lookup, `PYTHONPATH` injection, or `pygls` import check.
+  Server resolution is `xlang.serverPath` → bundled `server/xlsp` → workspace
+  `target/{release,debug}` → `vscode-xlang/server/xlsp` → PATH.
+- **Rust LSP reaches feature parity with the old Python server and gains
+  extras.** `xlsp` adds import quick fixes, auto-import completions (exported
+  names from sibling modules), nested local-module/export import completion,
+  cross-file go-to-definition, cross-file member completion, and builtin hover
+  docs. Formatting and document symbols are available too, alongside hover,
+  definition, references, and the full-sync lifecycle. Measured startup
+  ~1.35 ms; completion p95 ~0.41 ms; dot-completion p95 ~0.11 ms.
+- **Startup is roughly 13–17× faster before any language work happens.**
+  The old extension had to start Python and import `pygls`/`xlang` before the
+  first LSP response. On this machine a bare `python3 -c pass` measured p50
+  **17.4 ms** and `python3 -c "import xlang"` p50 **23.6 ms**; the Rust
+  `initialize` round-trip is **1.35 ms**. Requests stay fast after startup:
+  completion p95 **0.41 ms**, dot-completion p95 **0.11 ms**. The old server's
+  per-request latency was not recorded, but it also ran the module loader and
+  type checker inside the Python handler.
+- **Some Python-era behaviour did not carry over.** The Python module loader
+  gave the checker imported declarations (including unsaved buffers); Rust
+  diagnostics analyze the open buffer only. At the 0.1.6 cut the server did
+  not discover `x.toml` — the Unreleased entries below restore project-config
+  discovery with explicit `xlang.*` overrides. Definition and member
+  completion still follow one direct `import`, not transitive imports.
+- **New architecture documentation.** Added
+  [VS Code extension architecture](?page=about/vscode-extension.md), a
+  side-by-side walkthrough of the Python-era and Rust servers: process
+  diagrams, activation and server lookup, lifecycle, analysis/completion
+  pipelines, feature matrix, migration map, packaging, and troubleshooting.
+
 
 ## Unreleased
 
+### Async
+
+- **Async calls now produce observable `Promise` values.** Calling an
+  `async` function returns a pending promise; `await` marks it awaited and
+  unwraps its value. `typeOf` reports `"Promise"`, and printing shows
+  `<Pending>` or `<Awaited>` instead of the raw result. Nested promise
+  results still flatten one level.
+- **`Async.race`, `Async.allSettled`, and `Async.any` exist.** Like
+  `Async.all`, they return pending promises; `allSettled` yields
+  `{status, value}` objects. The VM is still eager and single-threaded, so
+  these settle already-started work rather than adding parallelism.
+- **Async examples use real sequential awaits.** `examples/async_demo.x`,
+  `examples/async_eager_demo.x`, `examples/async_batch_pipeline.x`, and the
+  playground Async examples no longer route every operation through
+  `Async.all`.
+- **`await` is eager, not suspending.** Async bodies run when called, so
+  `await` unwraps an already-computed promise instead of pausing the current
+  function. This is deliberate eager compatibility; a real event-loop /
+  microtask scheduler remains future work.
+
+### CLI
+
+- **Entry file names are not restricted to `main.x`.** Any `.x` file can be
+  the CLI entry; `main.x` is only the playground default. A zero- or
+  one-argument `main` is auto-invoked when present, while top-level statements
+  run without one and other function names are not auto-invoked.
+
+### File system and crypto
+
+- **Binary file chunks and streaming are available from X.** `System.io.FileSystem`
+  adds `size`, `readBytes(path, offset, length)`, `writeBytes`, and
+  `appendBytes` (plus async twins). `readBytes` returns `integer[]` values in
+  `0..255` and caps one call at 64 MiB so large files can be streamed. These
+  APIs, like `FileSystem` itself, are host-only and compiled out of the
+  playground wasm.
+- **`System.utils.Crypto` provides host-only crypto primitives.**
+  `randomBytes`, `sha256`, `hmacSha256`, `pbkdf2`, `streamXor` (HMAC-SHA-256
+  counter-mode keystream), and `aes256CtrXor`/`aes256EncryptBlock` (AES-256)
+  are implemented in std-only Rust with FIPS/RFC vectors. The LSP catalog
+  completes them for CLI projects; the browser playground does not expose them.
+- **Password-protected file vault handles files and folders.** The
+  multi-module `examples/file_vault/` example splits a file *or* a folder tree
+  into encrypted pieces plus an authenticated v2 manifest and merges them
+  back, preserving relative paths and empty directories. It uses
+  PBKDF2-HMAC-SHA-256, AES-256-CTR, per-piece HMAC tags, and bounded chunks for
+  GB-scale inputs, and `--workers` hands independent pieces to
+  `Thread.start` jobs (the eager VM serializes them today).
+  `tests/file_vault.rs` covers binary and folder roundtrips, worker pieces,
+  wrong passwords, tamper cleanup, byte/crypto exports, and usage errors.
+
+### Playground
+
+- **String member completion is complete.** The catalog now mirrors
+  `string_member`: `strip*`, `isEmpty`/`isBlank`, `startsWith`/`endsWith`,
+  `contains`, `lastIndexOf`, `replaceAll`, `codePointAt`, `repeat`,
+  `padStart`/`padEnd`, `toCharArray`/`chars`/`codePoints`/`lines`/`indent`,
+  and the existing methods.
+- **Function return types drive member completion.** `let user =
+  getUser(); user.` resolves `getUser`’s declared return type, including
+  `await`ed async calls; primitive aliases such as `String` normalize to the
+  lowercase catalog keys.
+- **One-argument `Object<T>` is the single-object shape `T`.** It is no
+  longer treated as a string-keyed map; two-argument `object<K, V>` remains
+  the map form. `Object<UserDetails>` literals therefore suggest
+  `name`/`gender`/`age`, require every interface field, and the type checker
+  reports ``missing required member `gender: Gender``` for the reported
+  sample. Interface bodies with semicolon-separated fields parse and complete
+  the same as comma-separated ones, and Ctrl+Space in an interface type slot
+  suggests user enums such as `Gender`.
+- **Editor and output panes can be maximised.** Fullscreen buttons at the far
+  right of the editor file bar and the Output header toggle either pane; the
+  choice persists under `x-playground-fullscreen`, and Escape restores the
+  split view.
+- **The Xterm cursor is a wide blinking block.** It replaces the thin 2px bar
+  so the prompt reads like a normal terminal.
+- **Ctrl/Cmd+click and F12 navigate to definitions.** A Monaco definition
+  provider indexes functions, types, variables, and parameters across every
+  open file; explicit handlers cover Ctrl/Cmd+click on platforms where the
+  vendored Monaco build does not expose the built-in action.
+
+### Tests
+
+- **Release suite grew from 1,342 to 3,488 tests** (3,484 passing, 4
+  ignored), exceeding the 2× Python target. New generated matrices cover
+  numbers, strings, arrays, nullish/object expressions, and Math/type
+  operations through the public `run_files` API. Two new `tests/api.rs`
+  regressions pin the parse-only `check_files` path (valid source, and a
+  parse error that is reported without running the program).
+
+### Type checker
+
+- **Object literals now check interface and `object<K, V>` shapes.** The
+  Rust type checker infers record fields from object literals and requires
+  every member of an interface target, reporting
+  ``missing required member `gender: Gender``` for the reported repro. Map
+  literals are checked key-by-key against `object<K, V>` and map
+  interfaces. One-argument `Object<T>` denotes the single-object shape `T`
+  (matching the reference’s permissive single-object usage); only the
+  two-argument form is a map.
+
+### Tooling
+
+- **Clippy backlog cleared.** `cargo clippy --all-targets --release -- -D
+  warnings` now passes; the few intentional exceptions are documented in
+  `Cargo.toml`. `cargo fmt --all` is applied, and the release suite remains
+  **3,483 tests (3,479 passing, 4 ignored)** with no runtime language changes.
+
+### Playground
+
+- **The Xterm output pane is now a command prompt.** Click it to focus,
+  then type `x help`, `x --version`, `x <file>`, `x run`, `x check`,
+  `x format`, `x repl`, `x test`, or `x watch`; Up/Down recall history,
+  dim inline completion suggests commands/files/history as you type, Tab
+  accepts or lists ambiguous matches, Ctrl+C interrupts the worker, and
+  unknown commands print
+  `command not found`. The prompt uses a blinking cursor and returns after
+  UI Run/Format too. `x check` is backed by a new parse-only `xrs_check`
+  C-ABI export (`x_lang::api::check_files`); `x format` reuses
+  `xrs_format`; `x watch` debounces editor changes and re-runs; `x repl`
+  keeps an accumulated `repl.x` session, uses a `...` continuation prompt
+  for incomplete blocks, and leaves with `.exit`, `exit`, Ctrl+D, or Ctrl+Z. `x test` is an explicit browser
+  mapping to run a file because the CLI’s `x test` is a shell `[scripts]`
+  entry.
+- **Keyboard shortcuts moved into a Help modal.** The editor header now has
+  a **? Shortcuts** button that opens a modal listing Ctrl/Cmd+Enter (run),
+  Ctrl/Cmd+S (format), Ctrl/Cmd+Space (completions), and Esc (close). It
+  supports ×, Esc, and backdrop dismissal and returns focus to the trigger.
+- **The output pane is a real Xterm.js terminal.** `@xterm/xterm` 6.0.0 and
+  `@xterm/addon-fit` 0.11.0 are vendored under `docs-site/playground/xterm/`
+  (no CDN). Program output and rustc-style diagnostics share the terminal:
+  a run clears it, writes the output, then appends the ANSI-coloured
+  diagnostics, so errors appear in the terminal instead of a separate block.
+  Scrollback, selection/copy, theme sync, resizing, and a no-Xterm fallback
+  are supported. The Config dialog stays a plain textarea.
+- **Template `{expression}` interpolations are syntax-highlighted.** The
+  Monaco tokenizer now re-tokenizes the expression inside backticks as normal
+  X code, including nested braces/templates, while `{{` / `}}` remain literal
+  text.
+- **Math completions are complete.** The catalog covers the full
+  `System.utils.Math` namespace, partial members resolve (`Math.Inf` →
+  `Math.Infinity`), and accepting `Math` auto-inserts the missing import.
+- **Completions understand object/interface shapes.** A function returning
+  `UserDetails` suggests the interface's fields inside its object literal;
+  a `Gender` field suggests `Gender.MALE`/`Gender.FEMALE`; typed variables
+  and nested map values use the same shape; and interface-body type
+  positions surface user-declared enums/interfaces before the static
+  catalog.
+- **Concurrency starters in the playground.** New **Threads & locks** and
+  **Async/await** examples mirror `examples/lock_demo.x` and
+  `examples/async_eager_demo.x`: eager serialized workers, a re-entrant
+  `Lock`, and sequential `await`s without blocking sleeps (the WASM worker cannot
+  block). Two longer starters, **Threads: race pipeline** and **Async: batch
+  pipeline**, exercise shared counters and deliberate race-condition paths;
+  the current VM is eager/serialized, so their output is deterministic until
+  true parallelism lands.
+
+### Examples
+
+- **Long concurrency pipelines.** Added `examples/thread_race_pipeline.x`
+  (four workers, shared locked/unlocked counters, and a documented race
+  window) and `examples/async_batch_pipeline.x` (six awaited tasks with a
+  shared counter). Both are registered in the playground. Their comments and
+  README prose state that `Thread.start`/`await` are eager on one thread, so
+  the race paths are probes for future true parallelism rather than current
+  OS races.
+
+### CLI
+
+- **`x repl` is interactive.** Declarations persist across entries, a trailing
+  expression echoes its value, open brackets continue onto the next line, and
+  `.help` / `.exit` / `.suggest <prefix>` / `exit(code)` / `quit(code)` match
+  the reference. Each entry is type-checked with the accumulated session using
+  the same `x.toml` feature gates as `run`. On a capable terminal, Tab
+  completes names and Up/Down recall history; otherwise plain line input is
+  used.
+- **`--watch` re-runs `run`, `check`, and `format`.** `-w`, `--watch`, and
+  `-watch` poll the entry file, its imports, and `x.toml`, debounce saves, and
+  stay alive after user-program or parse errors. Ctrl+C stops the watcher.
+
+### Editor support
+
+- **`xlsp` discovers `x.toml` again.** For each document the server finds the
+  nearest `x.toml`, loads `[features]`, and uses it as the base for
+  `enableTypeChecking` / `strictTyping`. Explicit `xlang.*` settings override
+  the file; removing a setting (or sending `null`) clears the override. The
+  conservative type checker now runs in the LSP when enabled, followed by the
+  strict walk. Diagnostics remain single-file.
+
 ### Language / interpreter
+
+- **`for await (...)` parses inside `async` functions.** The await marker is
+  accepted for `for ... of` / `in` forms and currently behaves like the
+  ordinary loop because async work is eager.
+- **`Async.delay(ms, result?)` and `Async.all(values)` exist.** Both validate
+  durations/arguments and resolve in input order. The Rust VM is
+  single-threaded, so they do not start parallel work.
+- **`System.concurrent.Thread` and `Lock` are available in Rust.** `Thread.start`
+  runs the function eagerly and stores its result or failure; `join` returns or
+  rethrows it and `isAlive()` is `false`. `Lock` tracks re-entrant holders so
+  `lock`/`tryLock`/`unlock`/`isLocked`, `typeOf`, and printing match the
+  reference. This preserves observable worker behavior without OS-level
+  parallelism.
 
 - **HashMap read methods coerce keys like the reference.** Only `set`
   validates a key's type; `get`, `has`, `remove`, `getOrDefault`,

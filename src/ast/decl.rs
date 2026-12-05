@@ -92,6 +92,8 @@ pub enum ClassMemberKind {
     Method(FunctionDecl),
     /// An interface map entry: `string key { fields }`.
     MapEntry(InterfaceMapEntry),
+    /// A class (or interface) declared inside a class body.
+    NestedClass(Box<ClassDecl>),
 }
 
 /// A `keyType key { fields }` entry inside an interface — a map type whose

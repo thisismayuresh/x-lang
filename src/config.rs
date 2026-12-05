@@ -169,7 +169,7 @@ impl Config {
         self.features
             .iter()
             .find(|(name, _)| name == feature)
-            .map_or(false, |(_, on)| *on)
+            .is_some_and(|(_, on)| *on)
     }
 }
 
@@ -228,10 +228,7 @@ impl Table {
     fn subtable(&mut self, path: &[String], create: bool) -> Option<&mut Table> {
         let mut current = self;
         for segment in path {
-            let position = current
-                .entries
-                .iter()
-                .position(|(name, _)| name == segment);
+            let position = current.entries.iter().position(|(name, _)| name == segment);
             match position {
                 Some(index) => match &mut current.entries[index].1 {
                     Value::Table(table) => current = table,
@@ -411,7 +408,7 @@ impl Parser {
                 _ => {
                     return Err(
                         self.error_here("Expected newline or end of document after a statement")
-                    )
+                    );
                 }
             }
         }
@@ -434,10 +431,7 @@ impl Parser {
             return Err(self.error_here("Expected ']' at the end of a table declaration"));
         }
         if declared.contains(&path) {
-            return Err(self.error_here(&format!(
-                "Cannot declare ({}) twice",
-                tuple_repr(&path)
-            )));
+            return Err(self.error_here(&format!("Cannot declare ({}) twice", tuple_repr(&path))));
         }
         let offset = self.position;
         self.bump(); // ']'
@@ -497,7 +491,9 @@ impl Parser {
                 }
                 Err(self.error_at(start, "Invalid value"))
             }
-            Some(character) if character.is_ascii_digit() || character == '+' || character == '-' => {
+            Some(character)
+                if character.is_ascii_digit() || character == '+' || character == '-' =>
+            {
                 self.parse_number_like()
             }
             _ => Err(self.error_here("Invalid value")),
@@ -591,7 +587,8 @@ impl Parser {
         let digits_start = self.position;
         if self.peek() == Some('0') && matches!(self.peek_at(1), Some('x' | 'o' | 'b')) {
             self.position += 3;
-            while matches!(self.peek(), Some(character) if character.is_ascii_alphanumeric() || character == '_') {
+            while matches!(self.peek(), Some(character) if character.is_ascii_alphanumeric() || character == '_')
+            {
                 self.position += 1;
             }
         } else if self.peek() == Some('0')
@@ -601,7 +598,8 @@ impl Parser {
             // then trailing garbage (`x = 01` → "Expected newline…").
             self.position += 1;
         } else {
-            while matches!(self.peek(), Some(character) if character.is_ascii_digit() || character == '_') {
+            while matches!(self.peek(), Some(character) if character.is_ascii_digit() || character == '_')
+            {
                 self.position += 1;
             }
         }
@@ -612,7 +610,7 @@ impl Parser {
         if self
             .characters
             .get(digits_start..digits_start + 4)
-            .is_some_and(|slice| slice.iter().all(|c| c.is_ascii_digit()))
+            .is_some_and(|slice| slice.iter().all(char::is_ascii_digit))
             && self.characters.get(digits_start + 4) == Some(&'-')
         {
             while matches!(self.peek(), Some(character) if character.is_ascii_digit()
@@ -628,7 +626,8 @@ impl Parser {
             is_float = true;
             self.position += 1;
             let fraction_start = self.position;
-            while matches!(self.peek(), Some(character) if character.is_ascii_digit() || character == '_') {
+            while matches!(self.peek(), Some(character) if character.is_ascii_digit() || character == '_')
+            {
                 self.position += 1;
             }
             if self.position == fraction_start {
@@ -796,7 +795,11 @@ fn string_list(value: &Value, setting: &str, path: &Path) -> Result<Vec<String>,
     Ok(out)
 }
 
-fn string_table(value: &Value, setting: &str, path: &Path) -> Result<Vec<(String, String)>, ConfigError> {
+fn string_table(
+    value: &Value,
+    setting: &str,
+    path: &Path,
+) -> Result<Vec<(String, String)>, ConfigError> {
     let Value::Table(table) = value else {
         return Err(ConfigError::new(
             format!("{setting} must be a TOML table"),
@@ -849,7 +852,9 @@ pub fn config_from_table(root: Table, config_path: &Path) -> Result<Config, Conf
 
     validate_keys(
         &root,
-        &["features", "run", "cli", "scripts", "imports", "compile", "lint"],
+        &[
+            "features", "run", "cli", "scripts", "imports", "compile", "lint",
+        ],
         "root",
         config_path,
     )?;
@@ -858,7 +863,8 @@ pub fn config_from_table(root: Table, config_path: &Path) -> Result<Config, Conf
         let table = as_table(value, "[features]", config_path)?;
         for (name, enabled) in &table.entries {
             if !FEATURE_DEFAULTS.iter().any(|(known, _)| known == name) {
-                let available: Vec<&str> = FEATURE_DEFAULTS.iter().map(|(known, _)| *known).collect();
+                let available: Vec<&str> =
+                    FEATURE_DEFAULTS.iter().map(|(known, _)| *known).collect();
                 return Err(ConfigError::new(
                     format!(
                         "Unknown feature '{name}'. Available features: {}",
@@ -873,9 +879,7 @@ pub fn config_from_table(root: Table, config_path: &Path) -> Result<Config, Conf
                     config_path,
                 ));
             };
-            config
-                .features
-                .retain(|(known, _)| known != name);
+            config.features.retain(|(known, _)| known != name);
             config.features.push((name.clone(), *flag));
         }
     }
@@ -884,7 +888,8 @@ pub fn config_from_table(root: Table, config_path: &Path) -> Result<Config, Conf
         let table = as_table(value, "[lint]", config_path)?;
         for (name, enabled) in &table.entries {
             if !LINT_RULE_DEFAULTS.iter().any(|(known, _)| known == name) {
-                let available: Vec<&str> = LINT_RULE_DEFAULTS.iter().map(|(known, _)| *known).collect();
+                let available: Vec<&str> =
+                    LINT_RULE_DEFAULTS.iter().map(|(known, _)| *known).collect();
                 return Err(ConfigError::new(
                     format!(
                         "Unknown lint rule '{name}'. Available rules: {}",
@@ -910,7 +915,7 @@ pub fn config_from_table(root: Table, config_path: &Path) -> Result<Config, Conf
         if let Some(default_command) = table.get("default-command") {
             match default_command {
                 Value::String(command) if DEFAULT_COMMANDS.contains(&command.as_str()) => {
-                    config.default_command = command.clone();
+                    config.default_command.clone_from(command);
                 }
                 _ => {
                     return Err(ConfigError::new(
@@ -922,7 +927,10 @@ pub fn config_from_table(root: Table, config_path: &Path) -> Result<Config, Conf
         }
         if let Some(color) = table.get("color") {
             let Value::String(mode) = color else {
-                return Err(ConfigError::new("[cli].color must be a string", config_path));
+                return Err(ConfigError::new(
+                    "[cli].color must be a string",
+                    config_path,
+                ));
             };
             if !COLOR_MODES.contains(&mode.as_str()) {
                 return Err(ConfigError::new(
@@ -930,7 +938,7 @@ pub fn config_from_table(root: Table, config_path: &Path) -> Result<Config, Conf
                     config_path,
                 ));
             }
-            config.color = mode.clone();
+            config.color.clone_from(mode);
         }
     }
 
@@ -951,16 +959,11 @@ pub fn config_from_table(root: Table, config_path: &Path) -> Result<Config, Conf
             }
             if BUILTIN_COMMANDS.contains(&name.as_str()) {
                 return Err(ConfigError::new(
-                    format!(
-                        "Script name '{name}' conflicts with the built-in '{name}' command"
-                    ),
+                    format!("Script name '{name}' conflicts with the built-in '{name}' command"),
                     config_path,
                 ));
             }
-            if name.is_empty()
-                || name.starts_with('-')
-                || name.chars().any(char::is_whitespace)
-            {
+            if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_whitespace) {
                 return Err(ConfigError::new(
                     format!(
                         "Invalid script name '{name}': use a single word without spaces or leading dashes"
@@ -990,19 +993,27 @@ pub fn config_from_table(root: Table, config_path: &Path) -> Result<Config, Conf
                     config_path,
                 ));
             };
-            config.compile_target = target.clone();
+            config.compile_target.clone_from(target);
         }
         if let Some(out) = table.get("out") {
             let Value::String(out) = out else {
-                return Err(ConfigError::new("[compile].out must be a string", config_path));
+                return Err(ConfigError::new(
+                    "[compile].out must be a string",
+                    config_path,
+                ));
             };
-            config.compile_out = out.clone();
+            config.compile_out.clone_from(out);
         }
     }
 
     if let Some(value) = root.get("run") {
         let table = as_table(value, "[run]", config_path)?;
-        validate_keys(table, &["args", "environment", "profiles"], "[run]", config_path)?;
+        validate_keys(
+            table,
+            &["args", "environment", "profiles"],
+            "[run]",
+            config_path,
+        )?;
         if let Some(args) = table.get("args") {
             config.run_arguments = string_list(args, "[run].args", config_path)?;
         }
@@ -1020,11 +1031,9 @@ pub fn config_from_table(root: Table, config_path: &Path) -> Result<Config, Conf
                     config_path,
                 )?;
                 let arguments = match profile.get("args") {
-                    Some(args) => string_list(
-                        args,
-                        &format!("[run.profiles.{name}].args"),
-                        config_path,
-                    )?,
+                    Some(args) => {
+                        string_list(args, &format!("[run.profiles.{name}].args"), config_path)?
+                    }
                     None => Vec::new(),
                 };
                 let environment = match profile.get("environment") {
@@ -1085,7 +1094,10 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
     match std::fs::read_to_string(&resolved) {
         Ok(text) => config_from_str(&text, &resolved),
         Err(error) => Err(ConfigError::new(
-            format!("Cannot read configuration: {}", io_error_text(&error, &resolved)),
+            format!(
+                "Cannot read configuration: {}",
+                io_error_text(&error, &resolved)
+            ),
             &resolved,
         )),
     }
@@ -1119,7 +1131,7 @@ pub fn resolve_path(path: &Path) -> PathBuf {
 }
 
 /// `OSError.strerror` styling: `[Errno 2] No such file or directory:
-/// '/path'`. Common errnos are spelled exactly like CPython's; the rest
+/// '/path'`. Common errnos are spelled exactly like `CPython`'s; the rest
 /// fall back to Rust's `Display` (a documented divergence).
 #[cfg(not(target_arch = "wasm32"))]
 fn io_error_text(error: &std::io::Error, path: &Path) -> String {
@@ -1143,10 +1155,7 @@ mod tests {
 
     #[test]
     fn repository_configs_parse_and_validate() {
-        for text in [
-            include_str!("../x.toml"),
-            include_str!("../x.test.toml"),
-        ] {
+        for text in [include_str!("../x.toml"), include_str!("../x.test.toml")] {
             let config = config_from_str(text, Path::new("x.toml")).expect("valid config");
             assert_eq!(config.default_command, "run");
             assert_eq!(config.color, "auto");
@@ -1162,20 +1171,23 @@ mod tests {
             Some("x --watch format"),
             "scripts table must load"
         );
-        assert_eq!(config.available_scripts(), "dev, playground, playground-check, playground-watch");
-        assert!(config.run_arguments.is_empty());
-        assert_eq!(config.environment, vec![("X_PROJECT".to_string(), "x-language".to_string())]);
+        assert_eq!(
+            config.available_scripts(),
+            "dev, playground, playground-check, playground-watch"
+        );
+        assert_eq!(config.run_arguments, [] as [std::string::String; 0]);
+        assert_eq!(
+            config.environment,
+            vec![("X_PROJECT".to_string(), "x-language".to_string())]
+        );
         assert!(config.enabled("primitive_aliases"));
         assert!(!config.enabled("strict_typing"));
     }
 
     #[test]
     fn test_config_compile_table_is_read() {
-        let config = config_from_str(
-            include_str!("../x.test.toml"),
-            Path::new("x.test.toml"),
-        )
-        .expect("valid config");
+        let config = config_from_str(include_str!("../x.test.toml"), Path::new("x.test.toml"))
+            .expect("valid config");
         assert_eq!(config.compile_target, "typescript");
         assert_eq!(config.compile_out, "dist/main.ts");
         assert_eq!(config.default_imports.len(), 33);
@@ -1183,8 +1195,7 @@ mod tests {
 
     #[test]
     fn malformed_toml_reports_the_reference_location() {
-        let error =
-            config_from_str("this is [not valid toml\n", Path::new("x.toml")).unwrap_err();
+        let error = config_from_str("this is [not valid toml\n", Path::new("x.toml")).unwrap_err();
         assert_eq!(
             error.message,
             "Invalid TOML: Expected '=' after a key in a key/value pair (at line 1, column 6)"

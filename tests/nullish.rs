@@ -1,7 +1,7 @@
 //! Port of `xpy/tests/test_nullish_operator.py` — runtime `??`
 //! semantics, JavaScript mixing rules, and ternary interaction (the
 //! typing half of the reference file is part of the typechecker gap in
-//! PORT_GAPS.md).
+//! `PORT_GAPS.md`).
 //!
 //! Parse-only checks (`parses_ok` / `parse_err`) inspect the `kind` of
 //! each diagnostic so runtime `Name … is not defined` errors from
@@ -18,30 +18,12 @@ fn run(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
         "source:\n{source}\noutput: {:?}",
         result.output
-    );
-}
-
-fn err(source: &str, needle: &str) {
-    let result = run(source);
-    assert!(!result.ok, "source:\n{source}\nexpected failure, got ok");
-    let messages: Vec<String> = result
-        .errors
-        .iter()
-        .map(|error| error.message.clone())
-        .collect();
-    assert!(
-        messages.iter().any(|message| message.contains(needle)),
-        "source:\n{source}\nexpected `{needle}` in {messages:?}"
     );
 }
 
@@ -72,7 +54,9 @@ fn parse_err(source: &str, needle: &str) {
         .map(|error| error.message.clone())
         .collect();
     assert!(
-        parse_messages.iter().any(|message| message.contains(needle)),
+        parse_messages
+            .iter()
+            .any(|message| message.contains(needle)),
         "source:\n{source}\nexpected parse error `{needle}` in {parse_messages:?}"
     );
 }
@@ -305,10 +289,7 @@ fn parenthesised_nullish_group_in_logical() {
 
 #[test]
 fn branches_may_mix_logical_and_nullish_independently() {
-    ok(
-        "print(true ?? false ? 1 && 2 : 3 ?? 4);",
-        &["true"],
-    );
+    ok("print(true ?? false ? 1 && 2 : 3 ?? 4);", &["true"]);
 }
 
 #[test]
@@ -329,18 +310,12 @@ fn condition_nullish_does_not_leak_into_branches() {
 
 #[test]
 fn call_arguments_are_separate_chains() {
-    ok(
-        "print(0 ?? 1 ? \"a\" : \"b\", 1 && 2);",
-        &["b true"],
-    );
+    ok("print(0 ?? 1 ? \"a\" : \"b\", 1 && 2);", &["b true"]);
 }
 
 #[test]
 fn array_elements_are_separate_chains() {
-    ok(
-        "print([0 ?? 1 ? \"p\" : \"q\", 1 && 2]);",
-        &["[q, true]"],
-    );
+    ok("print([0 ?? 1 ? \"p\" : \"q\", 1 && 2]);", &["[q, true]"]);
 }
 
 #[test]

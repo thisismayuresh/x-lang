@@ -1,7 +1,7 @@
 //! Language-level exit-code behaviors from `System.process.exit` —
 //! port of the exit-related tests of `xpy/tests/test_cli.py`
 //! (usage text, config/env discovery, watch, scripts: skipped —
-//! CLI infrastructure not ported, see PORT_GAPS.md).
+//! CLI infrastructure not ported, see `PORT_GAPS.md`).
 
 use std::process::Command;
 use x_lang::api::{self, run_files};
@@ -18,10 +18,7 @@ fn run(source: &str) -> api::RunResult {
 fn xrs_run(source: &str) -> (Option<i32>, Vec<String>, String) {
     static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "xrs-exit-cli-{}-{unique}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("xrs-exit-cli-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("main.x");
     std::fs::write(&path, source).expect("write temp source");
@@ -66,7 +63,6 @@ function main() {
 // conversion never sees it. The reference runs `finally` first, prints
 // "cleanup", and exits 5.
 #[test]
-#[ignore = "rust bug: System.process.exit inside try/finally does not set the exit code"]
 fn system_process_exit_runs_finally_blocks_first() {
     let (code, stdout, stderr) = xrs_run(
         "
@@ -126,8 +122,7 @@ function main() {
 
 #[test]
 fn system_exit_is_catchable_as_a_value() {
-    let result = run(
-        "
+    let result = run("
 function main() {
     try {
         System.process.exit(9);
@@ -135,8 +130,7 @@ function main() {
         print(typeOf(e));
     }
 }
-",
-    );
+");
     // Without a finally block the exit converts cleanly to exit_code 9
     // (no catch runs) — the API path is what tests/api.rs already pins.
     // This test pins the catchable-value spelling used by the Python

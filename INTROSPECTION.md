@@ -1,6 +1,9 @@
 # Design: single-sourcing builtin knowledge via interpreter introspection
 
-**Status:** proposal — not implemented yet
+**Status:** historical proposal — the Python interpreter and
+`vscode-xlang/server/server.py` have been removed. The Rust `src/lsp/catalog.rs`
+now holds the builtin/member catalog; this document is retained for design
+history.
 **Scope:** `xlang/`, `xlang/typecheck/`, `vscode-xlang/`, playground wheel
 **Motivation:** the VS Code extension, the typechecker, and the interpreter each
 carry their own handwritten copy of "which builtin methods exist", and the
@@ -16,7 +19,7 @@ Three separate hardcodings answer the same question today:
 |---|---|---|---|
 | interpreter (the runtime truth) | **32** | 20 | `xlang/interpreter/_common.py` — `_STRING_METHODS`, `_ARRAY_METHODS` |
 | typechecker | 19 | 21 | `xlang/typecheck/checker.py` — `STRING_METHOD_NAMES`, `ARRAY_METHOD_NAMES` |
-| VS Code server | **11** | 11 | `vscode-xlang/server/server.py` — `_BUILTIN_MEMBERS` (114 entries, 15 type buckets) |
+| VS Code server (historical) | **11** | 11 | `vscode-xlang/server/server.py` — removed; now `src/lsp/catalog.rs` |
 
 Reproduce the drift measurement:
 

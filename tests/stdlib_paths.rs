@@ -15,11 +15,7 @@ fn run(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -281,7 +277,6 @@ any function main() {
 // rust bug: indent=2 output has broken indentation (keys not aligned
 // the way the reference's `JSON.stringify(value, null, 2)` renders).
 #[test]
-#[ignore = "rust bug: toJSON indent=2 output has broken indentation"]
 fn indent_two_matches_stringify() {
     ok(
         "
@@ -299,7 +294,6 @@ any function main() {
 // rust bug: a string indent is rejected (the reference accepts a
 // per-level indent string such as `"  "`).
 #[test]
-#[ignore = "rust bug: toJSON rejects a string indent argument"]
 fn string_indent_uses_the_literal_per_level() {
     ok(
         "
@@ -343,7 +337,6 @@ any function main() {
 // rust bug: function values are kept as `"[function someFunc]"`
 // instead of being omitted from the object.
 #[test]
-#[ignore = "rust bug: toJSON keeps function values instead of omitting them"]
 fn function_values_are_omitted_from_objects() {
     ok(
         "
@@ -360,7 +353,6 @@ any function main() {
 // rust bug: class instances serialize as `"[object Point]"` instead of
 // their field object `{"x":5}`.
 #[test]
-#[ignore = "rust bug: toJSON does not serialize class instance fields"]
 fn class_instance_serializes_its_fields() {
     ok(
         "
@@ -380,7 +372,6 @@ any function main() {
 // rust bug: circular structures are not detected (no
 // "Converting circular structure to JSON" error).
 #[test]
-#[ignore = "rust bug: toJSON does not detect circular structures"]
 fn circular_structure_raises() {
     err(
         "
@@ -398,7 +389,6 @@ any function main() {
 // rust bug: a negative indent is accepted (the reference rejects it
 // with "indent cannot be negative").
 #[test]
-#[ignore = "rust bug: toJSON accepts a negative indent"]
 fn negative_indent_rejected() {
     err(
         "

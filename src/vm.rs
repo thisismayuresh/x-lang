@@ -7,7 +7,7 @@
 //! function's code; unwinding takes the first containing handler in
 //! registration order (innermost first).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -21,8 +21,9 @@ use crate::diagnostics::{Diagnostic, Position, Span};
 use crate::runtime::{
     ArrayMethodBinding, ArrayMethodKind, ClassValue, Closure, CollectionMethodBinding, EnumDef,
     EnumMemberValue, ExceptionValue, FieldBinding, InstanceValue, IteratorState, Location,
-    MethodBinding, NamespaceValue, Native, NativeHost, ObjectKey, ObjectMap, OverloadGroup,
-    SuperValue, Value, XError, add, add_compound, compare, contains, div, div_compound, is_truthy,
+    LockHandle, LockMethod, MethodBinding, NamespaceValue, Native, NativeHost, ObjectKey,
+    ObjectMap, OverloadGroup, PromiseState, SuperValue, ThreadHandle, ThreadMethod, ThreadOutcome,
+    Value, XError, add, add_compound, await_value, compare, contains, div, div_compound, is_truthy,
     loose_equal, mul, mul_compound, negate, plus, rem, spread_values, strict_equal, stringify, sub,
     sub_compound, type_of, value_type_name, values_equal,
 };
@@ -128,6 +129,15 @@ pub struct Vm<'a> {
     /// Classes whose constructor frame is on the stack (final-field
     /// assignment window).
     constructor_stack: Vec<Rc<ClassValue>>,
+    /// Typed arrays by allocation address, recording their element type.
+    typed_arrays: HashMap<usize, String>,
+    /// Local binding name → runtime class name, so an imported alias used
+    /// as a type annotation (`Friendly greeter`) resolves to the class it
+    /// names.
+    type_aliases: HashMap<String, String>,
+    /// Runtime annotation enforcement. Disabled with
+    /// `[features] type_checker = false`.
+    runtime_type_checks: bool,
 }
 
 impl<'a> Vm<'a> {
@@ -144,12 +154,60 @@ impl<'a> Vm<'a> {
             main_called: false,
             op_ip: 0,
             constructor_stack: Vec::new(),
+            typed_arrays: HashMap::new(),
+            type_aliases: HashMap::new(),
+            runtime_type_checks: true,
         }
+    }
+
+    /// Enable or disable runtime annotation validation.
+    pub fn set_runtime_type_checks(&mut self, enabled: bool) {
+        self.runtime_type_checks = enabled;
     }
 
     /// Name recorded in runtime-error locations (`main.x`, …).
     pub fn set_source_name(&mut self, source_name: impl Into<String>) {
         self.source_name = Some(source_name.into());
+    }
+
+    /// Skip the synthetic `AutoMain` tail instruction. The REPL compiles one
+    /// entry at a time and must not auto-call a `main` declared in it.
+    pub fn skip_auto_main(&mut self) {
+        self.main_called = true;
+    }
+
+    /// Seed a fresh VM with the globals retained by a REPL session.
+    pub fn load_session_globals(
+        &mut self,
+        globals: std::collections::HashMap<String, Value>,
+        const_globals: std::collections::HashSet<String>,
+    ) {
+        self.globals = globals;
+        self.const_globals = const_globals;
+    }
+
+    /// Take the retained globals back out after a REPL entry finishes.
+    pub fn take_session_globals(
+        &mut self,
+    ) -> (
+        std::collections::HashMap<String, Value>,
+        std::collections::HashSet<String>,
+    ) {
+        (
+            std::mem::take(&mut self.globals),
+            std::mem::take(&mut self.const_globals),
+        )
+    }
+
+    /// Forget one session binding so the REPL can declare it again.
+    pub fn forget_session_global(&mut self, name: &str) {
+        self.globals.remove(name);
+        self.const_globals.remove(name);
+    }
+
+    /// One retained global, if the session still has it.
+    pub fn session_global(&self, name: &str) -> Option<&Value> {
+        self.globals.get(name)
     }
 
     /// Install the builtin layer (print, range, exceptions, Object, …).
@@ -166,6 +224,7 @@ impl<'a> Vm<'a> {
             upvalues: Vec::new(),
             bound_this: None,
             parent_class: None,
+            trace: Cell::new(false),
         });
         self.push_frame(closure, Vec::new(), HiddenFill::default())?;
         self.run_until(0)?;
@@ -267,6 +326,22 @@ impl<'a> Vm<'a> {
             Op::SetGlobal(index) => self.write_global(index)?,
             Op::DefineGlobal(index, is_const) => self.define_global(index, is_const)?,
             Op::InitLocal(slot) => self.init_local(slot)?,
+            Op::CheckType(index, slot) => {
+                let type_name = {
+                    let frame = self.frames.last().expect("CheckType outside a frame");
+                    match frame.closure.proto.constants.get(index as usize) {
+                        Some(Constant::Str(name)) => name.clone(),
+                        _ => {
+                            return Err(
+                                self.fail_raw(XError::runtime("CheckType has no type constant"))
+                            );
+                        }
+                    }
+                };
+                let value = self.peek()?.clone();
+                let name = self.slot_name(slot);
+                self.validate_declared_value(&name, &type_name, &value)?;
+            }
             Op::MergeOverload(index) => self.merge_overload(index)?,
             Op::MergeOverloadLocal(slot) => self.merge_overload_local(slot)?,
             Op::MergeMemberOverload(index) => self.merge_member_overload(index)?,
@@ -274,6 +349,9 @@ impl<'a> Vm<'a> {
             Op::RebindGlobal(index) => {
                 let name = proto.names[index as usize].clone();
                 let value = self.pop()?;
+                if let Value::Class(class) = &value {
+                    self.type_aliases.insert(name.clone(), class.name.clone());
+                }
                 self.globals.insert(name, value);
             }
 
@@ -637,6 +715,10 @@ impl<'a> Vm<'a> {
                 let value = self.pop().unwrap_or(Value::Null);
                 return self.do_return(value);
             }
+            Op::Await => {
+                let value = self.pop()?;
+                self.stack.push(await_value(&value));
+            }
 
             // ── classes ─────────────────────────────────────────────────
             Op::Class(index) => self.build_class(index)?,
@@ -866,6 +948,7 @@ impl<'a> Vm<'a> {
                 .is_some_and(|name| !name.is_empty())
         };
         let frame = self.frames.last_mut().expect("write_slot outside a frame");
+        let is_const = frame.closure.proto.slot_is_const(slot);
         let cell = frame
             .slots
             .get(slot as usize)
@@ -875,8 +958,157 @@ impl<'a> Vm<'a> {
             let name = self.slot_name(slot);
             return Err(self.fail_raw(XError::runtime(format!("Name '{name}' is not defined"))));
         }
+        if is_const {
+            let name = self.slot_name(slot);
+            return Err(self.fail_raw(XError::runtime(format!(
+                "Cannot reassign constant '{name}'"
+            ))));
+        }
         *cell.borrow_mut() = value;
         Ok(())
+    }
+
+    /// Validate a value against a declaration's annotation.
+    fn validate_declared_value(
+        &mut self,
+        name: &str,
+        type_name: &str,
+        value: &Value,
+    ) -> Result<(), Unwind> {
+        if !self.runtime_type_checks {
+            return Ok(());
+        }
+        let generics = {
+            let frame = self
+                .frames
+                .last()
+                .expect("validate_declared_value outside a frame");
+            frame.closure.proto.generic_parameters.clone()
+        };
+        match check_runtime_type(value, type_name, &generics, &self.type_aliases) {
+            Ok(element) => {
+                if let (Value::Array(items), Some(element)) = (value, element) {
+                    self.typed_arrays
+                        .insert(Rc::as_ptr(items) as usize, element);
+                }
+                Ok(())
+            }
+            Err(TypeCheckFailure::ArrayItem(actual)) => Err(self.fail(XError::typed(
+                format!(
+                    "Cannot assign 'array' to '{name}' of type '{type_name}'; expected '{element}' for array item, got '{actual}'",
+                    element = type_name.strip_suffix("[]").unwrap_or(type_name)
+                ),
+                "TypeException",
+            ))),
+            Err(TypeCheckFailure::Value(actual)) => Err(self.fail(XError::runtime(format!(
+                "Expected '{type_name}' for variable '{name}', got '{actual}'"
+            )))),
+        }
+    }
+
+    /// Validate a module-scope declaration against its annotation.
+    fn validate_global_value(&mut self, name: &str, value: &Value) -> Result<(), Unwind> {
+        if !self.runtime_type_checks {
+            return Ok(());
+        }
+        let (type_name, generics) = {
+            let frame = self
+                .frames
+                .last()
+                .expect("validate_global_value outside a frame");
+            (
+                frame.closure.proto.global_types.get(name).cloned(),
+                frame.closure.proto.generic_parameters.clone(),
+            )
+        };
+        let Some(type_name) = type_name else {
+            return Ok(());
+        };
+        match check_runtime_type(value, &type_name, &generics, &self.type_aliases) {
+            Ok(element) => {
+                if let (Value::Array(items), Some(element)) = (value, element) {
+                    self.typed_arrays
+                        .insert(Rc::as_ptr(items) as usize, element);
+                }
+                Ok(())
+            }
+            Err(TypeCheckFailure::ArrayItem(actual)) => Err(self.fail(XError::typed(
+                format!(
+                    "Cannot assign 'array' to '{name}' of type '{type_name}'; expected '{element}' for array item, got '{actual}'",
+                    element = type_name.strip_suffix("[]").unwrap_or(&type_name)
+                ),
+                "TypeException",
+            ))),
+            Err(TypeCheckFailure::Value(actual)) => Err(self.fail(XError::runtime(format!(
+                "Expected '{type_name}' for variable '{name}', got '{actual}'"
+            )))),
+        }
+    }
+
+    /// Validate call arguments against parameter annotations.
+    fn validate_arguments(&mut self, proto: &FunctionProto, args: &[Value]) -> Result<(), Unwind> {
+        if !self.runtime_type_checks {
+            return Ok(());
+        }
+        for (index, type_name) in proto.param_types.iter().enumerate() {
+            let Some(type_name) = type_name else {
+                continue;
+            };
+            if proto.rest_param == Some(index as u16) {
+                for value in args.iter().skip(index) {
+                    self.validate_argument(proto, index, type_name, value)?;
+                }
+                break;
+            }
+            if let Some(value) = args.get(index) {
+                self.validate_argument(proto, index, type_name, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_argument(
+        &mut self,
+        proto: &FunctionProto,
+        index: usize,
+        type_name: &str,
+        value: &Value,
+    ) -> Result<(), Unwind> {
+        match check_runtime_type(
+            value,
+            type_name,
+            &proto.generic_parameters,
+            &self.type_aliases,
+        ) {
+            Ok(element) => {
+                if let (Value::Array(items), Some(element)) = (value, element) {
+                    self.typed_arrays
+                        .insert(Rc::as_ptr(items) as usize, element);
+                }
+                Ok(())
+            }
+            Err(TypeCheckFailure::ArrayItem(actual)) => {
+                let element = type_name.strip_suffix("[]").unwrap_or(type_name);
+                Err(self.fail(XError::typed(
+                    format!("Expected '{element}' for array item, got '{actual}'"),
+                    "TypeException",
+                )))
+            }
+            Err(TypeCheckFailure::Value(actual)) => Err(self.fail(XError::typed(
+                format!(
+                    "Argument {} of '{}' has type '{actual}', expected '{type_name}'",
+                    index + 1,
+                    proto.name
+                ),
+                "TypeException",
+            ))),
+        }
+    }
+
+    fn typed_array_element(&self, items: &Rc<RefCell<Vec<Value>>>) -> Option<String> {
+        self.typed_arrays
+            .get(&(Rc::as_ptr(items) as usize))
+            .cloned()
     }
 
     /// Store into a compiler temporary: same stack behaviour as
@@ -936,16 +1168,14 @@ impl<'a> Vm<'a> {
             .proto
             .upvalues
             .get(slot as usize)
-            .map(|desc| desc.is_const())
-            .unwrap_or(false);
+            .is_some_and(crate::bytecode::UpvalueDesc::is_const);
         let name = frame
             .closure
             .proto
             .upvalues
             .get(slot as usize)
-            .map(|desc| desc.name())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("<upvalue {slot}>"));
+            .map(crate::bytecode::UpvalueDesc::name)
+            .map_or_else(|| format!("<upvalue {slot}>"), str::to_string);
         let cell = frame
             .closure
             .upvalues
@@ -990,8 +1220,8 @@ impl<'a> Vm<'a> {
             self.globals.insert(key, value);
             return Ok(());
         }
-        if self.builtins.contains_key(&name) {
-            self.builtins.insert(name, value);
+        if let Some(slot) = self.builtins.get_mut(&name) {
+            *slot = value;
             return Ok(());
         }
         Err(self.fail_raw(XError::runtime(format!(
@@ -1005,6 +1235,7 @@ impl<'a> Vm<'a> {
             frame.closure.proto.names[index as usize].clone()
         };
         let value = self.pop()?;
+        self.validate_global_value(&name, &value)?;
         if self.globals.contains_key(&name) {
             return Err(self.fail_raw(XError::runtime(format!(
                 "'{name}' is already declared in this scope"
@@ -1012,6 +1243,9 @@ impl<'a> Vm<'a> {
         }
         if is_const {
             self.const_globals.insert(name.clone());
+        }
+        if let Value::Class(class) = &value {
+            self.type_aliases.insert(name.clone(), class.name.clone());
         }
         self.globals.insert(name, value);
         Ok(())
@@ -1028,9 +1262,7 @@ impl<'a> Vm<'a> {
             match frame.declared.get(index) {
                 Some(declared) => *declared,
                 None => {
-                    return Err(self.fail_raw(XError::runtime(format!(
-                        "invalid slot {slot}"
-                    ))));
+                    return Err(self.fail_raw(XError::runtime(format!("invalid slot {slot}"))));
                 }
             }
         };
@@ -1192,6 +1424,21 @@ impl<'a> Vm<'a> {
                     self.stack.push(result);
                     return Ok(());
                 }
+                if let Some((handle, method)) = native.thread_method.clone() {
+                    let result = self.thread_method_call(&handle, method, &args)?;
+                    self.stack.push(result);
+                    return Ok(());
+                }
+                if native.thread_start {
+                    let result = self.start_thread(args)?;
+                    self.stack.push(result);
+                    return Ok(());
+                }
+                if let Some((handle, method)) = native.lock_method.clone() {
+                    let result = self.lock_method_call(&handle, method, &args)?;
+                    self.stack.push(result);
+                    return Ok(());
+                }
                 let result =
                     (native.func)(self.host, args).map_err(|error| self.fail_raw(error))?;
                 self.stack.push(result);
@@ -1210,6 +1457,10 @@ impl<'a> Vm<'a> {
         args: Vec<Value>,
         hidden: HiddenFill,
     ) -> Result<(), Unwind> {
+        if closure.trace.get() {
+            self.host
+                .write_line(&format!("Calling {}", closure.proto.name));
+        }
         self.push_frame(closure, args, hidden)?;
         Ok(())
     }
@@ -1223,6 +1474,7 @@ impl<'a> Vm<'a> {
         hidden: HiddenFill,
     ) -> Result<(), Unwind> {
         let proto = Rc::clone(&closure.proto);
+        self.validate_arguments(&proto, &args)?;
         let argc = args.len();
         let required = proto.required_arity as usize;
         let has_rest = proto.rest_param.is_some();
@@ -1315,16 +1567,16 @@ impl<'a> Vm<'a> {
     /// the program when it was the root frame).
     fn do_return(&mut self, value: Value) -> Result<(), Unwind> {
         let frame = self.frames.pop().expect("do_return outside a frame");
-        if is_constructor_closure(&frame.closure) {
+        let is_constructor = is_constructor_closure(&frame.closure);
+        if is_constructor {
             self.constructor_stack.pop();
         }
-        let value = frame.result_override.unwrap_or(value);
-        self.stack.truncate(frame.expr_base);
-        if self.frames.is_empty() {
-            self.stack.push(value);
-        } else {
-            self.stack.push(value);
+        let mut value = frame.result_override.unwrap_or(value);
+        if frame.closure.proto.is_async && !is_constructor && !matches!(value, Value::Promise(_)) {
+            value = Value::Promise(Rc::new(RefCell::new(PromiseState::pending(value))));
         }
+        self.stack.truncate(frame.expr_base);
+        self.stack.push(value);
         Ok(())
     }
 
@@ -1341,6 +1593,145 @@ impl<'a> Vm<'a> {
         self.push_frame(closure, args, hidden)?;
         self.run_until(depth)?;
         Ok(self.stack.pop().unwrap_or(Value::Null))
+    }
+
+    fn lock_method_call(
+        &mut self,
+        handle: &LockHandle,
+        method: LockMethod,
+        args: &[Value],
+    ) -> Result<Value, Unwind> {
+        match method {
+            LockMethod::Lock => {
+                if !args.is_empty() {
+                    return Err(self.fail_raw(XError::runtime("Lock.lock takes no arguments")));
+                }
+                *handle.holders.borrow_mut() += 1;
+                Ok(Value::Null)
+            }
+            LockMethod::TryLock => {
+                if args.len() > 1 {
+                    return Err(self.fail_raw(XError::runtime(
+                        "Lock.tryLock expects no arguments or one timeout in milliseconds",
+                    )));
+                }
+                if let Some(timeout) = args.first() {
+                    let numeric = timeout.as_numeric().ok_or_else(|| {
+                        self.fail_raw(XError::runtime(
+                            "Lock.tryLock duration must be a number of milliseconds",
+                        ))
+                    })?;
+                    let value = numeric.to_f64();
+                    if !value.is_finite() {
+                        return Err(self.fail_raw(XError::runtime(
+                            "Lock.tryLock duration must be a finite number of milliseconds",
+                        )));
+                    }
+                    if value < 0.0 {
+                        return Err(self.fail_raw(XError::runtime(
+                            "Lock.tryLock duration cannot be negative",
+                        )));
+                    }
+                }
+                *handle.holders.borrow_mut() += 1;
+                Ok(Value::Bool(true))
+            }
+            LockMethod::Unlock => {
+                if !args.is_empty() {
+                    return Err(self.fail_raw(XError::runtime("Lock.unlock takes no arguments")));
+                }
+                let mut holders = handle.holders.borrow_mut();
+                if *holders == 0 {
+                    return Err(self.fail_raw(XError::runtime(
+                        "Lock.unlock called on a lock this thread does not hold — \
+                         each lock()/tryLock() success must be matched by exactly \
+                         one unlock() by the same thread",
+                    )));
+                }
+                *holders -= 1;
+                Ok(Value::Null)
+            }
+            LockMethod::IsLocked => {
+                if !args.is_empty() {
+                    return Err(self.fail_raw(XError::runtime("Lock.isLocked takes no arguments")));
+                }
+                Ok(Value::Bool(*handle.holders.borrow() > 0))
+            }
+        }
+    }
+
+    /// `Thread.start(fn, args?)`. Worker bodies run eagerly (the VM is
+    /// single-threaded); the handle keeps the value or failure so `join()`
+    /// has the reference's observable behaviour.
+    fn start_thread(&mut self, args: Vec<Value>) -> Result<Value, Unwind> {
+        let (function, thread_args) = match args.as_slice() {
+            [function] => (function.clone(), Vec::new()),
+            [function, Value::Array(items)] => (function.clone(), items.borrow().clone()),
+            [_, _] => {
+                return Err(
+                    self.fail_raw(XError::runtime("Thread.start arguments must be an array"))
+                );
+            }
+            _ => {
+                return Err(self.fail_raw(XError::runtime(
+                    "Thread.start expects a function and optional argument array",
+                )));
+            }
+        };
+        if !matches!(function, Value::Function(_) | Value::Overloaded(_)) {
+            return Err(self.fail_raw(XError::runtime("Thread.start expects an X function")));
+        }
+        let outcome = match self.call_callback(function, thread_args, "Thread.start") {
+            Ok(value) => ThreadOutcome::Value(value),
+            Err(Unwind::Fail(error)) => ThreadOutcome::Failed(error),
+            Err(Unwind::Throw { value, location }) => ThreadOutcome::Thrown(value, location),
+        };
+        Ok(Value::ThreadHandle(Rc::new(ThreadHandle { outcome })))
+    }
+
+    fn thread_method_call(
+        &mut self,
+        handle: &ThreadHandle,
+        method: ThreadMethod,
+        args: &[Value],
+    ) -> Result<Value, Unwind> {
+        match method {
+            ThreadMethod::IsAlive => {
+                if !args.is_empty() {
+                    return Err(
+                        self.fail_raw(XError::runtime("ThreadHandle.isAlive expects no arguments"))
+                    );
+                }
+                Ok(Value::Bool(false))
+            }
+            ThreadMethod::Join => {
+                if args.len() > 1 {
+                    return Err(self.fail_raw(XError::runtime(
+                        "ThreadHandle.join accepts at most one timeout",
+                    )));
+                }
+                if let Some(timeout) = args.first() {
+                    let numeric = timeout.as_numeric().ok_or_else(|| {
+                        self.fail_raw(XError::runtime(
+                            "ThreadHandle.join timeout must be a number of seconds",
+                        ))
+                    })?;
+                    if !numeric.to_f64().is_finite() || numeric.to_f64() < 0.0 {
+                        return Err(self.fail_raw(XError::runtime(
+                            "ThreadHandle.join timeout cannot be negative",
+                        )));
+                    }
+                }
+                match &handle.outcome {
+                    ThreadOutcome::Value(value) => Ok(value.clone()),
+                    ThreadOutcome::Failed(error) => Err(Unwind::Fail(error.clone())),
+                    ThreadOutcome::Thrown(value, location) => Err(Unwind::Throw {
+                        value: value.clone(),
+                        location: location.clone(),
+                    }),
+                }
+            }
+        }
     }
 
     /// Invoke a callback the way the reference's `_call_callback` does:
@@ -1392,9 +1783,7 @@ impl<'a> Vm<'a> {
                 }
                 (native.func)(self.host, args).map_err(|error| self.fail_raw(error))
             }
-            _ => Err(self.fail(XError::runtime(format!(
-                "{context} must be a function"
-            )))),
+            _ => Err(self.fail(XError::runtime(format!("{context} must be a function")))),
         }
     }
 
@@ -1411,11 +1800,26 @@ impl<'a> Vm<'a> {
     ) -> Result<Value, Unwind> {
         let ArrayMethodBinding { kind, items } = binding;
         match kind {
+            ArrayMethodKind::Add => {
+                if let Some(element_type) = self.typed_array_element(&items) {
+                    for value in args {
+                        if let Err(failure) =
+                            check_runtime_type(value, &element_type, &[], &self.type_aliases)
+                        {
+                            let actual = failure.actual();
+                            return Err(self.fail(XError::typed(
+                                format!("Expected '{element_type}' for array item, got '{actual}'"),
+                                "TypeException",
+                            )));
+                        }
+                    }
+                }
+                items.borrow_mut().extend(args.iter().cloned());
+                Ok(Value::Null)
+            }
             ArrayMethodKind::Map => {
                 if args.len() != 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.map expects a callback function",
-                    )));
+                    return Err(self.fail(XError::runtime("Array.map expects a callback function")));
                 }
                 let mapper = require_callback(&args[0], "Array.map callback must be a function")?;
                 let values = items.borrow().clone();
@@ -1432,9 +1836,9 @@ impl<'a> Vm<'a> {
             }
             ArrayMethodKind::Filter => {
                 if args.len() != 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.filter expects a callback function",
-                    )));
+                    return Err(
+                        self.fail(XError::runtime("Array.filter expects a callback function"))
+                    );
                 }
                 let predicate =
                     require_callback(&args[0], "Array.filter callback must be a function")?;
@@ -1481,9 +1885,9 @@ impl<'a> Vm<'a> {
             }
             ArrayMethodKind::ForEach => {
                 if args.len() != 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.forEach expects a callback function",
-                    )));
+                    return Err(
+                        self.fail(XError::runtime("Array.forEach expects a callback function"))
+                    );
                 }
                 let visitor =
                     require_callback(&args[0], "Array.forEach callback must be a function")?;
@@ -1499,11 +1903,12 @@ impl<'a> Vm<'a> {
             }
             ArrayMethodKind::Find => {
                 if args.len() != 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.find expects a callback function",
-                    )));
+                    return Err(
+                        self.fail(XError::runtime("Array.find expects a callback function"))
+                    );
                 }
-                let predicate = require_callback(&args[0], "Array.find callback must be a function")?;
+                let predicate =
+                    require_callback(&args[0], "Array.find callback must be a function")?;
                 let values = items.borrow().clone();
                 for (index, value) in values.into_iter().enumerate() {
                     let matched = self.call_callback(
@@ -1519,11 +1924,12 @@ impl<'a> Vm<'a> {
             }
             ArrayMethodKind::Some => {
                 if args.len() != 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.some expects a callback function",
-                    )));
+                    return Err(
+                        self.fail(XError::runtime("Array.some expects a callback function"))
+                    );
                 }
-                let predicate = require_callback(&args[0], "Array.some callback must be a function")?;
+                let predicate =
+                    require_callback(&args[0], "Array.some callback must be a function")?;
                 let values = items.borrow().clone();
                 for (index, value) in values.into_iter().enumerate() {
                     let matched = self.call_callback(
@@ -1539,11 +1945,12 @@ impl<'a> Vm<'a> {
             }
             ArrayMethodKind::Every => {
                 if args.len() != 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.every expects a callback function",
-                    )));
+                    return Err(
+                        self.fail(XError::runtime("Array.every expects a callback function"))
+                    );
                 }
-                let predicate = require_callback(&args[0], "Array.every callback must be a function")?;
+                let predicate =
+                    require_callback(&args[0], "Array.every callback must be a function")?;
                 let values = items.borrow().clone();
                 for (index, value) in values.into_iter().enumerate() {
                     let matched = self.call_callback(
@@ -1559,15 +1966,13 @@ impl<'a> Vm<'a> {
             }
             ArrayMethodKind::Sort => {
                 if args.len() > 1 {
-                    return Err(self.fail(XError::runtime(
-                        "Array.sort accepts at most one callback",
-                    )));
+                    return Err(
+                        self.fail(XError::runtime("Array.sort accepts at most one callback"))
+                    );
                 }
                 if let Some(comparator) = args.first() {
-                    let comparator = require_callback(
-                        comparator,
-                        "Array.sort callback must be a function",
-                    )?;
+                    let comparator =
+                        require_callback(comparator, "Array.sort callback must be a function")?;
                     let mut values = items.borrow().clone();
                     let mut sort_error: Option<Unwind> = None;
                     values.sort_by(|left, right| {
@@ -1627,9 +2032,7 @@ impl<'a> Vm<'a> {
         let method = method.as_ref();
         let data = instance.data.borrow().clone();
         match (kind, method) {
-            (x_collections::CollectionKind::HashMap, "filter") => {
-                self.hashmap_filter(&data, args)
-            }
+            (x_collections::CollectionKind::HashMap, "filter") => self.hashmap_filter(&data, args),
             (x_collections::CollectionKind::HashMap, "map") => self.hashmap_map(&data, args),
             (x_collections::CollectionKind::HashMap, "reduce") => self.hashmap_reduce(&data, args),
             (x_collections::CollectionKind::HashMap, "computeIfAbsent") => {
@@ -1656,8 +2059,9 @@ impl<'a> Vm<'a> {
     /// callback is truthy; callback failures skip the entry (the
     /// reference's bare `except Exception`).
     fn hashmap_filter(&mut self, data: &Value, args: &[Value]) -> Result<Value, Unwind> {
-        let map = x_collections::map_data(data)
-            .ok_or_else(|| self.fail(XError::runtime("HashMap.filter expects a HashMap instance")))?;
+        let map = x_collections::map_data(data).ok_or_else(|| {
+            self.fail(XError::runtime("HashMap.filter expects a HashMap instance"))
+        })?;
         if args.len() != 1 {
             return Err(self.fail(XError::runtime(
                 "HashMap.filter expects a predicate function",
@@ -1677,9 +2081,7 @@ impl<'a> Vm<'a> {
         let mut result = ObjectMap::new();
         for (key, value) in entries {
             let pair = Value::array(vec![x_collections::key_to_value(&key), value.clone()]);
-            if let Ok(kept) =
-                self.call_callback(predicate.clone(), vec![pair], "HashMap.filter")
-            {
+            if let Ok(kept) = self.call_callback(predicate.clone(), vec![pair], "HashMap.filter") {
                 if is_truthy(&kept) {
                     result.set(key, value);
                 }
@@ -1697,15 +2099,11 @@ impl<'a> Vm<'a> {
         let map = x_collections::map_data(data)
             .ok_or_else(|| self.fail(XError::runtime("HashMap.map expects a HashMap instance")))?;
         if args.len() != 1 {
-            return Err(self.fail(XError::runtime(
-                "HashMap.map expects a mapper function",
-            )));
+            return Err(self.fail(XError::runtime("HashMap.map expects a mapper function")));
         }
         let mapper = args[0].clone();
         if !x_collections::is_callable(&mapper) {
-            return Err(self.fail(XError::runtime(
-                "HashMap.map mapper must be a function",
-            )));
+            return Err(self.fail(XError::runtime("HashMap.map mapper must be a function")));
         }
         let entries: Vec<(ObjectKey, Value)> = map
             .borrow()
@@ -1715,14 +2113,13 @@ impl<'a> Vm<'a> {
         let mut result = ObjectMap::new();
         for (key, value) in entries {
             let pair = Value::array(vec![x_collections::key_to_value(&key), value.clone()]);
-            if let Ok(mapped) = self.call_callback(mapper.clone(), vec![pair], "HashMap.map") {
-                if let Value::Array(mapped) = mapped {
-                    let mapped = mapped.borrow();
-                    if mapped.len() == 2 {
-                        let entry_key =
-                            ObjectKey::Str(Rc::from(x_collections::py_str(&mapped[0])));
-                        result.set(entry_key, mapped[1].clone());
-                    }
+            if let Ok(Value::Array(mapped)) =
+                self.call_callback(mapper.clone(), vec![pair], "HashMap.map")
+            {
+                let mapped = mapped.borrow();
+                if mapped.len() == 2 {
+                    let entry_key = ObjectKey::Str(Rc::from(x_collections::py_str(&mapped[0])));
+                    result.set(entry_key, mapped[1].clone());
                 }
             }
         }
@@ -1735,8 +2132,9 @@ impl<'a> Vm<'a> {
     /// `HashMap.reduce(initial, fn)` — folds `[key, value]` pairs; a
     /// failing callback leaves the accumulator untouched.
     fn hashmap_reduce(&mut self, data: &Value, args: &[Value]) -> Result<Value, Unwind> {
-        let map = x_collections::map_data(data)
-            .ok_or_else(|| self.fail(XError::runtime("HashMap.reduce expects a HashMap instance")))?;
+        let map = x_collections::map_data(data).ok_or_else(|| {
+            self.fail(XError::runtime("HashMap.reduce expects a HashMap instance"))
+        })?;
         if args.len() != 2 {
             return Err(self.fail(XError::runtime(
                 "HashMap.reduce expects an initial value and reducer function",
@@ -1744,9 +2142,7 @@ impl<'a> Vm<'a> {
         }
         let reducer = args[1].clone();
         if !x_collections::is_callable(&reducer) {
-            return Err(self.fail(XError::runtime(
-                "HashMap.reduce reducer must be a function",
-            )));
+            return Err(self.fail(XError::runtime("HashMap.reduce reducer must be a function")));
         }
         let entries: Vec<(ObjectKey, Value)> = map
             .borrow()
@@ -1756,9 +2152,11 @@ impl<'a> Vm<'a> {
         let mut accumulator = args[0].clone();
         for (key, value) in entries {
             let pair = Value::array(vec![x_collections::key_to_value(&key), value]);
-            if let Ok(next) =
-                self.call_callback(reducer.clone(), vec![accumulator.clone(), pair], "HashMap.reduce")
-            {
+            if let Ok(next) = self.call_callback(
+                reducer.clone(),
+                vec![accumulator.clone(), pair],
+                "HashMap.reduce",
+            ) {
                 accumulator = next;
             }
         }
@@ -1798,7 +2196,11 @@ impl<'a> Vm<'a> {
 
     /// `HashMap.computeIfPresent(key, fn)` — remaps an existing key; a
     /// `null` result deletes it, a failing callback keeps the old value.
-    fn hashmap_compute_if_present(&mut self, data: &Value, args: &[Value]) -> Result<Value, Unwind> {
+    fn hashmap_compute_if_present(
+        &mut self,
+        data: &Value,
+        args: &[Value],
+    ) -> Result<Value, Unwind> {
         let map = x_collections::map_data(data).ok_or_else(|| {
             self.fail(XError::runtime(
                 "HashMap.computeIfPresent expects a HashMap instance",
@@ -1833,8 +2235,8 @@ impl<'a> Vm<'a> {
         Ok(map.borrow().get(&key).cloned().unwrap_or(Value::Null))
     }
 
-    /// `LinkedList.groupBy(fn)` — a fresh HashMap keyed by `str(fn(item))`.
-    /// Unlike the HashMap callbacks, failures here propagate.
+    /// `LinkedList.groupBy(fn)` — a fresh `HashMap` keyed by `str(fn(item))`.
+    /// Unlike the `HashMap` callbacks, failures here propagate.
     fn linkedlist_group_by(&mut self, data: &Value, args: &[Value]) -> Result<Value, Unwind> {
         let items = x_collections::seq_items(data).ok_or_else(|| {
             self.fail(XError::runtime(
@@ -1855,11 +2257,8 @@ impl<'a> Vm<'a> {
         let values = items.borrow().clone();
         let mut groups = ObjectMap::new();
         for item in values {
-            let key = self.call_callback(
-                key_fn.clone(),
-                vec![item.clone()],
-                "LinkedList.groupBy",
-            )?;
+            let key =
+                self.call_callback(key_fn.clone(), vec![item.clone()], "LinkedList.groupBy")?;
             let key = ObjectKey::Str(Rc::from(x_collections::py_str(&key)));
             match groups.get(&key) {
                 Some(Value::Array(bucket)) => bucket.borrow_mut().push(item),
@@ -1896,8 +2295,11 @@ impl<'a> Vm<'a> {
         let mut truthy = Vec::new();
         let mut falsy = Vec::new();
         for item in values {
-            let matched =
-                self.call_callback(predicate.clone(), vec![item.clone()], "LinkedList.partition")?;
+            let matched = self.call_callback(
+                predicate.clone(),
+                vec![item.clone()],
+                "LinkedList.partition",
+            )?;
             if is_truthy(&matched) {
                 truthy.push(item);
             } else {
@@ -1910,7 +2312,7 @@ impl<'a> Vm<'a> {
         ]))
     }
 
-    /// Every PriorityQueue method: the heap layout mirrors the
+    /// Every `PriorityQueue` method: the heap layout mirrors the
     /// reference's `{"heap", "comparator", "mode"}` dict, and a custom
     /// comparator re-enters the VM during sift and sort.
     fn priorityqueue_call(
@@ -1977,9 +2379,7 @@ impl<'a> Vm<'a> {
                 expects_none(self, "PriorityQueue.dequeue expects no extra arguments")?;
                 let mut items = heap.borrow().clone();
                 if items.is_empty() {
-                    return Err(self.fail(XError::runtime(
-                        "PriorityQueue.dequeue: queue is empty",
-                    )));
+                    return Err(self.fail(XError::runtime("PriorityQueue.dequeue: queue is empty")));
                 }
                 let top = if items.len() == 1 {
                     items.pop().expect("non-empty heap")
@@ -2085,10 +2485,9 @@ impl<'a> Vm<'a> {
                 // `(result or 0) < 0` — falsy comparators compare equal.
                 other if !is_truthy(&other) => Ordering::Equal,
                 _ => {
-                    return Err(self.fail(XError::typed(
-                        "Invalid operands for '<'",
-                        "TypeException",
-                    )));
+                    return Err(
+                        self.fail(XError::typed("Invalid operands for '<'", "TypeException"))
+                    );
                 }
             });
         }
@@ -2146,6 +2545,7 @@ impl<'a> Vm<'a> {
                 upvalues: template.upvalues.clone(),
                 bound_this: Some(super_value.instance.clone()),
                 parent_class: Some(Rc::clone(parent)),
+                trace: Cell::new(template.trace.get()),
             });
             let hidden = HiddenFill::default();
             return self.call_closure(bound, args, hidden);
@@ -2185,6 +2585,21 @@ impl<'a> Vm<'a> {
                     self.stack.push(result);
                     return Ok(());
                 }
+                if let Some((handle, method)) = native.thread_method.clone() {
+                    let result = self.thread_method_call(&handle, method, &args)?;
+                    self.stack.push(result);
+                    return Ok(());
+                }
+                if native.thread_start {
+                    let result = self.start_thread(args)?;
+                    self.stack.push(result);
+                    return Ok(());
+                }
+                if let Some((handle, method)) = native.lock_method.clone() {
+                    let result = self.lock_method_call(&handle, method, &args)?;
+                    self.stack.push(result);
+                    return Ok(());
+                }
                 let result =
                     (native.func)(self.host, args).map_err(|error| self.fail_raw(error))?;
                 self.stack.push(result);
@@ -2204,6 +2619,10 @@ impl<'a> Vm<'a> {
     }
 
     fn construct(&mut self, class: Rc<ClassValue>, args: Vec<Value>) -> Result<(), Unwind> {
+        if class.trace.get() {
+            self.host
+                .write_line(&format!("Constructing {}", class.name));
+        }
         let instance = Value::Instance(Rc::new(InstanceValue {
             class: Rc::clone(&class),
             fields: RefCell::new(ObjectMap::new()),
@@ -2233,6 +2652,7 @@ impl<'a> Vm<'a> {
                 upvalues: template.upvalues.clone(),
                 bound_this: Some(instance.clone()),
                 parent_class: Some(Rc::clone(&class)),
+                trace: Cell::new(template.trace.get()),
             });
             let depth = self.frames.len();
             self.push_frame(bound, args, HiddenFill::default())?;
@@ -2402,17 +2822,16 @@ impl<'a> Vm<'a> {
             }
             Some(ClassParent::Global(name)) => {
                 let value = self.read_global(name)?;
-                match value {
-                    Value::Class(class) => Some(class),
-                    _ => {
-                        let raw = class_proto
-                            .parent_name
-                            .clone()
-                            .unwrap_or_else(|| name.clone());
-                        return Err(self.fail(XError::runtime(format!(
-                            "Parent type '{raw}' is not a class"
-                        ))));
-                    }
+                if let Value::Class(class) = value {
+                    Some(class)
+                } else {
+                    let raw = class_proto
+                        .parent_name
+                        .clone()
+                        .unwrap_or_else(|| name.clone());
+                    return Err(self.fail(XError::runtime(format!(
+                        "Parent type '{raw}' is not a class"
+                    ))));
                 }
             }
             None => None,
@@ -2435,6 +2854,9 @@ impl<'a> Vm<'a> {
             fields: RefCell::new(Vec::new()),
             static_fields: RefCell::new(ObjectMap::new()),
             nested: RefCell::new(ObjectMap::new()),
+            implemented_types: class_proto.implemented_types.clone(),
+            generic_parameters: class_proto.generic_parameters.clone(),
+            trace: Cell::new(false),
         });
 
         // Final-override rejection before any member runs.
@@ -2462,7 +2884,7 @@ impl<'a> Vm<'a> {
             };
             let binding = Rc::new(MethodBinding {
                 closure,
-                visibility: method.visibility.clone(),
+                visibility: method.visibility,
                 is_static: method.is_static,
                 is_constructor: method.is_constructor,
                 is_final: method.is_final,
@@ -2481,13 +2903,38 @@ impl<'a> Vm<'a> {
             let binding = Rc::new(FieldBinding {
                 name: Rc::from(field.name.clone().into_boxed_str()),
                 init,
-                visibility: field.visibility.clone(),
+                visibility: field.visibility,
                 is_static: field.is_static,
                 is_final: field.is_final,
                 type_name: field.type_name.clone(),
                 owner: RefCell::new(Some(Rc::clone(&class))),
             });
             class.fields.borrow_mut().push(binding);
+        }
+
+        // Nested classes are built with the enclosing class as context, then
+        // attached to the class value so `Outer.Inner` and bare `Inner`
+        // references inside outer methods resolve.
+        let nested_classes = class_proto.nested.clone();
+        for nested in &nested_classes {
+            let wrapper_proto = Rc::clone(&proto.protos[nested.proto as usize]);
+            let wrapper = self.make_closure(wrapper_proto);
+            let hidden = HiddenFill {
+                context: Some(Value::Class(Rc::clone(&class))),
+                this: None,
+                super_: None,
+            };
+            let produced = self.call_and_wait(wrapper, Vec::new(), hidden)?;
+            let Value::Class(nested_class) = produced else {
+                return Err(self.fail(XError::runtime(format!(
+                    "Nested class '{}' did not produce a class",
+                    nested.name
+                ))));
+            };
+            class.nested.borrow_mut().set(
+                ObjectKey::Str(Rc::from(nested.name.as_str())),
+                Value::Class(nested_class),
+            );
         }
 
         // Static field initializers run at class-definition time (the
@@ -2512,6 +2959,41 @@ impl<'a> Vm<'a> {
                 }
                 None => Value::Null,
             };
+            if let Some(type_name) = &field.type_name {
+                if !self.runtime_type_checks {
+                    class
+                        .static_fields
+                        .borrow_mut()
+                        .set(ObjectKey::Str(Rc::clone(&field.name)), value);
+                    continue;
+                }
+                if let Err(failure) = check_runtime_type(
+                    &value,
+                    type_name,
+                    &class.generic_parameters,
+                    &self.type_aliases,
+                ) {
+                    let actual = failure.actual();
+                    let message = if type_name.ends_with("[]") {
+                        let element = &type_name[..type_name.len() - 2];
+                        format!(
+                            "Expected '{element}' for static field '{}.{}', got '{actual}'",
+                            class.name, field.name
+                        )
+                    } else {
+                        format!(
+                            "Cannot assign '{actual}' to static field '{}.{}' of type '{type_name}'",
+                            class.name, field.name
+                        )
+                    };
+                    return Err(self.fail(XError::typed(message, "TypeException")));
+                }
+                if let (Value::Array(items), Some(element)) = (&value, type_name.strip_suffix("[]"))
+                {
+                    self.typed_arrays
+                        .insert(Rc::as_ptr(items) as usize, element.to_string());
+                }
+            }
             class
                 .static_fields
                 .borrow_mut()
@@ -2667,7 +3149,7 @@ impl<'a> Vm<'a> {
             if self.frames.len() <= floor {
                 // Recover the caller's fault site: the Call instruction
                 // that pushed this frame sits just before its ip.
-                let caller_ip = self.frames.last().map(|frame| frame.ip).unwrap_or(0);
+                let caller_ip = self.frames.last().map_or(0, |frame| frame.ip);
                 if caller_ip > 0 {
                     self.op_ip = caller_ip - 1;
                 }
@@ -2751,10 +3233,7 @@ impl<'a> Vm<'a> {
                     .stack
                     .borrow()
                     .clone()
-                    .map(Value::string)
-                    // The reference's `XExceptionValue.stack` defaults to
-                    // `""`, so `.stack` is never `null` on a wrapped error.
-                    .unwrap_or_else(|| Value::string(""))),
+                    .map_or_else(|| Value::string(""), Value::string)),
                 _ => Err(XError::runtime(format!(
                     "{} has no property '{name}'",
                     exception.name
@@ -2790,7 +3269,7 @@ impl<'a> Vm<'a> {
                             .as_ref()
                             .is_some_and(|owner| owner.allows(binding.visibility, access));
                         if !allowed {
-                            denied = Some(binding.visibility.clone());
+                            denied = Some(binding.visibility);
                             let _ = requester_owner;
                             continue;
                         }
@@ -2800,13 +3279,14 @@ impl<'a> Vm<'a> {
                             upvalues: binding.closure.upvalues.clone(),
                             bound_this: Some(target.clone()),
                             parent_class: Some(owner),
+                            trace: Cell::new(binding.closure.trace.get()),
                         })));
                     }
                     if visible.is_empty() {
                         if let Some(visibility) = denied {
                             return Err(XError::runtime(format!(
                                 "Cannot access {} method '{}.{name}'",
-                                visibility_noun(&visibility),
+                                visibility_noun(visibility),
                                 instance.class.name
                             )));
                         }
@@ -2847,7 +3327,7 @@ impl<'a> Vm<'a> {
                         .as_ref()
                         .is_some_and(|owner| owner.allows(binding.visibility, access));
                     if !allowed {
-                        denied = Some(binding.visibility.clone());
+                        denied = Some(binding.visibility);
                         continue;
                     }
                     let owner = owner.unwrap_or_else(|| Rc::clone(&super_value.parent_class));
@@ -2856,13 +3336,14 @@ impl<'a> Vm<'a> {
                         upvalues: binding.closure.upvalues.clone(),
                         bound_this: Some(super_value.instance.clone()),
                         parent_class: Some(owner),
+                        trace: Cell::new(binding.closure.trace.get()),
                     })));
                 }
                 if visible.is_empty() {
                     if let Some(visibility) = denied {
                         return Err(XError::runtime(format!(
                             "Cannot access {} method '{}.{name}'",
-                            visibility_noun(&visibility),
+                            visibility_noun(visibility),
                             super_value.parent_class.name
                         )));
                     }
@@ -2874,6 +3355,38 @@ impl<'a> Vm<'a> {
                     return Ok(visible.pop().expect("visible method"));
                 }
                 Ok(wrap_overloads(name, visible))
+            }
+            Value::LockHandle(handle) => {
+                let method = match name {
+                    "lock" => LockMethod::Lock,
+                    "tryLock" => LockMethod::TryLock,
+                    "unlock" => LockMethod::Unlock,
+                    "isLocked" => LockMethod::IsLocked,
+                    _ => {
+                        return Err(XError::runtime(format!("Lock has no member '{name}'")));
+                    }
+                };
+                let mut native = Native::new(format!("Lock.{name}"), |_, _| {
+                    Err(XError::runtime("Lock method called outside the VM"))
+                });
+                native.lock_method = Some((Rc::clone(handle), method));
+                Ok(Value::Native(Rc::new(native)))
+            }
+            Value::ThreadHandle(handle) => {
+                let method = match name {
+                    "join" => ThreadMethod::Join,
+                    "isAlive" => ThreadMethod::IsAlive,
+                    _ => {
+                        return Err(XError::runtime(format!(
+                            "ThreadHandle has no member '{name}'"
+                        )));
+                    }
+                };
+                let mut native = Native::new(format!("ThreadHandle.{name}"), |_, _| {
+                    Err(XError::runtime("ThreadHandle method called outside the VM"))
+                });
+                native.thread_method = Some((Rc::clone(handle), method));
+                Ok(Value::Native(Rc::new(native)))
             }
             Value::Namespace(namespace) => {
                 let key = ObjectKey::Str(Rc::from(name));
@@ -2900,7 +3413,7 @@ impl<'a> Vm<'a> {
             },
             Value::Array(items) => match name {
                 "length" => Ok(Value::Int(items.borrow().len() as i64)),
-                "add" => Ok(bound_array_add(items)),
+                "add" => Ok(bound_array_vm_method(items, name, ArrayMethodKind::Add)),
                 "map" | "filter" | "reduce" | "forEach" | "find" | "some" | "every" | "sort" => {
                     let kind = match name {
                         "map" => ArrayMethodKind::Map,
@@ -2916,9 +3429,8 @@ impl<'a> Vm<'a> {
                 }
                 "indexOf" | "contains" | "reverse" | "slice" | "concat" | "join" | "first"
                 | "last" | "isEmpty" | "clear" | "push" | "pop" => {
-                    bound_array_pure_method(items, name).ok_or_else(|| {
-                        XError::runtime(format!("Value has no member '{name}'"))
-                    })
+                    bound_array_pure_method(items, name)
+                        .ok_or_else(|| XError::runtime(format!("Value has no member '{name}'")))
                 }
                 _ => Err(XError::runtime(format!("Value has no member '{name}'"))),
             },
@@ -2932,9 +3444,7 @@ impl<'a> Vm<'a> {
                         match &*data {
                             Value::Array(items) => Rc::clone(items),
                             _ => {
-                                return Err(XError::runtime(
-                                    "LinkedList data is not an array",
-                                ));
+                                return Err(XError::runtime("LinkedList data is not an array"));
                             }
                         }
                     };
@@ -2965,9 +3475,8 @@ impl<'a> Vm<'a> {
                     ))),
                 }
             }
-            Value::Str(text) => string_member(text, name).ok_or_else(|| {
-                XError::runtime(format!("Value has no member '{name}'"))
-            }),
+            Value::Str(text) => string_member(text, name)
+                .ok_or_else(|| XError::runtime(format!("Value has no member '{name}'"))),
             Value::Int(_) | Value::Float(_) | Value::Bool(_) => match name {
                 "toString" => {
                     let captured = target.clone();
@@ -3052,7 +3561,7 @@ impl<'a> Vm<'a> {
                 if !owner.allows(method.visibility, access) {
                     return Err(XError::runtime(format!(
                         "Cannot access {} method '{}.{name}'",
-                        visibility_noun(&method.visibility),
+                        visibility_noun(method.visibility),
                         owner.name
                     )));
                 }
@@ -3061,7 +3570,17 @@ impl<'a> Vm<'a> {
                     upvalues: method.closure.upvalues.clone(),
                     bound_this: None,
                     parent_class: Some(owner),
+                    trace: Cell::new(method.closure.trace.get()),
                 }))));
+            }
+            // Nested class.
+            if let Some(value) = current
+                .nested
+                .borrow()
+                .get(&ObjectKey::Str(Rc::from(name)))
+                .cloned()
+            {
+                return Ok(Some(value));
             }
             cursor = current.parent.clone();
         }
@@ -3213,13 +3732,14 @@ impl<'a> Vm<'a> {
                 let offset = integer_index(index)?;
                 match normalize_offset(offset, length) {
                     Some(offset) => {
-                        let value =
-                            items.borrow().get(offset).cloned().unwrap_or(Value::Null);
+                        let value = items.borrow().get(offset).cloned().unwrap_or(Value::Null);
                         Ok(value)
                     }
                     None if optional => Ok(Value::Undefined),
                     None => Err(XError::typed(
-                        format!("Cannot access index {offset}: out of range for array of length {length}"),
+                        format!(
+                            "Cannot access index {offset}: out of range for array of length {length}"
+                        ),
                         "IndexOutOfBoundsException",
                     )),
                 }
@@ -3412,7 +3932,7 @@ impl<'a> Vm<'a> {
             }
             Value::Array(items) => index
                 .as_numeric()
-                .and_then(|numeric| numeric.as_int())
+                .and_then(crate::runtime::Numeric::as_int)
                 .is_some_and(|offset| {
                     let offset = if offset < 0 {
                         items.borrow().len() as i64 + offset
@@ -3633,7 +4153,8 @@ impl<'a> Vm<'a> {
                     }
                 }
                 if let Some(rest_slot) = rest {
-                    let rest_value = Value::array(sequence[items.len()..].to_vec());
+                    let rest_value =
+                        Value::array(sequence.get(items.len()..).unwrap_or(&[]).to_vec());
                     let frame = self.frames.last().expect("match outside a frame");
                     let cell = Rc::clone(&frame.slots[*rest_slot as usize]);
                     *cell.borrow_mut() = rest_value;
@@ -3753,7 +4274,8 @@ impl<'a> Vm<'a> {
                     self.destructure(&child, &child_value)?;
                 }
                 if let Some(rest_slot) = rest {
-                    let rest_value = Value::array(sequence[items.len()..].to_vec());
+                    let rest_value =
+                        Value::array(sequence.get(items.len()..).unwrap_or(&[]).to_vec());
                     self.bind_destructure_slot(*rest_slot, rest_value)?;
                 }
                 Ok(())
@@ -3856,9 +4378,8 @@ impl<'a> Vm<'a> {
                         .map(|step| frame.closure.proto.names[*step as usize].clone())
                         .collect()
                 };
-                let mut current = match self.lookup_global(&names[0]) {
-                    Some(value) => value,
-                    None => return Ok(None),
+                let Some(mut current) = self.lookup_global(&names[0]) else {
+                    return Ok(None);
                 };
                 for name in &names[1..] {
                     current = match self.get_member(&current, name, None) {
@@ -3948,6 +4469,7 @@ impl<'a> Vm<'a> {
             upvalues,
             bound_this: frame.closure.bound_this.clone(),
             parent_class: frame.closure.parent_class.clone(),
+            trace: Cell::new(frame.closure.trace.get()),
         })
     }
 
@@ -3958,12 +4480,9 @@ impl<'a> Vm<'a> {
             self.stack.push(Value::Null);
             return Ok(());
         }
-        let main = match self.globals.get("main").cloned() {
-            Some(main) => main,
-            None => {
-                self.stack.push(Value::Null);
-                return Ok(());
-            }
+        let Some(main) = self.globals.get("main").cloned() else {
+            self.stack.push(Value::Null);
+            return Ok(());
         };
         let candidates: Vec<Value> = match main {
             Value::Function(closure) => vec![Value::Function(closure)],
@@ -4020,6 +4539,7 @@ fn is_constructor_closure(closure: &Closure) -> bool {
 
 fn constant_value(constant: &Constant) -> Value {
     match constant {
+        Constant::Null => Value::Null,
         Constant::Int(number) => Value::Int(*number),
         Constant::Float(number) => Value::Float(*number),
         Constant::Str(text) => Value::string(text.clone()),
@@ -4097,18 +4617,293 @@ fn select_overload(name: &str, functions: &[Value], args: &[Value]) -> Result<Va
             args.len()
         )));
     }
-    if matches.len() > 1 {
+    if functions.len() == 1 {
+        return Ok(matches.into_iter().next().expect("one overload match"));
+    }
+    let mut scored: Vec<(u32, Value)> = Vec::new();
+    for function in matches {
+        let Value::Function(closure) = &function else {
+            continue;
+        };
+        let proto = &closure.proto;
+        let mut score = 0u32;
+        let mut compatible = true;
+        for (index, parameter_type) in proto.param_types.iter().enumerate() {
+            if proto.rest_param == Some(index as u16) {
+                for argument in args.iter().skip(index) {
+                    if let Some(points) = type_match_score(parameter_type.as_deref(), argument) {
+                        score += points;
+                    } else {
+                        compatible = false;
+                        break;
+                    }
+                }
+                break;
+            }
+            let Some(argument) = args.get(index) else {
+                continue;
+            };
+            if let Some(points) = type_match_score(parameter_type.as_deref(), argument) {
+                score += points;
+            } else {
+                compatible = false;
+                break;
+            }
+        }
+        if compatible {
+            scored.push((score, function));
+        }
+    }
+    if scored.is_empty() {
+        return Err(XError::runtime(format!(
+            "No overload of '{name}' matches the supplied argument types"
+        )));
+    }
+    let highest = scored.iter().map(|(score, _)| *score).max().unwrap_or(0);
+    let mut best = scored
+        .into_iter()
+        .filter(|(score, _)| *score == highest)
+        .map(|(_, function)| function);
+    let selected = best.next().expect("one best overload");
+    if best.next().is_some() {
         return Err(XError::runtime(format!(
             "Call to overloaded '{name}' is ambiguous for the supplied argument types"
         )));
     }
-    Ok(matches.into_iter().next().expect("one overload match"))
+    Ok(selected)
+}
+
+enum TypeCheckFailure {
+    Value(String),
+    ArrayItem(String),
+}
+
+impl TypeCheckFailure {
+    fn actual(&self) -> &str {
+        match self {
+            Self::Value(actual) | Self::ArrayItem(actual) => actual,
+        }
+    }
+}
+
+/// Whether `class` is `base` or inherits/implements it (walking parents
+/// and every `implements` list along the way).
+fn class_satisfies(class: &Rc<ClassValue>, base: &str) -> bool {
+    let mut cursor = Some(Rc::clone(class));
+    while let Some(current) = cursor {
+        if current.name == base {
+            return true;
+        }
+        for implemented in &current.implemented_types {
+            let name = implemented
+                .split('<')
+                .next()
+                .unwrap_or(implemented)
+                .rsplit('.')
+                .next()
+                .unwrap_or(implemented);
+            if name == base {
+                return true;
+            }
+        }
+        cursor = current.parent.clone();
+    }
+    false
+}
+
+/// Strict runtime annotation check used outside the static type checker.
+/// Returns the element type when `value` is a typed array.
+fn check_runtime_type(
+    value: &Value,
+    type_name: &str,
+    generics: &[String],
+    aliases: &HashMap<String, String>,
+) -> Result<Option<String>, TypeCheckFailure> {
+    if type_name == "var" || type_name.eq_ignore_ascii_case("any") {
+        return Ok(None);
+    }
+    if let Some(inner) = type_name.strip_suffix('?') {
+        if matches!(value, Value::Null | Value::Undefined) {
+            return Ok(None);
+        }
+        return check_runtime_type(value, inner, generics, aliases);
+    }
+    if type_name.contains('|') {
+        for part in type_name.split('|') {
+            if check_runtime_type(value, part.trim(), generics, aliases).is_ok() {
+                return Ok(None);
+            }
+        }
+        return Err(TypeCheckFailure::Value(value_type_name(value)));
+    }
+    if let Some(element_type) = type_name.strip_suffix("[]") {
+        let Value::Array(items) = value else {
+            return Err(TypeCheckFailure::Value(value_type_name(value)));
+        };
+        for item in items.borrow().iter() {
+            if check_runtime_type(item, element_type, generics, aliases).is_err() {
+                return Err(TypeCheckFailure::ArrayItem(value_type_name(item)));
+            }
+        }
+        return Ok(Some(element_type.to_string()));
+    }
+    if type_name.starts_with("object<") || type_name.eq_ignore_ascii_case("object") {
+        return Ok(None);
+    }
+    if type_name.eq_ignore_ascii_case("function") {
+        return if matches!(
+            value,
+            Value::Function(_) | Value::Overloaded(_) | Value::Native(_)
+        ) {
+            Ok(None)
+        } else {
+            Err(TypeCheckFailure::Value(value_type_name(value)))
+        };
+    }
+    let matches = match type_name {
+        "integer" | "int" | "byte" => matches!(value, Value::Int(_)),
+        "float" | "double" | "number" => matches!(value, Value::Float(_) | Value::Int(_)),
+        "boolean" | "bool" => matches!(value, Value::Bool(_)),
+        "string" | "char" => matches!(value, Value::Str(_)),
+        "null" => matches!(value, Value::Null),
+        "undefined" => matches!(value, Value::Undefined),
+        _ => {
+            let base = type_name
+                .split('<')
+                .next()
+                .unwrap_or(type_name)
+                .rsplit('.')
+                .next()
+                .unwrap_or(type_name);
+            if generics.iter().any(|parameter| parameter == base) {
+                return Ok(None);
+            }
+            let base = aliases.get(base).map_or(base, String::as_str);
+            match value {
+                Value::Instance(instance) => class_satisfies(&instance.class, base),
+                Value::EnumMember(member) => member.def.name == base,
+                Value::Class(class) => class.name == base,
+                // Builtin collections (`LinkedList`, `HashMap`, …) and
+                // other host objects do not have a ClassValue identity.
+                Value::Object(_)
+                | Value::Enum(_)
+                | Value::Namespace(_)
+                | Value::Collection(_)
+                | Value::CollectionClass(_)
+                | Value::ThreadHandle(_)
+                | Value::LockHandle(_)
+                | Value::Promise(_)
+                | Value::Range(_, _, _)
+                | Value::Iterator(_)
+                | Value::Exception(_)
+                | Value::Super(_) => true,
+                _ => false,
+            }
+        }
+    };
+    if matches {
+        Ok(None)
+    } else {
+        Err(TypeCheckFailure::Value(value_type_name(value)))
+    }
+}
+
+/// Reference-compatible overload score for one argument against one
+/// parameter annotation. `None` means incompatible; higher scores are
+/// more specific.
+fn type_match_score(type_name: Option<&str>, value: &Value) -> Option<u32> {
+    let Some(type_name) = type_name else {
+        return Some(0);
+    };
+    if type_name == "var" {
+        return Some(0);
+    }
+    if type_name.eq_ignore_ascii_case("any") {
+        return Some(1);
+    }
+    if let Some(inner) = type_name.strip_suffix('?') {
+        if matches!(value, Value::Null | Value::Undefined) {
+            return Some(3);
+        }
+        return type_match_score(Some(inner), value);
+    }
+    if type_name.contains('|') {
+        let mut best = None;
+        for part in type_name.split('|') {
+            if let Some(score) = type_match_score(Some(part.trim()), value) {
+                best = Some(best.map_or(score, |current: u32| current.max(score)));
+            }
+        }
+        return best;
+    }
+    if matches!(value, Value::Undefined) {
+        return matches!(type_name, "undefined" | "Object" | "object").then_some(1);
+    }
+    if matches!(value, Value::Null) {
+        return matches!(type_name, "null" | "Object" | "object").then_some(1);
+    }
+    if let Some(element_type) = type_name.strip_suffix("[]") {
+        let Value::Array(items) = value else {
+            return None;
+        };
+        for item in items.borrow().iter() {
+            type_match_score(Some(element_type), item)?;
+        }
+        return Some(3);
+    }
+    if type_name.starts_with("object<") {
+        return matches!(
+            value,
+            Value::Object(_) | Value::Instance(_) | Value::Class(_) | Value::Enum(_)
+        )
+        .then_some(3);
+    }
+    if type_name.eq_ignore_ascii_case("function") {
+        return matches!(
+            value,
+            Value::Function(_) | Value::Overloaded(_) | Value::Native(_)
+        )
+        .then_some(3);
+    }
+    match type_name {
+        "integer" | "int" | "byte" => matches!(value, Value::Int(_)).then_some(3),
+        "float" | "double" => match value {
+            Value::Float(_) => Some(3),
+            Value::Int(_) => Some(2),
+            _ => None,
+        },
+        "boolean" => matches!(value, Value::Bool(_)).then_some(3),
+        "string" | "char" => matches!(value, Value::Str(_)).then_some(3),
+        "object" | "Object" => Some(1),
+        _ => {
+            let base = type_name.rsplit('.').next().unwrap_or(type_name);
+            match value {
+                Value::Instance(instance) => {
+                    let mut cursor = Some(Rc::clone(&instance.class));
+                    while let Some(class) = cursor {
+                        if class.name == base {
+                            return Some(3);
+                        }
+                        cursor = class.parent.clone();
+                    }
+                    None
+                }
+                Value::EnumMember(member) if member.def.name == base => Some(3),
+                Value::Class(class) if class.name == base => Some(3),
+                _ => Some(0),
+            }
+        }
+    }
 }
 
 /// Convert aFail into a thrown exception value at a try/finally boundary
 /// (the reference wraps `RuntimeErrorX` when a `try` statement sees it).
 fn convert_at_try(unwind: Unwind) -> Unwind {
     match unwind {
+        // `SystemExit` is a `BaseException` in the reference: `finally`
+        // blocks run, but the unwind stays typed so the host can turn it
+        // into the process exit code instead of an uncaught exception.
+        Unwind::Fail(error) if error.exception_name == "SystemExit" => Unwind::Fail(error),
         Unwind::Fail(error) => {
             let location = error.location.clone().unwrap_or(Location {
                 source_name: None,
@@ -4160,7 +4955,7 @@ fn exception_from_error(error: &XError) -> Value {
     *exception.stack.borrow_mut() = error
         .location
         .as_ref()
-        .map(|location| location.source_stack());
+        .map(crate::runtime::Location::source_stack);
     Value::Exception(Rc::new(exception))
 }
 
@@ -4178,35 +4973,32 @@ fn exception_matches(value: &Value, types: Option<&str>) -> bool {
     if requested.is_empty() {
         return true;
     }
-    match value {
-        Value::Exception(exception) => {
-            let mut current = Some(exception.name.as_str());
-            while let Some(name) = current {
-                if requested.iter().any(|wanted| *wanted == name) {
-                    return true;
-                }
-                current = EXCEPTION_PARENTS
-                    .iter()
-                    .find(|(child, _)| *child == name)
-                    .map(|(_, parent)| *parent);
-            }
-            false
-        }
-        _ => {
-            if requested.iter().any(|wanted| *wanted == "Throwable") {
+    if let Value::Exception(exception) = value {
+        let mut current = Some(exception.name.as_str());
+        while let Some(name) = current {
+            if requested.contains(&name) {
                 return true;
             }
-            if let Value::Instance(instance) = value {
-                let mut current = Some(Rc::clone(&instance.class));
-                while let Some(class) = current {
-                    if requested.iter().any(|wanted| *wanted == class.name) {
-                        return true;
-                    }
-                    current = class.parent.clone();
-                }
-            }
-            false
+            current = EXCEPTION_PARENTS
+                .iter()
+                .find(|(child, _)| *child == name)
+                .map(|(_, parent)| *parent);
         }
+        false
+    } else {
+        if requested.contains(&"Throwable") {
+            return true;
+        }
+        if let Value::Instance(instance) = value {
+            let mut current = Some(Rc::clone(&instance.class));
+            while let Some(class) = current {
+                if requested.iter().any(|wanted| *wanted == class.name) {
+                    return true;
+                }
+                current = class.parent.clone();
+            }
+        }
+        false
     }
 }
 
@@ -4219,7 +5011,7 @@ fn member_noun(visibility: Visibility, is_static: bool) -> &'static str {
     }
 }
 
-fn visibility_noun(visibility: &Visibility) -> &'static str {
+fn visibility_noun(visibility: Visibility) -> &'static str {
     match visibility {
         Visibility::Private => "private",
         Visibility::Protected => "protected",
@@ -4316,10 +5108,10 @@ fn make_iterator(value: Value, mode: u8) -> Result<IteratorState, XError> {
                     let heap_key = ObjectKey::Str(Rc::from("heap"));
                     let heap = {
                         let borrowed = map.borrow();
-                        if !borrowed.contains(&heap_key) {
-                            None
-                        } else {
+                        if borrowed.contains(&heap_key) {
                             borrowed.get(&heap_key).cloned()
+                        } else {
+                            None
                         }
                     };
                     if let Some(Value::Array(items)) = heap {
@@ -4418,15 +5210,11 @@ fn iterator_has_next(iterator: &Rc<RefCell<IteratorState>>) -> bool {
             current,
             stop,
             step,
-        } => {
-            if *step > 0 {
-                current < stop
-            } else if *step < 0 {
-                current > stop
-            } else {
-                false
-            }
-        }
+        } => match (*step).cmp(&0) {
+            Ordering::Greater => current < stop,
+            Ordering::Less => current > stop,
+            Ordering::Equal => false,
+        },
     }
 }
 
@@ -4455,12 +5243,10 @@ fn iterator_next(iterator: &Rc<RefCell<IteratorState>>) -> Option<Value> {
             stop,
             step,
         } => {
-            let in_range = if *step > 0 {
-                current < stop
-            } else if *step < 0 {
-                current > stop
-            } else {
-                false
+            let in_range = match (*step).cmp(&0) {
+                Ordering::Greater => current < stop,
+                Ordering::Less => current > stop,
+                Ordering::Equal => false,
             };
             if !in_range {
                 return None;
@@ -4516,16 +5302,6 @@ fn keys_match(left: &ObjectKey, right: &ObjectKey) -> bool {
         }
         _ => false,
     }
-}
-
-fn bound_array_add(items: &Rc<RefCell<Vec<Value>>>) -> Value {
-    let items = Rc::clone(items);
-    make_native("add", move |_, args| {
-        for value in args {
-            items.borrow_mut().push(value);
-        }
-        Ok(Value::Null)
-    })
 }
 
 /// Bound receiver for the eight array methods that call back into the VM.
@@ -4809,7 +5585,7 @@ fn require_callback(value: &Value, message: &str) -> Result<Value, XError> {
 
 /// Member lookup on a string value: `length` plus the bound method set.
 ///
-/// Methods capture the receiver (like [`bound_array_add`]) because a
+/// Methods capture the receiver (like the `add` binding) because a
 /// native call receives only the explicit arguments — `s.trim()` arrives
 /// as `trim()` with no `self`.
 fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
@@ -4868,15 +5644,32 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
         }),
         "indexOf" => method("indexOf", |text, args| {
             let part = string_arg("indexOf", &args, 0)?;
-            Ok(Value::Int(text.find(part).map_or(-1, |i| {
-                text[..i].chars().count() as i64
-            })))
+            Ok(Value::Int(
+                text.find(part)
+                    .map_or(-1, |i| text[..i].chars().count() as i64),
+            ))
         }),
         "lastIndexOf" => method("lastIndexOf", |text, args| {
+            if args.len() > 2 {
+                return Err(XError::runtime(
+                    "String.lastIndexOf expects 1 or 2 arguments",
+                ));
+            }
             let part = string_arg("lastIndexOf", &args, 0)?;
-            Ok(Value::Int(text.rfind(part).map_or(-1, |i| {
-                text[..i].chars().count() as i64
-            })))
+            let haystack = if args.len() == 2 {
+                let from = int_arg("lastIndexOf", &args, 1)?;
+                let chars: Vec<char> = text.chars().collect();
+                let limit = from.saturating_add(1).clamp(0, chars.len() as i64);
+                #[allow(clippy::cast_sign_loss)]
+                chars[..limit as usize].iter().collect::<String>()
+            } else {
+                text.to_string()
+            };
+            Ok(Value::Int(
+                haystack
+                    .rfind(part)
+                    .map_or(-1, |i| haystack[..i].chars().count() as i64),
+            ))
         }),
         "replace" => method("replace", |text, args| {
             let old = string_arg("replace", &args, 0)?;
@@ -4909,18 +5702,15 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
         "charAt" => method("charAt", |text, args| {
             let index = int_arg("charAt", &args, 0)?;
             let chars: Vec<char> = text.chars().collect();
-            let resolved = resolve_index(index, chars.len()).ok_or_else(|| {
-                XError::runtime("String.charAt index out of bounds")
-            })?;
+            let resolved = resolve_index(index, chars.len())
+                .ok_or_else(|| XError::runtime("String.charAt index out of bounds"))?;
             Ok(Value::string(chars[resolved].to_string()))
         }),
         "codePointAt" => method("codePointAt", |text, args| {
             let index = int_arg("codePointAt", &args, 0)?;
             let chars: Vec<char> = text.chars().collect();
             if index < 0 || index as usize >= chars.len() {
-                return Err(XError::runtime(
-                    "String.codePointAt index out of bounds",
-                ));
+                return Err(XError::runtime("String.codePointAt index out of bounds"));
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             Ok(Value::Int(chars[index as usize] as i64))
@@ -4940,29 +5730,42 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
             // JS semantics: negatives clamp to 0, bounds swap if inverted.
             let start = start.max(0) as usize;
             let end = end.max(0) as usize;
-            let (lo, hi) = if start > end { (end, start) } else { (start, end) };
+            let (lo, hi) = if start > end {
+                (end, start)
+            } else {
+                (start, end)
+            };
             let lo = lo.min(chars.len());
             let hi = hi.min(chars.len());
             Ok(Value::string(chars[lo..hi].iter().collect::<String>()))
         }),
         "slice" => method("slice", |text, args| {
+            if args.len() > 2 {
+                return Err(XError::runtime(
+                    "String.slice accepts a start and an end index",
+                ));
+            }
             let chars: Vec<char> = text.chars().collect();
             let len = chars.len() as i64;
-            let start = if args.is_empty() {
-                0
+            let start = int_or_default("slice", &args, 0, 0)?;
+            let end = int_or_default("slice", &args, 1, len)?;
+            let start = if start < 0 {
+                (len + start).max(0)
             } else {
-                int_arg("slice", &args, 0)?
+                start.min(len)
             };
-            let end = if args.len() < 2 {
-                len
+            let end = if end < 0 {
+                (len + end).max(0)
             } else {
-                int_arg("slice", &args, 1)?
+                end.min(len)
             };
-            let start = if start < 0 { (len + start).max(0) } else { start.min(len) };
-            let end = if end < 0 { (len + end).max(0) } else { end.min(len) };
-            let (lo, hi) = if start > end { (end, start) } else { (start, end) };
+            if start >= end {
+                return Ok(Value::string(""));
+            }
             Ok(Value::string(
-                chars[lo as usize..hi as usize].iter().collect::<String>(),
+                chars[start as usize..end as usize]
+                    .iter()
+                    .collect::<String>(),
             ))
         }),
         "repeat" => method("repeat", |text, args| {
@@ -4973,7 +5776,17 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
                 ));
             }
             #[allow(clippy::cast_sign_loss)]
-            Ok(Value::string(text.repeat(count as usize)))
+            let count = count as usize;
+            let length = text
+                .len()
+                .checked_mul(count)
+                .ok_or_else(|| XError::runtime("exceeds the maximum string length of 10000000"))?;
+            if length > 10_000_000 {
+                return Err(XError::runtime(
+                    "exceeds the maximum string length of 10000000",
+                ));
+            }
+            Ok(Value::string(text.repeat(count)))
         }),
         "padStart" => method("padStart", |text, args| {
             pad_text("padStart", &text, &args, true)
@@ -5006,9 +5819,7 @@ fn string_member(text: &Rc<str>, name: &str) -> Option<Value> {
         }),
         "lines" => method("lines", |text, args| {
             expect_arity("lines", &args, 0)?;
-            Ok(Value::array(
-                text.lines().map(Value::string).collect(),
-            ))
+            Ok(Value::array(text.lines().map(Value::string).collect()))
         }),
         "indent" => method("indent", |text, args| {
             let n = int_arg("indent", &args, 0)?;
@@ -5053,6 +5864,20 @@ fn string_arg<'a>(method: &str, args: &'a [Value], index: usize) -> Result<&'a s
         None => Err(XError::runtime(format!(
             "String.{method} expects an argument at position {index}"
         ))),
+    }
+}
+
+fn int_or_default(method: &str, args: &[Value], index: usize, default: i64) -> Result<i64, XError> {
+    match args.get(index) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Int(value)) => Ok(*value),
+        Some(other) => Err(XError::typed(
+            format!(
+                "String.{method} index must be an integer, got '{}'",
+                crate::runtime::type_of(other)
+            ),
+            "TypeException",
+        )),
     }
 }
 
@@ -5126,21 +5951,19 @@ fn make_native(
 pub fn describe_unwind(unwind: &Unwind, source: &str) -> Option<Diagnostic> {
     match unwind {
         Unwind::Fail(error) => {
-            let display = if error.exception_name != "RuntimeException" {
-                if error.exception_name == "ArithmeticException"
-                    && error.message.contains("Division by zero")
-                {
-                    "Cannot divide by zero"
-                } else {
-                    error.exception_name.as_str()
-                }
-            } else {
+            let display = if error.exception_name == "RuntimeException" {
                 // Plain RuntimeException: message only, no prefix.
                 return error
                     .location
                     .as_ref()
                     .map(|location| diagnostic_for(&error.message, location, source))
                     .or_else(|| Some(Diagnostic::error(error.message.clone(), Span::at(0, 0))));
+            } else if error.exception_name == "ArithmeticException"
+                && error.message.contains("Division by zero")
+            {
+                "Cannot divide by zero"
+            } else {
+                error.exception_name.as_str()
             };
             let message = format!("{display}: {}", error.message);
             Some(match &error.location {
@@ -5220,6 +6043,7 @@ mod tests {
                 upvalues: vec![],
                 bound_this: None,
                 parent_class: None,
+                trace: Cell::new(false),
             }))
         };
         let functions = vec![make(1), make(1)];

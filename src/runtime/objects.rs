@@ -5,7 +5,7 @@
 //! their fields can never be moved out.
 #![allow(clippy::assigning_clones)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::bytecode::{FunctionProto, Visibility};
@@ -48,6 +48,12 @@ pub struct Native {
     /// Set for bound collection instance methods (`stack.push`): the
     /// interpreter dispatches on the receiver's kind and method name.
     pub collection_method: Option<CollectionMethodBinding>,
+    /// `Thread.start` requires re-entering the VM to call the closure.
+    pub thread_start: bool,
+    /// A bound `ThreadHandle.join` / `.isAlive` method.
+    pub thread_method: Option<(Rc<ThreadHandle>, ThreadMethod)>,
+    /// A bound `Lock.lock` / `.tryLock` / `.unlock` / `.isLocked` method.
+    pub lock_method: Option<(Rc<LockHandle>, LockMethod)>,
 }
 
 impl Native {
@@ -61,6 +67,74 @@ impl Native {
             func: Rc::new(func),
             array_method: None,
             collection_method: None,
+            thread_start: false,
+            thread_method: None,
+            lock_method: None,
+        }
+    }
+}
+
+/// The outcome of a worker run, kept until `join()` reads it.
+#[derive(Clone, Debug)]
+pub enum ThreadOutcome {
+    Value(Value),
+    Failed(XError),
+    Thrown(Value, super::error::Location),
+}
+
+/// `System.concurrent.Thread.start(...)` returns one of these.
+#[derive(Clone, Debug)]
+pub struct ThreadHandle {
+    pub outcome: ThreadOutcome,
+}
+
+/// Which `ThreadHandle` member a bound native implements.
+#[derive(Clone, Copy, Debug)]
+pub enum ThreadMethod {
+    Join,
+    IsAlive,
+}
+
+/// `System.concurrent.Lock()` — a re-entrant lock handle. The VM is
+/// single-threaded, so there is no contention; the holder count still makes
+/// `isLocked` and unbalanced `unlock` behave like the reference.
+#[derive(Clone, Debug)]
+pub struct LockHandle {
+    pub holders: RefCell<usize>,
+}
+
+/// Which `Lock` member a bound native implements.
+#[derive(Clone, Copy, Debug)]
+pub enum LockMethod {
+    Lock,
+    TryLock,
+    Unlock,
+    IsLocked,
+}
+
+/// The observable state of an `async` result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromiseStatus {
+    /// The body has run, but no `await` has consumed the result yet.
+    Pending,
+    /// An `await` has consumed the result.
+    Awaited,
+}
+
+/// An eager async result: the body runs when the function is called, and
+/// `await` flips [`PromiseStatus::Pending`] to [`PromiseStatus::Awaited`].
+#[derive(Clone, Debug)]
+pub struct PromiseState {
+    pub status: PromiseStatus,
+    pub value: Value,
+}
+
+impl PromiseState {
+    /// A pending promise holding an already-computed value.
+    pub fn pending(value: Value) -> Self {
+        Self {
+            status: PromiseStatus::Pending,
+            value,
         }
     }
 }
@@ -72,6 +146,7 @@ impl Native {
 /// `Vm::array_method_call`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArrayMethodKind {
+    Add,
     Map,
     Filter,
     Reduce,
@@ -123,6 +198,8 @@ pub struct Closure {
     /// The class that declared this function, for visibility context and
     /// `typeOf`'s `"method"` classification.
     pub parent_class: Option<Rc<ClassValue>>,
+    /// `@trace`: log a `Calling …` line when this closure is invoked.
+    pub trace: Cell<bool>,
 }
 
 impl Closure {
@@ -138,6 +215,7 @@ impl Closure {
             upvalues: self.upvalues.clone(),
             bound_this: Some(instance),
             parent_class: self.parent_class.clone(),
+            trace: Cell::new(self.trace.get()),
         })
     }
 
@@ -148,6 +226,7 @@ impl Closure {
             upvalues: self.upvalues.clone(),
             bound_this: None,
             parent_class: self.parent_class.clone(),
+            trace: Cell::new(self.trace.get()),
         })
     }
 }
@@ -208,9 +287,11 @@ fn receiver_equal(left: &Value, right: &Value) -> bool {
 /// regardless of insertion order, values compared with X `==`.
 fn fields_equal(left: &ObjectMap, right: &ObjectMap) -> bool {
     left.len() == right.len()
-        && left
-            .iter()
-            .all(|(key, value)| right.get(key).is_some_and(|other| super::ops::loose_equal(value, other)))
+        && left.iter().all(|(key, value)| {
+            right
+                .get(key)
+                .is_some_and(|other| super::ops::loose_equal(value, other))
+        })
 }
 
 /// A same-name function overload group (the reference's list of
@@ -309,6 +390,13 @@ pub struct ClassValue {
     pub static_fields: RefCell<ObjectMap>,
     /// Nested classes (`Outer.Inner`), if the compiler binds them here.
     pub nested: RefCell<ObjectMap>,
+    /// Interface names from `implements`, raw text (generics included).
+    pub implemented_types: Vec<String>,
+    /// `<T, U>` type parameter names; runtime validation treats them as
+    /// wildcards.
+    pub generic_parameters: Vec<String>,
+    /// `@trace`: log a `Constructing …` line when this class is constructed.
+    pub trace: Cell<bool>,
 }
 
 impl ClassValue {

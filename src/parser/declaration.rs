@@ -495,9 +495,8 @@ impl Parser {
     }
 
     /// One class/interface member, spanned from its first token (guarded by
-    /// the nesting budget).  `Ok(None)` marks nested classes and enums,
-    /// which `crate::ast`'s [`ClassMemberKind`] cannot represent — they are fully
-    /// parsed (so the token stream advances) and then discarded.
+    /// the nesting budget).  Nested classes are kept; nested enums are
+    /// parsed and discarded.
     fn class_member(
         &mut self,
         class_name: &str,
@@ -558,12 +557,12 @@ impl Parser {
             if token.kind == TokenKind::Keyword(Keyword::Interface) {
                 self.require_feature("interfaces", &token)?;
             }
-            self.class_declaration(
+            let nested = self.class_declaration(
                 &modifiers,
                 token.kind == TokenKind::Keyword(Keyword::Interface),
                 &decorators,
             )?;
-            return Ok(None);
+            return Ok(Some(ClassMemberKind::NestedClass(Box::new(nested))));
         }
 
         if self.check(TokenKind::Identifier)
@@ -1438,13 +1437,16 @@ mod tests {
     }
 
     #[test]
-    fn nested_final_class_and_enum_are_accepted_but_discarded() {
+    fn nested_final_class_is_kept_and_enum_is_discarded() {
         let declaration = first_decl("class C { final class D { } final enum E { A } }");
         let DeclKind::Class(class) = declaration.kind else {
             panic!("expected a class");
         };
-        // crate::ast cannot store nested types; they parse and vanish.
-        assert_eq!(class.members, [] as [crate::ast::ClassMember; 0]);
+        assert_eq!(class.members.len(), 1);
+        let ClassMemberKind::NestedClass(nested) = &class.members[0].kind else {
+            panic!("expected a nested class");
+        };
+        assert_eq!(nested.name, "D");
     }
 
     #[test]

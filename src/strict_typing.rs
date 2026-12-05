@@ -134,6 +134,7 @@ impl Checker {
             ClassMemberKind::Field(variable) => {
                 self.variable(variable, member.span, file, Some(class_name), false);
             }
+            ClassMemberKind::NestedClass(nested) => self.class(nested, file),
             // Interface `key { … }` map entries are not walked by the
             // reference either.
             ClassMemberKind::MapEntry(_) => {}
@@ -355,7 +356,9 @@ fn member_noun(modifiers: &Modifiers) -> &'static str {
 fn capitalize(text: &str) -> String {
     let mut characters = text.chars();
     match characters.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + &characters.as_str().to_lowercase(),
+        Some(first) => {
+            first.to_uppercase().collect::<String>() + &characters.as_str().to_lowercase()
+        }
         None => String::new(),
     }
 }

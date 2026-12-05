@@ -16,11 +16,7 @@ fn run(source: &str) -> api::RunResult {
 /// Run `source` and assert it succeeds with exactly `expected` stdout lines.
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -96,20 +92,29 @@ fn array_out_of_bounds_still_throws() {
 /// Deleting a missing key still reports the miss.
 #[test]
 fn delete_missing_key_still_throws() {
-    err("let o = {\"a\": 1};\ndelete(o[\"b\"]);", "Cannot delete key b");
+    err(
+        "let o = {\"a\": 1};\ndelete(o[\"b\"]);",
+        "Cannot delete key b",
+    );
 }
 
 /// Dot access on a missing field still reports the miss.
 #[test]
 fn dot_access_missing_field_still_throws() {
-    err("let o = {\"a\": 1};\nprint(o.b);", "Object has no field 'b'");
+    err(
+        "let o = {\"a\": 1};\nprint(o.b);",
+        "Object has no field 'b'",
+    );
 }
 
 /// An ill-typed key (not a string/int) still throws even though string
 /// key misses read as null.
 #[test]
 fn ill_typed_object_key_still_throws() {
-    err("let o = {};\nprint(o[true]);", "object keys must be strings");
+    err(
+        "let o = {};\nprint(o[true]);",
+        "object keys must be strings",
+    );
 }
 
 /// `?[` on an out-of-range array or string index is a genuine miss:
@@ -148,10 +153,7 @@ fn float_key_access_is_rejected() {
 /// The reference names strings as strings in range errors, not arrays.
 #[test]
 fn string_out_of_range_names_string_length() {
-    err(
-        "print(\"abc\"[10]);",
-        "out of range for string of length 3",
-    );
+    err("print(\"abc\"[10]);", "out of range for string of length 3");
 }
 
 /// `values are not indexable` uses the reference's `_value_type_name`

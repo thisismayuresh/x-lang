@@ -74,7 +74,11 @@ fn caret_spans(rendered: &str) -> Vec<(u32, usize, String)> {
             continue;
         };
         let (number, text) = source_line;
-        let start = line.chars().skip(pipe + 1).take_while(|c| c.is_whitespace()).count();
+        let start = line
+            .chars()
+            .skip(pipe + 1)
+            .take_while(|c| c.is_whitespace())
+            .count();
         let covered: String = text.chars().skip(start).take(caret_count).collect();
         spans.push((number, start, covered));
     }
@@ -135,10 +139,7 @@ fn parse_error_marks_the_token_end() {
         ParserOptions::default(),
     )
     .expect_err("expected a parse error");
-    assert_eq!(
-        (error.span.start.line, error.span.start.column),
-        (2, 13)
-    );
+    assert_eq!((error.span.start.line, error.span.start.column), (2, 13));
     assert_eq!(error.span.end.line, 2);
     assert_eq!(error.span.end.column, 13);
 }
@@ -146,8 +147,7 @@ fn parse_error_marks_the_token_end() {
 #[test]
 fn rendered_parse_error_covers_the_token() {
     let source = "function main() {\n    let x = ;\n}\n";
-    let error = parse_str(source, ParserOptions::default())
-        .expect_err("expected a parse error");
+    let error = parse_str(source, ParserOptions::default()).expect_err("expected a parse error");
     let rendered = error.to_diagnostic().render(source);
     let spans = caret_spans(&rendered);
     assert_eq!(spans.len(), 1, "rendered:\n{rendered}");
@@ -165,8 +165,7 @@ fn rendered_single_line_span_widens_to_the_whole_token() {
     // covered character (the reference's `test_carets_cover_the_reported_span`
     // shape, via the parse-error renderer).
     let source = "function main() {\n    let x = values[index + 1;\n}\n";
-    let error = parse_str(source, ParserOptions::default())
-        .expect_err("expected a parse error");
+    let error = parse_str(source, ParserOptions::default()).expect_err("expected a parse error");
     let rendered = error.to_diagnostic().render(source);
     let spans = caret_spans(&rendered);
     assert_eq!(spans.len(), 1, "rendered:\n{rendered}");
@@ -256,10 +255,7 @@ fn cli_binary_error_underlines_the_expression() {
     let (line, _, covered) = &spans[0];
     assert_eq!(*line, 3);
     assert_eq!(covered, "s - 1");
-    assert!(
-        stderr.contains("^^^^^"),
-        "missing caret run in:\n{stderr}"
-    );
+    assert!(stderr.contains("^^^^^"), "missing caret run in:\n{stderr}");
 }
 
 #[test]
@@ -267,8 +263,7 @@ fn cli_undefined_name_underlines_the_identifier() {
     let dir = std::env::temp_dir().join(format!("xrs-caret-name-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("main.x");
-    std::fs::write(&path, "function main() {\n    missingFunction();\n}\n")
-        .expect("write source");
+    std::fs::write(&path, "function main() {\n    missingFunction();\n}\n").expect("write source");
     let output = xrs_run(&path);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(output.status.code(), Some(1));

@@ -10,7 +10,7 @@
 //! rustc-style block and the reference's `x: found N type error(s)`
 //! footer with exit code 1.
 //!
-//! Known, deliberate gaps (documented in PORT_GAPS.md):
+//! Known, deliberate gaps (documented in `PORT_GAPS.md)`:
 //!   * nested `class` members are parsed and discarded by the Rust
 //!     parser, so the reference's diagnostics for a nested class's
 //!     untyped constructor/method never appear here;
@@ -66,7 +66,11 @@ fn shape(error: &api::ErrorItem) -> (&str, Option<u32>, Option<u32>, Option<u32>
 fn function_missing_return_and_parameter_types() {
     let source = "function add(a, b) {\n  return a + b;\n}\n";
     let result = run_named("fn.x", source, &strict());
-    assert!(!result.ok, "must fail before compiling: {:?}", result.errors);
+    assert!(
+        !result.ok,
+        "must fail before compiling: {:?}",
+        result.errors
+    );
     let errors: Vec<_> = result.errors.iter().map(shape).collect();
     assert_eq!(
         errors,
@@ -333,7 +337,11 @@ fn method_and_interface_method_help_texts() {
         vec!["type the parameter, e.g. `int size(int xp)`"]
     );
     // Members that already carry a type never produce a property diagnostic.
-    assert!(!messages.iter().any(|m| m.contains("field") || m.contains("property")));
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.contains("field") || m.contains("property"))
+    );
     assert_eq!(result.errors[2].line, Some(5));
     assert_eq!(result.errors[2].column, Some(3));
     assert_eq!(result.errors[3].line, Some(11));
@@ -395,13 +403,8 @@ fn strict_typing_off_is_a_no_op() {
 #[test]
 fn no_config_means_strict_typing_stays_off() {
     let source = "function add(a, b) {\n  return a + b;\n}\nprint(add(1, 2));\n";
-    let result = api::run_files_with_config(
-        &single("fn.x", source),
-        Some("fn.x"),
-        &[],
-        false,
-        None,
-    );
+    let result =
+        api::run_files_with_config(&single("fn.x", source), Some("fn.x"), &[], false, None);
     assert!(result.ok, "expected a clean run: {:?}", result.errors);
     assert!(result.errors.is_empty());
     assert_eq!(result.output, vec!["3"]);
@@ -445,9 +448,7 @@ fn run_result_json_carries_help_arrays() {
         "{json}"
     );
     assert!(
-        json.contains(
-            "\"helps\":[\"type the parameter, e.g. `int function add(int xp)`\"]"
-        ),
+        json.contains("\"helps\":[\"type the parameter, e.g. `int function add(int xp)`\"]"),
         "{json}"
     );
     assert!(json.contains("\"notes\":[]"), "{json}");
@@ -464,8 +465,7 @@ struct Proj {
 
 impl Proj {
     fn new(label: &str) -> Self {
-        static COUNTER: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "xrs-strict-{label}-{}-{unique}",
@@ -537,9 +537,7 @@ fn cli_x_toml_enables_strict_typing_and_fails_with_the_reference_footer() {
     );
     assert!(err.contains(" --> fn.x:1:1"), "stderr: {err}");
     assert!(
-        err.contains(
-            " = help: add an explicit return type, e.g. `int function add(int a, int b)`"
-        ),
+        err.contains(" = help: add an explicit return type, e.g. `int function add(int a, int b)`"),
         "stderr: {err}"
     );
     assert!(
@@ -555,7 +553,10 @@ fn cli_x_toml_enables_strict_typing_and_fails_with_the_reference_footer() {
 fn cli_strict_typing_off_keeps_the_program_green() {
     let proj = Proj::new("off");
     proj.write("x.toml", "[features]\nstrict_typing = false\n");
-    proj.write("fn.x", "function add(a, b) {\n  return a + b;\n}\nprint(add(1, 2));\n");
+    proj.write(
+        "fn.x",
+        "function add(a, b) {\n  return a + b;\n}\nprint(add(1, 2));\n",
+    );
     let output = proj.run(&["--color", "never", "run", "fn.x"]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n");
@@ -565,7 +566,10 @@ fn cli_strict_typing_off_keeps_the_program_green() {
 #[test]
 fn cli_no_config_file_leaves_strict_typing_at_its_default() {
     let proj = Proj::new("default");
-    proj.write("fn.x", "function add(a, b) {\n  return a + b;\n}\nprint(add(1, 2));\n");
+    proj.write(
+        "fn.x",
+        "function add(a, b) {\n  return a + b;\n}\nprint(add(1, 2));\n",
+    );
     // `--no-config` skips discovery entirely: defaults only.
     let output = proj.run(&["--no-config", "--color", "never", "run", "fn.x"]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));

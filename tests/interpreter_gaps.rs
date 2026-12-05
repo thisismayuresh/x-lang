@@ -1,6 +1,6 @@
 //! Remaining runtime behaviors from `xpy/tests/test_interpreter.py` and
 //! `test_interpreter_robustness.py` that were not covered by earlier
-//! batches (imports, classes, control flow, lang_behavior, …).
+//! batches (imports, classes, control flow, `lang_behavior`, …).
 
 use std::process::Command;
 use std::time::Instant;
@@ -15,11 +15,7 @@ fn run(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -185,7 +181,6 @@ function main(string[] args) {
 // (documented static-typechecker gap in PORT_GAPS.md).
 
 #[test]
-#[ignore = "rust bug: no runtime typed-array element validation"]
 fn typed_arrays_reject_wrong_elements_and_invalid_mutations() {
     err(
         "
@@ -198,7 +193,6 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: no runtime typed-array element validation"]
 fn typed_array_parameters_validate_each_element() {
     err(
         "
@@ -212,7 +206,6 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: no runtime typed-array element validation"]
 fn typed_array_mutation_rejects_wrong_elements() {
     err(
         "
@@ -226,7 +219,6 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: no runtime typed-array element validation"]
 fn static_field_element_mismatch_names_the_static_field() {
     err(
         "
@@ -296,7 +288,6 @@ function main() {
 // `Container.Item` is not a member (see tests/classes.rs).
 
 #[test]
-#[ignore = "rust bug: nested classes parsed but discarded"]
 fn namespace_and_nested_class_construction() {
     ok(
         "
@@ -459,18 +450,22 @@ fn bulk_exported_function_is_importable_from_another_module() {
 
 // ── robustness: import loader ─────────────────────────────────────────
 
-/// The library API silently skips unresolvable imports (known
-/// divergence — the CLI reports them; see security_robustness.rs).
+/// The library API reports unresolvable imports exactly like the CLI.
 #[test]
-fn library_api_skips_unresolvable_imports() {
-    let result = run(
-        "
+fn library_api_rejects_unresolvable_imports() {
+    let result = run("
 import helper
 function main() { print(1); }
-",
+");
+    assert!(!result.ok, "expected an error, got {:?}", result.output);
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|error| error.message.contains("cannot resolve import")),
+        "errors: {:?}",
+        result.errors
     );
-    assert!(result.ok, "errors: {:?}", result.errors);
-    assert_eq!(result.output, ["1"]);
 }
 
 #[test]
@@ -538,10 +533,7 @@ fn shared_module_top_level_statements_run_once_across_imports() {
                 "two.x",
                 "import shared\nexport function two() { return shared(); }\nprint(\"two top\");",
             ),
-            (
-                "main.x",
-                "import one\nimport two\nprint(\"main top\");",
-            ),
+            ("main.x", "import one\nimport two\nprint(\"main top\");"),
         ],
         "main.x",
         &["shared top", "one top", "two top", "main top"],
@@ -579,10 +571,7 @@ function main() {
 fn xrs_run_source(source: &str) -> (Option<i32>, String) {
     static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "xrs-gap-cli-{}-{unique}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("xrs-gap-cli-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("main.x");
     std::fs::write(&path, source).expect("write source");
@@ -600,9 +589,7 @@ fn xrs_run_source(source: &str) -> (Option<i32>, String) {
 
 #[test]
 fn cli_missing_import_reports_does_not_exist() {
-    let (code, stderr) = xrs_run_source(
-        "import helper\nfunction main() { print(1); }\n",
-    );
+    let (code, stderr) = xrs_run_source("import helper\nfunction main() { print(1); }\n");
     assert_eq!(code, Some(1), "stderr: {stderr}");
     assert!(
         stderr.contains("cannot resolve import") || stderr.contains("does not exist"),
@@ -615,10 +602,7 @@ fn cli_circular_import_reports_a_cycle() {
     // helper.x is written next to main.x so the CLI loader sees both.
     static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "xrs-gap-circ-{}-{unique}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("xrs-gap-circ-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     std::fs::write(dir.join("main.x"), "import helper\n").expect("main");
     std::fs::write(
@@ -636,7 +620,9 @@ fn cli_circular_import_reports_a_cycle() {
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     assert_eq!(code, Some(1), "stderr: {stderr}");
     assert!(
-        stderr.contains("Circular") || stderr.contains("cycle") || stderr.contains("cannot resolve"),
+        stderr.contains("Circular")
+            || stderr.contains("cycle")
+            || stderr.contains("cannot resolve"),
         "stderr: {stderr}"
     );
 }

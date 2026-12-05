@@ -57,12 +57,43 @@ function resolveServerBinary(context: vscode.ExtensionContext): string {
     return exe; // PATH lookup — spawn fails with a clear error if missing
 }
 
-function readSettings(): { enableTypeChecking: boolean; strictTyping: boolean } {
+type Settings = { enableTypeChecking: boolean | null; strictTyping: boolean | null };
+
+/**
+ * Only explicitly configured values are sent. `null` clears an override in the
+ * server so it falls back to the project's `x.toml` (whose type-check flags
+ * are the same ones `x check` uses).
+ */
+function readSettings(): Settings {
     const config = vscode.workspace.getConfiguration('xlang');
     return {
-        enableTypeChecking: config.get<boolean>('enableTypeChecking', true),
-        strictTyping: config.get<boolean>('strictTyping', false)
+        enableTypeChecking: explicitBoolean(config, 'enableTypeChecking'),
+        strictTyping: explicitBoolean(config, 'strictTyping')
     };
+}
+
+function explicitBoolean(
+    config: vscode.WorkspaceConfiguration,
+    key: string
+): boolean | null {
+    const inspected = config.inspect<boolean>(key);
+    if (!inspected) {
+        return null;
+    }
+    const candidates = [
+        inspected.workspaceFolderLanguageValue,
+        inspected.workspaceLanguageValue,
+        inspected.globalLanguageValue,
+        inspected.workspaceFolderValue,
+        inspected.workspaceValue,
+        inspected.globalValue
+    ];
+    for (const value of candidates) {
+        if (typeof value === 'boolean') {
+            return value;
+        }
+    }
+    return null;
 }
 
 function startClient(context: vscode.ExtensionContext): void {

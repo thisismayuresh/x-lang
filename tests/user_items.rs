@@ -10,12 +10,15 @@
 //! is accepted by the Python *parser* (verified via Lexer+Parser directly:
 //! `PARSE OK`) but rejected by the pre-run typecheck gate with
 //! `Unknown type 'Asdfghjhg'` — so "works in the reference" is false.
-//! An earlier probe claiming the Rust port also failed
-//! (`Name 'Asdfghjhg' is not defined`) is stale: the current port accepts
-//! the form (no typechecker, PORT_GAPS.md) and runs it. The parsers are
-//! line-for-line mirrors (`xlang/parser.py:_variable_declaration` vs
-//! `src/parser/declaration.rs:variable_declaration`), so every divergence
-//! below is the missing typecheck gate, not a grammar difference.
+//! The Rust port now rejects the same forms too: `run_files` (no config)
+//! runs the runtime annotation check in `src/vm.rs`, and `x run` with the
+//! default config runs `src/type_checker.rs`. Rejection matches the
+//! reference; only the wording differs for unknown-type spellings
+//! (`Unknown type` in Python vs `Cannot assign`/`Expected` in the port).
+//! The parsers are line-for-line mirrors
+//! (`xlang/parser.py:_variable_declaration` vs
+//! `src/parser/declaration.rs:variable_declaration`), so any remaining
+//! divergence is checker wording, not a grammar difference.
 //!
 //! U5: `Math.Infinity`/`Math.NaN` are **port-only extensions** (precedent:
 //! the `JSON.stringify` alias). The reference's Math holds functions plus
@@ -34,11 +37,7 @@ fn run(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -66,60 +65,63 @@ fn err(source: &str, needle: &str) {
 //
 // form                                        | P                          | R
 // --------------------------------------------+----------------------------+--------------------------
-// let Asdfghjhg [] array = [1,2,3];           | typecheck: Unknown type    | runs -> [1, 2, 3]
-// let Asdfghjhg[] array = [1,2,3];            | typecheck: Unknown type    | runs -> [1, 2, 3]
-// let Asdfghjhg [] array;  (no init)          | 2 type errors              | runs -> null
+// let Asdfghjhg [] array = [1,2,3];           | typecheck: Unknown type    | runtime: Cannot assign → rejects
+// let Asdfghjhg[] array = [1,2,3];            | typecheck: Unknown type    | runtime: Cannot assign → rejects
+// let Asdfghjhg [] array;  (no init)          | 2 type errors              | runtime: Expected '…[]', got null → rejects
 // let x: int[] a = [1];                       | parse err (same msg+col)   | same parse err
 // let x: Array int = [1];                     | parse err (same msg+col)   | same parse err
 // let x: int array = [1];                     | parse err (same msg+col)   | same parse err
 // let x: int[] = [1];                         | runs -> [1, 2, 3]          | same
 // let int[] a = [1];                          | runs                       | same
 // let int [] a = [1];  (space before [])      | runs                       | same
-// let x [] int = [1]; print(x)                | typecheck: Unknown type 'x'| runtime: Name 'x' not defined
-// let x [] array = [1]; print(x)              | typecheck: Unknown type 'x'| runtime: Name 'x' not defined
-// let Array<int> a = [1];                     | typecheck: Unknown type    | runs
-// let Array a = [1];                          | typecheck: Unknown type    | runs
-// let List<int> a = [1,2,3];                  | Cannot assign 'integer[]'  | runs
-// let List a = [1];                           | Cannot assign 'integer[]'  | runs
+// let x [] int = [1]; print(x)                | typecheck: Unknown type 'x'| runtime: Cannot assign 'x[]' → rejects
+// let x [] array = [1]; print(x)              | typecheck: Unknown type 'x'| runtime: Cannot assign 'x[]' → rejects
+// let Array<int> a = [1];                     | typecheck: Unknown type    | runtime: Expected 'Array<int>' → rejects
+// let Array a = [1];                          | typecheck: Unknown type    | runtime: Cannot assign → rejects
+// let List<int> a = [1,2,3];                  | Cannot assign 'integer[]'  | runtime: Expected 'List<int>' → rejects
+// let List a = [1];                           | Cannot assign 'integer[]'  | runtime: Cannot assign → rejects
 //
 // Note on `Array`: the reference has NO `Array` type name at all
 // (`BUILTIN_TYPE_NAMES` in `xlang/typecheck/types.py` lacks it); `List` is
 // a real annotation (alias of `LinkedList`, normalized at
 // `types.py:528`) but an array literal is NOT assignable to it. The port
-// accepts every spelling because annotations are parsed and ignored
-// (typecheck not ported — PORT_GAPS.md).
+// rejects every spelling too, but at runtime (`src/vm.rs`
+// `check_runtime_type`) with different wording since the full
+// unknown-type check is not ported (`PORT_GAPS.md`).
 
 #[test]
-fn u4_user_exact_unknown_type_annotation_runs_in_port() {
+fn u4_user_exact_unknown_type_annotation_rejects_like_reference() {
     // P: PARSE OK, then `Unknown type 'Asdfghjhg'` (pre-run gate).
-    ok(
+    // R: runtime annotation check rejects the array assignment.
+    err(
         "let Asdfghjhg [] array = [1, 2, 3];
 print(array);
 ",
-        &["[1, 2, 3]"],
+        "Asdfghjhg[]",
     );
 }
 
 #[test]
-fn u4_unknown_type_annotation_without_space_runs_in_port() {
+fn u4_unknown_type_annotation_without_space_rejects_like_reference() {
     // P: `Unknown type 'Asdfghjhg'`.
-    ok(
+    err(
         "let Asdfghjhg[] array = [1, 2, 3];
 print(array);
 ",
-        &["[1, 2, 3]"],
+        "Asdfghjhg[]",
     );
 }
 
 #[test]
-fn u4_uninitialized_unknown_type_annotation_prints_null_in_port() {
+fn u4_uninitialized_unknown_type_annotation_rejects_like_reference() {
     // P: two type errors (`Unknown type 'Asdfghjhg'` +
     // `Variable 'array' is used before it is definitely assigned`).
-    ok(
+    // R: the runtime check rejects the null initializer.
+    err(
         "let Asdfghjhg [] array;
 print(array);
 ",
-        &["null"],
+        "Asdfghjhg[]",
     );
 }
 
@@ -186,71 +188,71 @@ print(a);
 }
 
 #[test]
-fn u4_name_brackets_type_rejects_via_name_lookup_in_port() {
-    // Parses as type `x[]` binding the name `int` (both languages);
-    // P rejects in typecheck (`Unknown type 'x'`), R fails later at the
-    // `print(x)` name lookup — both reject, different stage.
+fn u4_name_brackets_type_rejects_like_reference() {
+    // Parses as type `x[]` binding the name `int` (both languages).
+    // P rejects in typecheck (`Unknown type 'x'`); R rejects in the
+    // runtime annotation check.
     err(
         "let x [] int = [1];
 print(x);
 ",
-        "Name 'x' is not defined",
+        "x[]",
     );
 }
 
 #[test]
-fn u4_name_brackets_array_rejects_via_name_lookup_in_port() {
+fn u4_name_brackets_array_rejects_like_reference() {
     // P: `Unknown type 'x'`.
     err(
         "let x [] array = [1];
 print(x);
 ",
-        "Name 'x' is not defined",
+        "x[]",
     );
 }
 
 #[test]
-fn u4_array_generic_annotation_runs_in_port() {
+fn u4_array_generic_annotation_rejects_like_reference() {
     // P: `Unknown type 'Array'` — the reference has no `Array` type name.
-    ok(
+    err(
         "let Array<int> a = [1];
 print(a);
 ",
-        &["[1]"],
+        "Array<int>",
     );
 }
 
 #[test]
-fn u4_array_annotation_runs_in_port() {
+fn u4_array_annotation_rejects_like_reference() {
     // P: `Unknown type 'Array'`.
-    ok(
+    err(
         "let Array a = [1];
 print(a);
 ",
-        &["[1]"],
+        "Array",
     );
 }
 
 #[test]
-fn u4_list_generic_annotation_accepts_array_literal_in_port() {
+fn u4_list_generic_annotation_rejects_array_literal_like_reference() {
     // P: `Cannot assign 'integer[]' to 'a' of type 'List<int>'` — `List`
     // is a LinkedList annotation, not an array spelling.
-    ok(
+    err(
         "let List<int> a = [1, 2, 3];
 print(a);
 ",
-        &["[1, 2, 3]"],
+        "List<int>",
     );
 }
 
 #[test]
-fn u4_list_annotation_accepts_array_literal_in_port() {
+fn u4_list_annotation_rejects_array_literal_like_reference() {
     // P: `Cannot assign 'integer[]' to 'a' of type 'List'`.
-    ok(
+    err(
         "let List a = [1];
 print(a);
 ",
-        &["[1]"],
+        "List",
     );
 }
 
@@ -322,4 +324,16 @@ print(Math.pi, Math.e, Math.tau);
 fn u5_bare_infinity_stays_undefined_in_both_languages() {
     // P and R both: `Name 'Infinity' is not defined`.
     err("print(Infinity);", "Name 'Infinity' is not defined");
+}
+
+#[test]
+fn u5_range_rejects_infinite_bound() {
+    // Finite-only by design: an infinite stop would make the lazy range
+    // unbounded, so the reference's integer check stays in force.
+    err(
+        "import System.utils.Math
+print(range(1, Math.Infinity));
+",
+        "range arguments must be integers",
+    );
 }
