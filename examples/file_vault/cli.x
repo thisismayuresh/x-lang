@@ -318,6 +318,7 @@ export class VaultCli implements CommandHandler {
         this.validateChunkSize(options.chunk);
         this.validateIterations(options.iterations);
         this.validateWorkers(options.workers);
+        this.validateShredPasses(options.shredPasses);
 
         let PasswordProvider provider = new CliPasswordProvider(
             options.password,
@@ -438,7 +439,90 @@ export class VaultCli implements CommandHandler {
             print("  manifest: " + manifestPath);
             print("Keep the password safe: without it the vault cannot be opened.");
         }
+
+        if (options.shred) {
+            try {
+                this.shredOriginal(
+                    input,
+                    kind,
+                    root,
+                    entries,
+                    directories,
+                    options.shredPasses,
+                    options.quiet
+                );
+            }
+            catch (Exception error) {
+                print("");
+                print("x-vault: warning: the vault was written, but shredding "
+                    + "the original failed: " + error.message);
+                return 1;
+            }
+        }
         return 0;
+    }
+
+    // Overwrite every byte of the original input with random data, then
+    // unlink it. This is best-effort secure deletion: filesystems with
+    // copy-on-write, journaling, snapshots, or SSD wear-levelling may still
+    // retain old blocks, so treat the vault as the authoritative copy.
+    private void shredOriginal(
+        string input,
+        string kind,
+        string root,
+        VaultEntry[] entries,
+        string[] directories,
+        integer passes,
+        boolean quiet
+    ) {
+        if (kind === VaultSpec.KIND_FILE) {
+            this.shredFile(input, passes);
+        } else {
+            for (let VaultEntry entry of entries) {
+                this.shredFile(VaultPaths.join(root, entry.path), passes);
+            }
+            let integer index = directories.length - 1;
+            while (index >= 0) {
+                FileSystem.deleteDirectory(
+                    VaultPaths.join(root, directories[index])
+                );
+                index = index - 1;
+            }
+            if (root !== "." && root !== "/") {
+                FileSystem.deleteDirectory(root);
+            }
+        }
+
+        if (!quiet) {
+            print("");
+            print("Shredded and removed the original " + kind + ": " + input);
+            print("  passes: " + passes.toString()
+                + " x " + VaultDisplay.humanBytes(VaultSpec.SHRED_CHUNK_SIZE)
+                + " random-byte chunks");
+        }
+    }
+
+    private void shredFile(string path, integer passes) {
+        if (!FileSystem.exists(path)) {
+            return;
+        }
+        let integer size = FileSystem.size(path);
+        for (let integer pass = 0; pass < passes; pass = pass + 1) {
+            let integer offset = 0;
+            while (offset < size) {
+                let integer length = VaultSpec.SHRED_CHUNK_SIZE;
+                if (offset + length > size) {
+                    length = size - offset;
+                }
+                FileSystem.overwriteBytes(
+                    path,
+                    offset,
+                    VaultCrypto.randomBytes(length)
+                );
+                offset = offset + length;
+            }
+        }
+        FileSystem.deleteFile(path);
     }
 
     private integer merge(string[] args) {
@@ -811,6 +895,30 @@ export class VaultCli implements CommandHandler {
                 continue;
             }
 
+            if (arg === "--shred") {
+                options.shred = true;
+                index = index + 1;
+                continue;
+            }
+            if (arg === "--shred-passes") {
+                options.shredPasses = this.integerOptionValue(
+                    args,
+                    index,
+                    arg,
+                    "shred-passes"
+                );
+                index = index + 2;
+                continue;
+            }
+            if (arg.startsWith("--shred-passes=")) {
+                options.shredPasses = this.parseIntOption(
+                    this.inlineValue(arg, "--shred-passes"),
+                    "--shred-passes"
+                );
+                index = index + 1;
+                continue;
+            }
+
             if (arg.startsWith("-")) {
                 throw new IllegalArgumentException("Unknown option for split: " + arg);
             }
@@ -990,6 +1098,15 @@ export class VaultCli implements CommandHandler {
         }
     }
 
+    private void validateShredPasses(integer passes) {
+        if (passes < 1 || passes > VaultSpec.MAX_SHRED_PASSES) {
+            throw new IllegalArgumentException(
+                "shred passes must be between 1 and "
+                + VaultSpec.MAX_SHRED_PASSES.toString()
+            );
+        }
+    }
+
     private void refuseExistingFiles(
         string vaultBase,
         string manifestPath,
@@ -1051,11 +1168,17 @@ export class VaultCli implements CommandHandler {
             + VaultSpec.DEFAULT_ITERATIONS.toString() + ")");
         print("  -w, --workers <n>         Concurrent piece workers (default "
             + VaultSpec.DEFAULT_WORKERS.toString() + ")");
+        print("      --shred               After the vault is written, overwrite and delete the original");
+        print("      --shred-passes <n>    Random-byte overwrite passes for --shred (default "
+            + VaultSpec.DEFAULT_SHRED_PASSES.toString() + ", max "
+            + VaultSpec.MAX_SHRED_PASSES.toString() + ")");
         print("      --overwrite           Replace existing piece/manifest files");
         print("  -q, --quiet               Do not print progress");
         print("  -h, --help                Show this help");
         print("");
         print("The manifest is written next to the pieces as <name>.xvault.json.");
+        print("Shredding is best-effort: copy-on-write, journaling, snapshots, and");
+        print("SSD wear-levelling can keep old blocks; the vault is the safe copy.");
     }
 
     private void printMergeHelp() {

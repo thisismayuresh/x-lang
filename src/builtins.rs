@@ -699,6 +699,10 @@ fn file_system_namespace() -> Value {
             native("FileSystem.writeBytes", fs_write_bytes),
         ),
         (
+            "overwriteBytes",
+            native("FileSystem.overwriteBytes", fs_overwrite_bytes),
+        ),
+        (
             "appendBytes",
             native("FileSystem.appendBytes", fs_append_bytes),
         ),
@@ -725,7 +729,7 @@ fn file_system_namespace() -> Value {
     let async_pairs: [(
         &str,
         fn(&mut dyn NativeHost, Vec<Value>) -> Result<Value, XError>,
-    ); 14] = [
+    ); 15] = [
         ("existsAsync", fs_exists),
         ("isFileAsync", fs_is_file),
         ("isDirectoryAsync", fs_is_directory),
@@ -735,6 +739,7 @@ fn file_system_namespace() -> Value {
         ("sizeAsync", fs_size),
         ("readBytesAsync", fs_read_bytes),
         ("writeBytesAsync", fs_write_bytes),
+        ("overwriteBytesAsync", fs_overwrite_bytes),
         ("appendBytesAsync", fs_append_bytes),
         ("createDirectoryAsync", fs_create_directory),
         ("listDirectoryAsync", fs_list_directory),
@@ -1004,6 +1009,33 @@ fn fs_write_bytes(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value,
     std::fs::write(&path, bytes)
         .map(|()| Value::Null)
         .map_err(|error| fs_error("write bytes to", &path, error))
+}
+
+/// Overwrite bytes at `offset` without truncating the file first, so a
+/// caller can stream over an existing file in place (the file-vault
+/// `shred` path relies on this). Writes past EOF extend the file.
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_overwrite_bytes(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
+    if args.len() != 3 {
+        return Err(XError::typed(
+            "FileSystem.overwriteBytes expects a path, offset, and byte array or string",
+            "TypeException",
+        ));
+    }
+    let path = fs_path("overwriteBytes", &args[..1])?;
+    let offset = non_negative_int("FileSystem.overwriteBytes offset", &args[1])?;
+    let bytes = value_as_bytes("FileSystem.overwriteBytes", &args[2])?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|error| fs_error("open for overwrite", &path, error))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| fs_error("seek in", &path, error))?;
+    file.write_all(&bytes)
+        .map_err(|error| fs_error("overwrite bytes in", &path, error))?;
+    file.flush()
+        .map(|()| Value::Null)
+        .map_err(|error| fs_error("flush", &path, error))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

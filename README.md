@@ -1128,7 +1128,7 @@ System/
 │   ├── FileSystem                 # file operations, plus every *Async twin
 │   │   ├── exists, isFile, isDirectory
 │   │   ├── readText, writeText, appendText
-│   │   ├── size, readBytes, writeBytes, appendBytes
+│   │   ├── size, readBytes, writeBytes, overwriteBytes, appendBytes
 │   │   ├── createDirectory, listDirectory
 │   │   ├── deleteFile, deleteDirectory
 │   │   └── existsAsync, readTextAsync, writeTextAsync, ...
@@ -1348,6 +1348,7 @@ Text operations use UTF-8. **CLI only:** the browser playground compiles
 | `size` | `integer size(string path)` | Returns the file size in bytes. |
 | `readBytes` | `integer[] readBytes(string path, integer offset, integer length)` | Reads up to `length` raw bytes starting at `offset`; each element is `0..255`. One call is capped at 64 MiB so large files are streamed in chunks. |
 | `writeBytes` | `void writeBytes(string path, integer[] bytes)` | Creates or replaces a file with raw bytes (or the UTF-8 bytes of a string). Its parent directory must already exist. |
+| `overwriteBytes` | `void overwriteBytes(string path, integer offset, integer[] bytes)` | Writes raw bytes at `offset` in place without truncating, so an existing file can be streamed over chunk by chunk. Writing past EOF extends the file. |
 | `appendBytes` | `void appendBytes(string path, integer[] bytes)` | Appends raw bytes, creating the file if needed. |
 | `createDirectory` | `void createDirectory(string path)` | Creates a directory and missing parent directories; succeeds if it already exists. |
 | `listDirectory` | `string[] listDirectory(string path)` | Returns immediate entry names in sorted order. |
@@ -3070,6 +3071,7 @@ reads and lists it, then removes the file and its now-empty directory. The
 
 ```sh
 x run examples/file_vault/file_vault.x split archive.tar --pieces 8
+x run examples/file_vault/file_vault.x split archive.tar --pieces 8 --shred
 x run examples/file_vault/file_vault.x info archive.tar.xvault.json
 x run examples/file_vault/file_vault.x merge archive.tar.xvault.json
 ```
@@ -3081,9 +3083,12 @@ them back with the same password. It streams through bounded
 memory, and it encrypts pieces with `System.concurrent.Thread` workers (bounded
 by `--workers`). The manifest records the PBKDF2-HMAC-SHA-256 salt/iterations,
 the AES-256-CTR nonce, the original name/kind/size, folder entries and empty
-directories, per-piece lengths and HMAC tags, and a manifest MAC. A wrong
-password, a missing piece, or a modified byte fails the merge and removes the
-partial plaintext. See
+directories, per-piece lengths and HMAC tags, and a manifest MAC. Pass
+`--shred` to overwrite the original file or folder with random bytes (default
+three passes, tune with `--shred-passes`) and unlink it only after the vault is
+written; this is best-effort, since copy-on-write, journaling, snapshots, and
+SSD wear-levelling can retain old blocks. A wrong password, a missing piece, or
+a modified byte fails the merge and removes the partial plaintext. See
 [`examples/file_vault/README.md`](./examples/file_vault/README.md) for the
 format, the worker model, and security notes.
 
@@ -3235,8 +3240,8 @@ cp target/wasm32-unknown-unknown/release/x_lang.wasm docs-site/xrs.wasm
 
 The worker fetches `xrs.wasm` with `cache: "no-store"`, so the next page
 reload always fetches the new interpreter. Skipping the rebuild means the
-browser silently runs the old code; CI's **playground WASM freshness** job
-`cmp`s a fresh build against the committed file and fails when they differ
+browser silently runs the old code; CI's **Playground WebAssembly matches current source**
+job `cmp`s a fresh build against the committed file and fails when they differ
 (release builds are byte-reproducible for the toolchain pinned in
 `rust-toolchain.toml`).
 See `docs-site/README.md` for the full pipeline.
@@ -3262,8 +3267,8 @@ golden-parses every program under `examples/`. One command runs everything:
 cargo test --release
 ```
 
-The release suite currently contains **3,473 tests** (3,414 passing,
-59 ignored), including generated expression matrices for numbers, strings,
+The release suite currently contains **3,492 tests** (3,488 passing,
+4 ignored), including generated expression matrices for numbers, strings,
 arrays, nullish/object behaviour, and Math/type operations.
 
 ### Continuous integration
@@ -3272,7 +3277,7 @@ arrays, nullish/object behaviour, and Math/type operations.
 `development` and `main` with three jobs:
 
 - **cargo test**: the full suite above.
-- **playground WASM freshness**: rebuilds the wasm library with
+- **Playground WebAssembly matches current source**: rebuilds the wasm library with
   `cargo build --release --target wasm32-unknown-unknown --lib` and `cmp`s
   it against the committed `docs-site/xrs.wasm`, then verifies the
   committed binary exposes the worker's C-ABI exports
