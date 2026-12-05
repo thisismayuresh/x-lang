@@ -30,11 +30,7 @@ fn run_files_source(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run_files_source(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -140,9 +136,7 @@ fn key_entry_cannot_mix_with_other_members() {
 
 #[test]
 fn only_one_key_entry_allowed() {
-    let errors = multi(
-        "interface M { integer key { string name, } integer key { integer age, } }",
-    );
+    let errors = multi("interface M { integer key { string name, } integer key { integer age, } }");
     assert!(
         errors
             .iter()

@@ -327,10 +327,10 @@ Implemented and currently demonstrated features:
   types. Python-backed collection methods are checked too:
   `List<integer>.add("x")` reports `expected 'integer'`, and map
   `set`/`get` check key and value against `HashMap<K, V>` arguments. Generic
-  `object<K, V>` annotations validate dictionary key/value types at runtime
-  and in `x check`, where an object literal is checked key by key and an
-  unknown key names the key, lists the allowed keys, and points at the
-  entry.
+  `object<K, V>` annotations validate dictionary key/value types in the
+  static checker and at runtime; object literals are checked key by key,
+  interface literals must provide every required member, and an unknown
+  key names the key, lists the allowed keys, and points at the entry.
 - [x] `Function`/`function` callback annotations validate function values.
   `interface` declarations support comma- or semicolon-separated fields and
   method signatures, including nested interface types and typed arrays.
@@ -404,12 +404,13 @@ Implemented and currently demonstrated features:
 The interpreter executes code dynamically. `x run` applies the ported
 pre-execution checks first: the conservative static type pass in
 `src/type_checker.rs` rejects definite annotation/initializer, return,
-assignment, and call-argument mismatches, while `strict_typing` requires
-explicit annotations. The reference's full checker (generics, interface
-conformance, definite assignment, overloads) is not ported yet, so
-`x check` remains a lex/parse check and `x run` can still accept type
-errors the reference would reject. Runtime failures still stop execution
-at the point of failure.
+assignment, and call-argument mismatches, and checks object literals
+against `object<K, V>` and interface shapes (including `Object<T>` as
+`object<string, T>`), while `strict_typing` requires explicit annotations.
+The reference's full checker (generic classes, definite assignment,
+overloads) is not ported yet, so `x check` remains a lex/parse check and
+`x run` can still accept type errors the reference would reject. Runtime
+failures still stop execution at the point of failure.
 
 ### Diagnostics
 
@@ -2775,7 +2776,9 @@ v y
 ```
 
 `range(start, end, step)` is an end-exclusive range you can iterate — it
-prints as `range(0, 5)` because it is a lazy sequence, not an array:
+prints as `range(0, 5)` because it is a lazy sequence, not an array. It is
+finite-only: bounds and step must be integers, so `range(1, Math.Infinity)`
+is rejected instead of creating an unbounded sequence:
 
 ```x range.x
 function main() {
@@ -3007,12 +3010,16 @@ unavailable the same program reports the `HttpException` and still runs its
 x run examples/oop_demo.x
 x run examples/rest_spread_demo.x
 x run examples/async_demo.x
+x run examples/async_eager_demo.x
 x run examples/thread_demo.x
+x run examples/lock_demo.x
 ```
 
 These examples demonstrate `new`, overloaded constructor dispatch, explicit
-`super` calls, rest/spread parameters and values, concurrent `Async.all`, and
-OS thread creation and joining.
+`super` calls, rest/spread parameters and values, eager `Async.all`,
+serialized `Thread.start` worker handles, and the re-entrant
+`System.concurrent.Lock` guard. The VM is single-threaded, so workers and
+async bodies run eagerly rather than in parallel.
 
 The multi-file [payment project](./examples/payment_project/) exercises the
 whole object model in one runnable program: an `interface` (`Gateway`), an
@@ -3114,8 +3121,9 @@ python3 -m http.server 8080
 
 Then open the docs at `http://127.0.0.1:8080/docs-site/` and the playground at
 `http://127.0.0.1:8080/docs-site/playground.html`. The docs shell is plain
-HTML/CSS/JS (no build step); the playground uses a **vendored** Monaco editor
-and the committed wasm binary. Release notes live at
+HTML/CSS/JS (no build step); the playground uses a **vendored** Monaco editor,
+a **vendored Xterm.js terminal** for the output pane, and the committed wasm
+binary. Release notes live at
 `http://127.0.0.1:8080/docs-site/?page=about/changelog.md` (source:
 `docs-site/about/changelog.md`). The wasm binary does need a rebuild after
 changing anything under `src/`:
@@ -3153,6 +3161,10 @@ golden-parses every program under `examples/`. One command runs everything:
 ```sh
 cargo test --release
 ```
+
+The release suite currently contains **3,468 tests** (3,409 passing,
+59 ignored), including generated expression matrices for numbers, strings,
+arrays, nullish/object behaviour, and Math/type operations.
 
 ### Continuous integration
 

@@ -133,7 +133,7 @@ pub unsafe extern "C" fn xrs_add_file(
 /// * failure — `{"ok":false,"message":"…","line":1,"column":6}`
 ///   (`line`/`column` are `null` when the failure has no location)
 ///
-/// The pointer stays valid until the next store (execute/format/set_config)
+/// The pointer stays valid until the next store (`execute/format/set_config`)
 /// and its length comes from [`xrs_result_len`].
 ///
 /// # Safety
@@ -250,7 +250,10 @@ fn config_error_result(error: &ConfigError) -> RunResult {
         errors: vec![ErrorItem {
             kind: "parse",
             message: error.message.clone(),
-            line: error.line.and_then(|line| u32::try_from(line).ok()).filter(|line| *line > 0),
+            line: error
+                .line
+                .and_then(|line| u32::try_from(line).ok())
+                .filter(|line| *line > 0),
             column: error
                 .column
                 .and_then(|column| u32::try_from(column).ok())

@@ -97,10 +97,7 @@ fn too_many_files_are_rejected() {
         .collect();
     let result = run_files(&files, None);
     assert!(!result.ok);
-    assert_eq!(
-        result.errors[0].message,
-        "At most 5 files are allowed"
-    );
+    assert_eq!(result.errors[0].message, "At most 5 files are allowed");
 }
 
 #[test]

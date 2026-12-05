@@ -27,6 +27,8 @@ enum Type {
     String,
     Boolean,
     Object,
+    Record(Vec<RecordField>),
+    Map(Box<Type>, Box<Type>),
     Array(Box<Type>),
     Named(String),
     Union(Vec<Type>),
@@ -45,6 +47,15 @@ impl Type {
             Self::String => "string".to_string(),
             Self::Boolean => "boolean".to_string(),
             Self::Object => "object".to_string(),
+            Self::Record(fields) => {
+                let text = fields
+                    .iter()
+                    .map(|field| format!("{}: {}", field.name, field.value.display()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{{ {text} }}")
+            }
+            Self::Map(key, value) => format!("Object<{}, {}>", key.display(), value.display()),
             Self::Array(inner) => format!("{}[]", inner.display()),
             Self::Named(name) => name.clone(),
             Self::Union(parts) => {
@@ -62,6 +73,13 @@ impl Type {
     fn is_numeric(&self) -> bool {
         matches!(self, Self::Integer | Self::Float)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordField {
+    name: String,
+    key: Type,
+    value: Type,
 }
 
 #[derive(Clone, Debug)]
@@ -104,7 +122,10 @@ struct Checker {
     known: HashSet<String>,
     parents: HashMap<String, String>,
     implements: HashMap<String, Vec<String>>,
+    interfaces: HashSet<String>,
+    enums: HashSet<String>,
     fields: HashMap<String, HashMap<String, Type>>,
+    map_interfaces: HashMap<String, (Type, Type)>,
     methods: HashMap<(String, String), FunctionSig>,
     functions: HashMap<String, FunctionSig>,
     scopes: Vec<HashMap<String, Type>>,
@@ -123,7 +144,10 @@ impl Checker {
             known: HashSet::new(),
             parents: HashMap::new(),
             implements: HashMap::new(),
+            interfaces: HashSet::new(),
+            enums: HashSet::new(),
             fields: HashMap::new(),
+            map_interfaces: HashMap::new(),
             methods: HashMap::new(),
             functions: HashMap::new(),
             scopes: vec![HashMap::new()],
@@ -153,6 +177,7 @@ impl Checker {
                 DeclKind::Class(class) => self.collect_class(class),
                 DeclKind::Enum(item) => {
                     self.known.insert(item.name.clone());
+                    self.enums.insert(item.name.clone());
                 }
                 DeclKind::Function(function) => {
                     self.functions
@@ -175,6 +200,9 @@ impl Checker {
 
     fn collect_class(&mut self, class: &ClassDecl) {
         self.known.insert(class.name.clone());
+        if class.is_interface {
+            self.interfaces.insert(class.name.clone());
+        }
         if let Some(parent) = &class.parent_name {
             self.parents.insert(class.name.clone(), parent.clone());
             self.known.insert(parent.clone());
@@ -190,14 +218,32 @@ impl Checker {
         for member in &class.members {
             match &member.kind {
                 ClassMemberKind::Field(field) => {
-                    fields.insert(field.name.clone(), self.annotation(field.type_name.as_deref()));
+                    fields.insert(
+                        field.name.clone(),
+                        self.annotation(field.type_name.as_deref()),
+                    );
                 }
                 ClassMemberKind::Method(method) => {
                     let signature = self.signature(method);
                     self.methods
                         .insert((class.name.clone(), method.name.clone()), signature);
                 }
-                ClassMemberKind::MapEntry(_) => {}
+                ClassMemberKind::MapEntry(entry) => {
+                    if class.is_interface {
+                        let key = self.annotation(Some(&entry.key_type));
+                        let value_fields = entry
+                            .members
+                            .iter()
+                            .map(|member| RecordField {
+                                name: member.name.clone(),
+                                key: Type::String,
+                                value: self.annotation(member.type_name.as_deref()),
+                            })
+                            .collect();
+                        self.map_interfaces
+                            .insert(class.name.clone(), (key, Type::Record(value_fields)));
+                    }
+                }
             }
         }
         self.fields.insert(class.name.clone(), fields);
@@ -256,7 +302,13 @@ impl Checker {
                         let annotated = self.annotation(field.type_name.as_deref());
                         let actual = self.infer(initializer);
                         if !self.compatible(&actual, &annotated) {
-                            self.assignment_error(&actual, &annotated, &field.name, member.span, file);
+                            self.assignment_error(
+                                &actual,
+                                &annotated,
+                                &field.name,
+                                member.span,
+                                file,
+                            );
                         }
                     }
                 }
@@ -326,21 +378,21 @@ impl Checker {
         if !context.saw_value
             && !context.void
             && !context.constructor
-            && context.expected.is_some()
             && !contains_throw(&function.body)
         {
-            let expected = context.expected.expect("expected return type");
-            self.error(
-                span,
-                file,
-                format!(
-                    "{} '{}' must return a value of type '{}'",
-                    context.kind,
-                    context.name,
-                    expected.display()
-                ),
-                Vec::new(),
-            );
+            if let Some(expected) = context.expected {
+                self.error(
+                    span,
+                    file,
+                    format!(
+                        "{} '{}' must return a value of type '{}'",
+                        context.kind,
+                        context.name,
+                        expected.display()
+                    ),
+                    Vec::new(),
+                );
+            }
         }
         self.scopes.pop();
         self.current_class = previous_class;
@@ -504,7 +556,10 @@ impl Checker {
                 self.assignment_error(&actual, &annotated, &variable.name, span, file);
             }
             if matches!(annotated, Type::Any | Type::Unknown)
-                && !matches!(actual, Type::Null | Type::Undefined | Type::Void | Type::Any | Type::Unknown)
+                && !matches!(
+                    actual,
+                    Type::Null | Type::Undefined | Type::Void | Type::Any | Type::Unknown
+                )
             {
                 binding = actual;
             }
@@ -541,7 +596,10 @@ impl Checker {
             }
             if context.void {
                 let message = if context.name.is_empty() {
-                    format!("A 'void' {} cannot return a value", context.kind.to_lowercase())
+                    format!(
+                        "A 'void' {} cannot return a value",
+                        context.kind.to_lowercase()
+                    )
                 } else {
                     format!(
                         "{} '{}' is declared 'void' and cannot return a value",
@@ -558,7 +616,8 @@ impl Checker {
                         actual.display(),
                         expected.display()
                     );
-                    self.error(span, file, message, Vec::new());
+                    let notes = self.incompatibility_notes(&actual, expected);
+                    self.error(span, file, message, notes);
                 }
             }
         } else {
@@ -575,9 +634,13 @@ impl Checker {
     fn infer(&mut self, expression: &Expr) -> Type {
         match &expression.kind {
             ExprKind::Literal(literal) => literal_type(literal),
-            ExprKind::Identifier(name) => self
-                .lookup(name)
-                .unwrap_or_else(|| Type::Unknown),
+            ExprKind::Identifier(name) => self.lookup(name).unwrap_or_else(|| {
+                if self.enums.contains(name) {
+                    Type::Named(name.clone())
+                } else {
+                    Type::Unknown
+                }
+            }),
             ExprKind::Template(parts) => {
                 for part in parts {
                     if let TemplatePart::Expression(expression) = part {
@@ -591,10 +654,27 @@ impl Checker {
                 Type::Array(Box::new(element))
             }
             ExprKind::Object(object) => {
+                let mut fields = Vec::new();
+                let mut opaque = false;
                 for entry in &object.entries {
-                    self.infer(&entry.value);
+                    if let Some(key) = &entry.key {
+                        fields.push(RecordField {
+                            name: key.clone(),
+                            key: object_key_type(key, entry.key_is_number),
+                            value: self.infer(&entry.value),
+                        });
+                    } else {
+                        match self.infer(&entry.value) {
+                            Type::Record(spread_fields) => fields.extend(spread_fields),
+                            _ => opaque = true,
+                        }
+                    }
                 }
-                Type::Object
+                if opaque {
+                    Type::Object
+                } else {
+                    Type::Record(fields)
+                }
             }
             ExprKind::Spread(inner) => self.infer(inner),
             ExprKind::Unary { op, operand } => {
@@ -660,22 +740,26 @@ impl Checker {
                 let mut current = self.infer(&chain.object);
                 for segment in &chain.segments {
                     current = match &segment.kind {
-                        crate::ast::SegmentKind::Member(name) => {
-                            self.member_type(&current, name)
-                        }
+                        crate::ast::SegmentKind::Member(name) => self.member_type(&current, name),
                         crate::ast::SegmentKind::Index(index) => {
                             let _ = self.infer(index);
                             Type::Unknown
                         }
                         crate::ast::SegmentKind::Call(arguments) => {
-                            let _ = arguments.iter().map(|argument| self.infer(argument)).count();
+                            let _ = arguments
+                                .iter()
+                                .map(|argument| self.infer(argument))
+                                .count();
                             Type::Unknown
                         }
                     };
                 }
                 current
             }
-            ExprKind::New { class_name, arguments } => {
+            ExprKind::New {
+                class_name,
+                arguments,
+            } => {
                 for argument in arguments {
                     self.infer(argument);
                 }
@@ -793,9 +877,19 @@ impl Checker {
     }
 
     fn member_type(&self, object: &Type, name: &str) -> Type {
+        if let Type::Record(fields) = object {
+            return fields
+                .iter()
+                .rev()
+                .find(|field| field.name == name)
+                .map_or(Type::Unknown, |field| field.value.clone());
+        }
         let Type::Named(class) = object else {
             return Type::Unknown;
         };
+        if self.enums.contains(class) {
+            return Type::Named(class.clone());
+        }
         let mut current = Some(class.clone());
         while let Some(class_name) = current {
             if let Some(fields) = self.fields.get(&class_name) {
@@ -846,7 +940,8 @@ impl Checker {
                     self.bind_pattern(alternative);
                 }
             }
-            Pattern::Wildcard | Pattern::Literal(_) | Pattern::Undefined | Pattern::Enum { .. } => {}
+            Pattern::Wildcard | Pattern::Literal(_) | Pattern::Undefined | Pattern::Enum { .. } => {
+            }
         }
     }
 
@@ -869,15 +964,19 @@ impl Checker {
             }
             Type::Array(inner) => Type::Array(Box::new(self.resolve(*inner, seen))),
             Type::Nullable(inner) => Type::Nullable(Box::new(self.resolve(*inner, seen))),
-            Type::Union(parts) => {
-                Type::Union(parts.into_iter().map(|part| self.resolve(part, seen)).collect())
-            }
+            Type::Union(parts) => Type::Union(
+                parts
+                    .into_iter()
+                    .map(|part| self.resolve(part, seen))
+                    .collect(),
+            ),
             other => other,
         }
     }
 
     fn compatible(&self, source: &Type, target: &Type) -> bool {
-        if matches!(source, Type::Any | Type::Unknown) || matches!(target, Type::Any | Type::Unknown)
+        if matches!(source, Type::Any | Type::Unknown)
+            || matches!(target, Type::Any | Type::Unknown)
         {
             return true;
         }
@@ -891,10 +990,68 @@ impl Checker {
             return matches!(target, Type::Nullable(_)) || self.compatible(inner, target);
         }
         if matches!(source, Type::Null | Type::Undefined) {
-            return matches!(target, Type::Nullable(_) | Type::Null | Type::Undefined | Type::Object);
+            return matches!(
+                target,
+                Type::Nullable(_) | Type::Null | Type::Undefined | Type::Object
+            );
         }
         if let Type::Nullable(inner) = target {
             return self.compatible(source, inner);
+        }
+        if let (Type::Record(source_fields), Type::Record(target_fields)) = (source, target) {
+            return target_fields.iter().all(|target_field| {
+                source_fields
+                    .iter()
+                    .rev()
+                    .find(|field| field.name == target_field.name)
+                    .is_some_and(|field| self.compatible(&field.value, &target_field.value))
+            });
+        }
+        if let Type::Record(fields) = source {
+            match target {
+                Type::Named(target) if self.map_interfaces.contains_key(target) => {
+                    let (key, value) = &self.map_interfaces[target];
+                    return fields.iter().all(|field| {
+                        self.compatible(&field.key, key) && self.compatible(&field.value, value)
+                    });
+                }
+                Type::Named(target) if self.interfaces.contains(target) => {
+                    return self.record_satisfies_interface(fields, target);
+                }
+                Type::Map(key, value) => {
+                    return fields.iter().all(|field| {
+                        self.compatible(&field.key, key) && self.compatible(&field.value, value)
+                    });
+                }
+                Type::Named(target) if self.enums.contains(target) => return false,
+                Type::Named(_) | Type::Object => return true,
+                _ => {}
+            }
+        }
+        if let Type::Map(source_key, source_value) = source {
+            match target {
+                Type::Map(target_key, target_value) => {
+                    return self.compatible(source_key, target_key)
+                        && self.compatible(source_value, target_value);
+                }
+                Type::Named(target) => {
+                    if let Some((key, value)) = self.map_interfaces.get(target) {
+                        return self.compatible(source_key, key)
+                            && self.compatible(source_value, value);
+                    }
+                    return !self.enums.contains(target);
+                }
+                Type::Object => return true,
+                _ => {}
+            }
+        }
+        if let Type::Named(source_name) = source {
+            if let Type::Map(target_key, target_value) = target {
+                if let Some((key, value)) = self.map_interfaces.get(source_name) {
+                    return self.compatible(key, target_key)
+                        && self.compatible(value, target_value);
+                }
+            }
         }
         match (source, target) {
             (_, Type::Object) => true,
@@ -912,6 +1069,68 @@ impl Checker {
             (Type::Named(left), Type::Named(right)) => self.is_subtype(left, right),
             _ => false,
         }
+    }
+
+    fn incompatibility_notes(&self, actual: &Type, target: &Type) -> Vec<String> {
+        let Type::Record(fields) = actual else {
+            return Vec::new();
+        };
+        let Type::Named(interface) = target else {
+            return Vec::new();
+        };
+        if !self.interfaces.contains(interface) {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        let mut notes = Vec::new();
+        for (name, expected) in self.interface_required_fields(interface, &mut seen) {
+            match fields.iter().rev().find(|field| field.name == name) {
+                None => notes.push(format!(
+                    "missing required member `{name}: {}`",
+                    expected.display()
+                )),
+                Some(field) if !self.compatible(&field.value, &expected) => notes.push(format!(
+                    "member `{name}`: expected `{}`, found `{}`",
+                    expected.display(),
+                    field.value.display()
+                )),
+                Some(_) => {}
+            }
+        }
+        notes
+    }
+
+    fn record_satisfies_interface(&self, fields: &[RecordField], interface: &str) -> bool {
+        let mut seen = HashSet::new();
+        for (name, expected) in self.interface_required_fields(interface, &mut seen) {
+            let Some(field) = fields.iter().rev().find(|field| field.name == name) else {
+                return false;
+            };
+            if !self.compatible(&field.value, &expected) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn interface_required_fields(
+        &self,
+        interface: &str,
+        seen: &mut HashSet<String>,
+    ) -> Vec<(String, Type)> {
+        if !seen.insert(interface.to_string()) {
+            return Vec::new();
+        }
+        let mut required = Vec::new();
+        if let Some(parent) = self.parents.get(interface) {
+            if self.interfaces.contains(parent) {
+                required.extend(self.interface_required_fields(parent, seen));
+            }
+        }
+        if let Some(fields) = self.fields.get(interface) {
+            required.extend(fields.iter().map(|(name, ty)| (name.clone(), ty.clone())));
+        }
+        required
     }
 
     fn is_subtype(&self, source: &str, target: &str) -> bool {
@@ -933,7 +1152,14 @@ impl Checker {
             .is_some_and(|types| types.iter().any(|name| self.is_subtype(name, target)))
     }
 
-    fn assignment_error(&mut self, actual: &Type, expected: &Type, name: &str, span: Span, file: &str) {
+    fn assignment_error(
+        &mut self,
+        actual: &Type,
+        expected: &Type,
+        name: &str,
+        span: Span,
+        file: &str,
+    ) {
         self.error(
             span,
             file,
@@ -1074,7 +1300,21 @@ fn parse_annotation(text: &str) -> Type {
         dimensions += 1;
         text = &text[..text.len() - 2];
     }
-    let base = if text.contains('<') {
+    let base = if let Some((generic, arguments)) = split_generic(text) {
+        if generic.eq_ignore_ascii_case("object") {
+            match arguments.as_slice() {
+                [value] => {
+                    return Type::Map(Box::new(Type::String), Box::new(parse_annotation(value)));
+                }
+                [key, value] => {
+                    return Type::Map(
+                        Box::new(parse_annotation(key)),
+                        Box::new(parse_annotation(value)),
+                    );
+                }
+                _ => {}
+            }
+        }
         Type::Unknown
     } else {
         match text.to_ascii_lowercase().as_str() {
@@ -1098,6 +1338,23 @@ fn parse_annotation(text: &str) -> Type {
         ty = Type::Nullable(Box::new(ty));
     }
     ty
+}
+
+fn object_key_type(key: &str, is_number: bool) -> Type {
+    if !is_number {
+        return Type::String;
+    }
+    if key.contains('.') {
+        Type::Float
+    } else {
+        Type::Integer
+    }
+}
+
+fn split_generic(text: &str) -> Option<(&str, Vec<&str>)> {
+    let open = text.find('<')?;
+    let inner = text.strip_suffix('>')?.get(open + 1..)?;
+    Some((text[..open].trim(), split_top_level(inner, ',')))
 }
 
 fn split_top_level(text: &str, separator: char) -> Vec<&str> {

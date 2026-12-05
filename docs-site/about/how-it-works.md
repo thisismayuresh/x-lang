@@ -18,7 +18,7 @@ no dependencies.
 | `styles.css` | All styling, light and dark themes, responsive layout. |
 | `about/` | Extra pages like this one (how-it-works, vscode-extension, project-ideas, changelog), each a plain markdown file. |
 | `playground.html` | The interactive playground (editor + output). Separate shell from the docs pages. |
-| `playground/` | Playground assets: Web Worker (`worker.js`), Monaco runtime (`monaco/`), X completions, and examples. |
+| `playground/` | Playground assets: Web Worker (`worker.js`), Monaco runtime (`monaco/`), vendored Xterm.js runtime (`xterm/`), X completions, and examples. |
 | `xrs.wasm` | The Rust `x-lang` crate (lexer → parser → compiler → VM) compiled to WebAssembly; the worker instantiates it and calls its C-ABI exports. Rebuild with `cargo build --release --target wasm32-unknown-unknown --lib`, then copy `target/wasm32-unknown-unknown/release/x_lang.wasm` here. |
 
 ## From README.md to the page
@@ -133,19 +133,19 @@ Monaco (no CDN at runtime):
    `x_lang::api::run_files_with_config` (`src/api.rs`): printed lines, typed errors
    with line/file/column, `notes`/`helps` follow-ups and the caret’s end
    span (`endLine`/`endColumn`), and a duration measured in the worker.
-   `playground.js` builds each error as HTML spans, mirroring the CLI’s
+   `playground.js` builds each error as ANSI text, mirroring the CLI’s
    `render_block` (`src/main.rs`) character for character: a rustc-style
    block with the `-->` location, the offending source line, a `^^^`
    caret, and `= note:` / `= help:` lines — **coloured the way the CLI
    colours a TTY**: bold red `error` label and caret run, bold blue
    `-->`/`|` gutter, bold cyan line number, red trailing message, cyan
    `= note:` and green `= help:` (contrast-checked ≥ 4.5:1 on the
-   red-tinted `#errors` block in both themes). Configuration follows the
+   terminal background in both themes). Configuration follows the
    CLI’s loader (`config::config_from_str` in `src/config.rs`, compiled
    into the wasm — no filesystem on the browser side): disabled
    `[features]` are enforced while the staged files are parsed
    (`Language feature '…' is disabled in x.toml`), a malformed document
-   is refused and reported as an error block pointing at
+   is refused and reported in the output terminal pointing at
    `x.toml:line:col`, and `strict_typing = true` runs the enforcement
    pass (`src/strict_typing.rs`, the port of the reference’s
    `_check_strict_typing` walk) before compilation — the same messages,
@@ -177,18 +177,28 @@ Monaco (no CDN at runtime):
    merge rules). Fatal infrastructure failures (WASM boot, worker
    crash) render in the
    **fatal bar** under the output pane — a heavier, accent-edged red
-   strip labelled `Fatal —`; program errors stay in `#errors`, which
-   sits on its own red-tinted block below the neutral console
-   background that carries plain output.
+   strip labelled `Fatal —`. Plain output and program errors are both
+   rendered by a **vendored Xterm.js terminal** (`@xterm/xterm` 6.0.0 +
+   `@xterm/addon-fit` 0.11.0 under `playground/xterm/`) with scrollback,
+   selection/copy and the docs light/dark palette; a run clears the
+   terminal, writes the program output, then appends the rustc-style
+   diagnostics as ANSI text so they can be selected and copied with the
+   rest of the output.
 4. The editor is **Monaco** (VS Code’s editor core), vendored under
    `playground/monaco/` with the AMD loader — no CDN. An X Monarch
    tokenizer + language configuration provide highlighting, colourised
-   matching bracket pairs, and auto-close.
+   matching bracket pairs, and auto-close; inside backtick templates the
+   `{expression}` interpolations are re-tokenized as normal X code
+   (nested braces/templates work, and `{{` / `}}` stay literal text).
    Completions (Ctrl+Space / after `.`) use `playground/completions.js`
-   plus simple type inference (`inferVarType`) and declared-name/member
-   scan (`collectDeclarations`) in `playground.js` — enum members,
-   class/interface fields, and object-literal keys complete after `.`,
-   drawing on every open file so imported types work too. Inside
+   plus simple type inference (`inferVarType`), declared-name/member
+   scan (`collectDeclarations`), and annotation-shape resolution in
+   `playground.js` — enum members, class/interface fields, and
+   object-literal keys complete after `.`, drawing on every open file so
+   imported types work too. Object/interface literals are shape-aware:
+   a `UserDetails` return offers its fields, `gender: ` offers
+   `Gender.MALE`/`Gender.FEMALE`, map values offer their value shape, and
+   interface-body type positions put user-declared types first. Inside
    `let { | } = person` (and assignment patterns) the target's object or
    class field names are suggested, and a 2+ character `im` prefix ranks
    `import` above `implements`. Namespaces are
@@ -205,8 +215,15 @@ Monaco (no CDN at runtime):
    because the wasm build compiles it out), then the target file's
    exports plus `*` last (`~~~`). Known catalog names without a local
    declaration (`Console.`, `Math.`, `Stack.`) resolve straight to
-   their member lists, and `System.` chains walk the member catalog at
-   any depth (`System.io.Console.` → `print`, `input`).
+   their member lists (also for partial members such as
+   `Math.Inf` → `Math.Infinity`), and `System.` chains walk the member
+   catalog at any depth (`System.io.Console.` → `print`, `input`).
+   Typing `Math` offers the module; accepting it auto-inserts
+   `import System.utils.Math` when that import is missing.
+   A **? Shortcuts** button in the editor pane header opens a plain
+   DOM/CSS **Help** modal (same backdrop/dialog pattern as Config) that
+   lists Ctrl/Cmd+Enter, Ctrl/Cmd+S, Ctrl/Cmd+Space, and Esc; it closes
+   with ×, Esc, or a backdrop click and returns focus to the button.
    Up to five
    files live as
    Monaco models under a virtual `playground/` folder; the splitter

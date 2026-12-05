@@ -124,15 +124,7 @@ pub fn run_files_with_config(
     stdin: bool,
     config: Option<&config::Config>,
 ) -> RunResult {
-    run_files_limited_stream_config(
-        files,
-        entry,
-        args,
-        stdin,
-        MAX_FILES,
-        None,
-        config,
-    )
+    run_files_limited_stream_config(files, entry, args, stdin, MAX_FILES, None, config)
 }
 
 /// Like [`run_files_with`], but with an explicit file-count ceiling.
@@ -268,9 +260,8 @@ pub fn run_files_limited_stream_config(
     // Bind every statement-free `import` (System.* rebinds, local no-ops)
     // before any top-level code runs. Imports carrying an inline call keep
     // their position — the call is executable and must run where written.
-    declarations.sort_by_key(|declaration| match &declaration.kind {
-        DeclKind::Import(import) if import.statement.is_none() => false,
-        _ => true,
+    declarations.sort_by_key(|declaration| {
+        !matches!(&declaration.kind, DeclKind::Import(import) if import.statement.is_none())
     });
 
     // `[features] strict_typing` — the reference's pre-execution type
@@ -558,7 +549,7 @@ fn splice_declarations(
     }
     visited[position] = true;
     for declaration in &parsed[position].1 {
-        if !(is_entry || executed) && !contributes(&declaration.kind) {
+        if !is_entry && !executed && !contributes(&declaration.kind) {
             continue;
         }
         if let DeclKind::Import(import) = &declaration.kind {
@@ -606,10 +597,10 @@ fn splice_declarations(
 /// as the on-disk `_path_for_module` rule, folded onto the sanitized
 /// basename map the playground/CLI both use. The remainder `parts[cut..]`
 /// is the chain still to resolve inside that file.
-fn resolve_import_prefix<'a>(
+fn resolve_import_prefix(
     path: &str,
     wildcard: bool,
-    index: &'a HashMap<String, usize>,
+    index: &HashMap<String, usize>,
 ) -> Option<(usize, usize)> {
     let parts: Vec<&str> = path.split('.').filter(|part| !part.is_empty()).collect();
     if parts.is_empty() {
@@ -712,9 +703,8 @@ fn namespace_chain<'a>(
     let mut scope = file_decls;
     let mut chain = Vec::with_capacity(hops.len());
     for (position, hop) in hops.iter().enumerate() {
-        let not_a_namespace = || {
-            format!("'{hop}' does not name a namespace in module '{source_module}'")
-        };
+        let not_a_namespace =
+            || format!("'{hop}' does not name a namespace in module '{source_module}'");
         let declaration = find_decl(scope, hop).ok_or_else(not_a_namespace)?;
         let namespace = namespace_of(declaration).ok_or_else(not_a_namespace)?;
         if position == 0 && !decl_exported(declaration) {
@@ -807,9 +797,8 @@ fn validate_target(
         }
         match namespace_chain(file_decls, remaining, &source_module) {
             Ok(chain) => {
-                let namespace = match chain.last().and_then(|decl| namespace_of(decl)) {
-                    Some(namespace) => namespace,
-                    None => return, // namespace_chain guarantees one
+                let Some(namespace) = chain.last().and_then(|decl| namespace_of(decl)) else {
+                    return; // namespace_chain guarantees one
                 };
                 let members: Vec<String> = namespace
                     .declarations
@@ -849,7 +838,11 @@ fn validate_target(
         return;
     };
     if remaining.len() > 1 {
-        match namespace_chain(file_decls, &remaining[..remaining.len() - 1], &source_module) {
+        match namespace_chain(
+            file_decls,
+            &remaining[..remaining.len() - 1],
+            &source_module,
+        ) {
             Ok(chain) => {
                 let scope = chain
                     .last()
@@ -904,7 +897,10 @@ fn validate_imports(
         if on_stack[position] {
             if let Some((declaration, importer)) = edge {
                 errors.push(import_error(
-                    format!("Circular module import detected at '{}'", parsed[position].0),
+                    format!(
+                        "Circular module import detected at '{}'",
+                        parsed[position].0
+                    ),
                     &parsed[importer].0,
                     &declaration.span,
                 ));
@@ -996,7 +992,7 @@ fn module_namespace(
         kind: DeclKind::Namespace(ast::NamespaceDecl {
             name: name.to_string(),
             declarations: members,
-            modifiers: Default::default(),
+            modifiers: ast::Modifiers::default(),
         }),
         span: *span,
         source_name: Some(source_name.to_string()),
@@ -1073,9 +1069,8 @@ fn rewrite_import_targets(
                 }
                 continue;
             }
-            let chain = match namespace_chain(file_decls, remaining, &source_module) {
-                Ok(chain) => chain,
-                Err(_) => continue, // validation reported it (or the file is unreachable)
+            let Ok(chain) = namespace_chain(file_decls, remaining, &source_module) else {
+                continue; // validation reported it (or the file is unreachable)
             };
             let chain_path = remaining.join(".");
             // The reference appends the namespace itself so flat aliases
@@ -1181,11 +1176,7 @@ enum ParseOutcome {
     Recovered(Vec<ErrorItem>),
 }
 
-fn parse_file(
-    name: &str,
-    content: &str,
-    features: &BTreeMap<String, bool>,
-) -> ParseOutcome {
+fn parse_file(name: &str, content: &str, features: &BTreeMap<String, bool>) -> ParseOutcome {
     let lexer_options = LexerOptions {
         source_name: Some(name.to_string()),
         // Recover like the reference loader: a bad character is reported
@@ -1223,12 +1214,7 @@ fn parse_file(
             ParseOutcome::Collected(program)
         }
         Ok(_) => {
-            errors.extend(
-                parser
-                    .errors()
-                    .iter()
-                    .map(|error| parse_error(error, name)),
-            );
+            errors.extend(parser.errors().iter().map(|error| parse_error(error, name)));
             ParseOutcome::Recovered(errors)
         }
         Err(error) => {

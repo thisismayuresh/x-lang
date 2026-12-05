@@ -63,6 +63,62 @@ on its own (`vscode-xlang/package.json`).
 
 ## Unreleased
 
+### Tests
+
+- **Release suite grew from 1,342 to 3,468 tests** (3,409 passing, 59
+  ignored), exceeding the 2× Python target. New generated matrices cover
+  numbers, strings, arrays, nullish/object expressions, and Math/type
+  operations through the public `run_files` API.
+
+### Type checker
+
+- **Object literals now check interface and `object<K, V>` shapes.** The
+  Rust type checker infers record fields from object literals and requires
+  every member of an interface target, reporting
+  ``missing required member `gender: Gender``` for the reported repro. Map
+  literals are checked key-by-key against `object<K, V>` and map
+  interfaces; one-argument `Object<T>` is treated as `object<string, T>`
+  (the Python reference leaves that shorthand unchecked).
+
+### Tooling
+
+- **Clippy backlog cleared.** `cargo clippy --all-targets --release -- -D
+  warnings` now passes; the few intentional exceptions are documented in
+  `Cargo.toml`. `cargo fmt --all` is applied, and the release suite remains
+  **3,468 tests (3,409 passing, 59 ignored)** with no runtime language changes.
+
+### Playground
+
+- **Keyboard shortcuts moved into a Help modal.** The editor header now has
+  a **? Shortcuts** button that opens a modal listing Ctrl/Cmd+Enter (run),
+  Ctrl/Cmd+S (format), Ctrl/Cmd+Space (completions), and Esc (close). It
+  supports ×, Esc, and backdrop dismissal and returns focus to the trigger.
+- **The output pane is a real Xterm.js terminal.** `@xterm/xterm` 6.0.0 and
+  `@xterm/addon-fit` 0.11.0 are vendored under `docs-site/playground/xterm/`
+  (no CDN). Program output and rustc-style diagnostics share the terminal:
+  a run clears it, writes the output, then appends the ANSI-coloured
+  diagnostics, so errors appear in the terminal instead of a separate block.
+  Scrollback, selection/copy, theme sync, resizing, and a no-Xterm fallback
+  are supported. The Config dialog stays a plain textarea.
+- **Template `{expression}` interpolations are syntax-highlighted.** The
+  Monaco tokenizer now re-tokenizes the expression inside backticks as normal
+  X code, including nested braces/templates, while `{{` / `}}` remain literal
+  text.
+- **Math completions are complete.** The catalog covers the full
+  `System.utils.Math` namespace, partial members resolve (`Math.Inf` →
+  `Math.Infinity`), and accepting `Math` auto-inserts the missing import.
+- **Completions understand object/interface shapes.** A function returning
+  `UserDetails` suggests the interface's fields inside its object literal;
+  a `Gender` field suggests `Gender.MALE`/`Gender.FEMALE`; typed variables
+  and nested map values use the same shape; and interface-body type
+  positions surface user-declared enums/interfaces before the static
+  catalog.
+- **Concurrency starters in the playground.** New **Threads & locks** and
+  **Async/await** examples mirror `examples/lock_demo.x` and
+  `examples/async_eager_demo.x`: eager serialized workers, a re-entrant
+  `Lock`, and `Async.all` without blocking sleeps (the WASM worker cannot
+  block).
+
 ### CLI
 
 - **`x repl` is interactive.** Declarations persist across entries, a trailing

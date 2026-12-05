@@ -6,10 +6,10 @@
 //!   `test_locks.py` (todos #22/#23), `test_http.py`, `test_corpus.py`,
 //!   `test_repl.py`, `test_lint.py`, `test_formatter.py` (covered by
 //!   `tests/formatter.rs`), CLI usage-text assertions (in
-//!   `src/main.rs` cli_render_tests) — see the skip list in
+//!   `src/main.rs` `cli_render_tests`) — see the skip list in
 //!   `tests/lang_behavior.rs`.
 //! - Rust does not validate type annotations at runtime — no
-//!   `has the wrong type` assertions here (typecheck gap, PORT_GAPS.md).
+//!   `has the wrong type` assertions here (typecheck gap, `PORT_GAPS.md`).
 
 use x_lang::api::{self, run_files};
 
@@ -17,22 +17,15 @@ use x_lang::api::{self, run_files};
 
 fn run(source: &str) -> api::RunResult {
     run_files(
-        &[(
-            "main.x".to_string(),
-            format!("{source}\n"),
-        )],
+        &[("main.x".to_string(), format!("{source}\n"))],
         Some("main.x"),
     )
 }
 
 fn ok(source: &str, lines: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
-    let expected: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
+    let expected: Vec<String> = lines.iter().map(std::string::ToString::to_string).collect();
     assert_eq!(
         result.output, expected,
         "source:\n{source}\noutput mismatch"

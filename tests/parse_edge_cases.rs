@@ -5,7 +5,7 @@
 //! The reference suite drives the parser directly (no interpreter), so
 //! this port goes through `parse_str` / `Parser` / `Lexer` the same way
 //! `parse_diagnostics.rs` does. No test in the reference suite is
-//! typecheck-only (PORT_GAPS.md), so nothing is skipped for that gap.
+//! typecheck-only (`PORT_GAPS.md`), so nothing is skipped for that gap.
 //!
 //! Note: `parse_diagnostics.rs` (parallel-agent-owned, not editable
 //! here) absorbed copies of these 13 cases as well; this file is the
@@ -85,20 +85,12 @@ fn recovery(source: &str) -> Vec<(u32, u32, String)> {
 
 #[test]
 fn deep_parentheses_report_a_positioned_diagnostic() {
-    assert_reports_depth_error(&format!(
-        "let a = {}1{};",
-        "(".repeat(500),
-        ")".repeat(500)
-    ));
+    assert_reports_depth_error(&format!("let a = {}1{};", "(".repeat(500), ")".repeat(500)));
 }
 
 #[test]
 fn deep_brackets_report_a_positioned_diagnostic() {
-    assert_reports_depth_error(&format!(
-        "let a = {}{};",
-        "[".repeat(500),
-        "]".repeat(500)
-    ));
+    assert_reports_depth_error(&format!("let a = {}{};", "[".repeat(500), "]".repeat(500)));
 }
 
 #[test]
@@ -140,11 +132,7 @@ fn recovery_mode_records_the_depth_error_once() {
 #[test]
 #[ignore = "rust bug: no template-nesting depth limit in the lexer"]
 fn nested_templates_report_a_lexical_diagnostic() {
-    let source = format!(
-        "let a = `x{}1{}`;",
-        "{`y".repeat(1500),
-        "}`".repeat(1500)
-    );
+    let source = format!("let a = `x{}1{}`;", "{`y".repeat(1500), "}`".repeat(1500));
     let options = LexerOptions {
         source_name: Some("edge.x".into()),
         ..LexerOptions::default()
@@ -201,8 +189,7 @@ fn one_hundred_thousand_character_line_parses() {
 
 #[test]
 fn nested_templates_still_parse() {
-    let program = strict("let a = `x{ `y{ `z{1}` }` }z`;")
-        .expect("nested templates should parse");
+    let program = strict("let a = `x{ `y{ `z{1}` }` }z`;").expect("nested templates should parse");
     assert_eq!(program.declarations.len(), 1);
 }
 

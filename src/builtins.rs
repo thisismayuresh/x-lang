@@ -13,6 +13,9 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt::Write as _;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write as _;
 use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
@@ -230,10 +233,8 @@ fn input(host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
     }
     let line = host.read_line().unwrap_or_default();
     let value = line.trim_end_matches('\n').to_string();
-    if let Some(expected) = args.get(1) {
-        if let Value::Str(expected) = expected {
-            return typed_input(expected.as_ref(), value);
-        }
+    if let Some(Value::Str(expected)) = args.get(1) {
+        return typed_input(expected.as_ref(), value);
     }
     Ok(Value::string(value))
 }
@@ -617,20 +618,18 @@ fn system_namespace() -> Value {
         ("Environment", environment_namespace()),
     ];
     process_entries.push(("args", native("process.args", process_args)));
-    let mut concurrent_entries: Vec<(&str, Value)> = Vec::new();
-    concurrent_entries.push(("Thread", thread_namespace()));
-    concurrent_entries.push(("Async", async_namespace()));
-    concurrent_entries.push(("Lock", native("Lock", lock_factory)));
+    let concurrent_entries: Vec<(&str, Value)> = vec![
+        ("Thread", thread_namespace()),
+        ("Async", async_namespace()),
+        ("Lock", native("Lock", lock_factory)),
+    ];
     ns(
         "namespace System",
         vec![
             ("io", ns("namespace io", io_entries)),
             ("utils", ns("namespace utils", utils_entries)),
             ("process", ns("namespace process", process_entries)),
-            (
-                "concurrent",
-                ns("namespace concurrent", concurrent_entries),
-            ),
+            ("concurrent", ns("namespace concurrent", concurrent_entries)),
             ("Throwable", throwable_namespace()),
         ],
     )
@@ -686,7 +685,10 @@ fn file_system_namespace() -> Value {
             "listDirectory",
             native("FileSystem.listDirectory", fs_list_directory),
         ),
-        ("deleteFile", native("FileSystem.deleteFile", fs_delete_file)),
+        (
+            "deleteFile",
+            native("FileSystem.deleteFile", fs_delete_file),
+        ),
         (
             "deleteDirectory",
             native("FileSystem.deleteDirectory", fs_delete_directory),
@@ -695,7 +697,10 @@ fn file_system_namespace() -> Value {
     // Async twins share the sync implementation: this VM's `await` is a
     // no-op on plain values, matching the reference's thread offload for
     // hosts without a real event loop.
-    let async_pairs: [(&str, fn(&mut dyn NativeHost, Vec<Value>) -> Result<Value, XError>); 10] = [
+    let async_pairs: [(
+        &str,
+        fn(&mut dyn NativeHost, Vec<Value>) -> Result<Value, XError>,
+    ); 10] = [
         ("existsAsync", fs_exists),
         ("isFileAsync", fs_is_file),
         ("isDirectoryAsync", fs_is_directory),
@@ -713,7 +718,7 @@ fn file_system_namespace() -> Value {
     ns("namespace FileSystem", entries)
 }
 
-/// Pull the single string path argument shared by every FileSystem op.
+/// Pull the single string path argument shared by every `FileSystem` op.
 #[cfg(not(target_arch = "wasm32"))]
 fn fs_path(operation: &str, args: &[Value]) -> Result<std::path::PathBuf, XError> {
     if args.len() != 1 {
@@ -828,7 +833,6 @@ fn fs_append_text(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value,
         ));
     };
     let path = std::path::PathBuf::from(path_text.as_ref());
-    use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -986,11 +990,7 @@ fn math_number(value: &Value) -> Result<f64, XError> {
     }
 }
 
-fn math_unary(
-    operation: &str,
-    args: &[Value],
-    func: impl Fn(f64) -> f64,
-) -> Result<Value, XError> {
+fn math_unary(operation: &str, args: &[Value], func: impl Fn(f64) -> f64) -> Result<Value, XError> {
     if args.len() != 1 {
         return Err(XError::runtime(format!(
             "Math.{operation} expects 1 argument, got {}",
@@ -1097,10 +1097,10 @@ fn math_pow(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
     math_binary("pow", &a, f64::powf)
 }
 fn math_degrees(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
-    math_unary("degrees", &a, |x| x.to_degrees())
+    math_unary("degrees", &a, f64::to_degrees)
 }
 fn math_radians(_h: &mut dyn NativeHost, a: Vec<Value>) -> Result<Value, XError> {
-    math_unary("radians", &a, |x| x.to_radians())
+    math_unary("radians", &a, f64::to_radians)
 }
 
 fn math_log(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
@@ -1217,11 +1217,7 @@ fn math_round(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XEr
     let rounded = if (diff - 0.5).abs() < f64::EPSILON {
         // Exactly .5 — round to even.
         let even = floored as i64;
-        if even % 2 == 0 {
-            even
-        } else {
-            even + 1
-        }
+        if even % 2 == 0 { even } else { even + 1 }
     } else {
         x.round() as i64
     };
@@ -1265,7 +1261,7 @@ fn math_max(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XErro
 #[allow(clippy::cast_precision_loss)]
 fn next_random() -> f64 {
     thread_local! {
-        static STATE: std::cell::Cell<u64> = std::cell::Cell::new(0x9E37_79B9_7F4A_7C15);
+        static STATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0x9E37_79B9_7F4A_7C15) };
     }
     STATE.with(|cell| {
         let mut x = cell.get();
@@ -1290,9 +1286,7 @@ fn math_random_int(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value
         1 => (Value::Int(0), args[0].clone()),
         2 => (args[0].clone(), args[1].clone()),
         _ => {
-            return Err(XError::runtime(
-                "Math.randomInt expects 1 or 2 arguments",
-            ));
+            return Err(XError::runtime("Math.randomInt expects 1 or 2 arguments"));
         }
     };
     let (Value::Int(low), Value::Int(high)) = (&low_value, &high_value) else {
@@ -1332,16 +1326,16 @@ fn math_factorial(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value,
     }
     let mut result: i64 = 1;
     for factor in 2..=n {
-        result = result.checked_mul(factor).ok_or_else(|| {
-            XError::runtime("Math.factorial result overflows a 64-bit integer")
-        })?;
+        result = result
+            .checked_mul(factor)
+            .ok_or_else(|| XError::runtime("Math.factorial result overflows a 64-bit integer"))?;
     }
     Ok(Value::Int(result))
 }
 
 fn math_gcd(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
     math_int_variadic("gcd", &args, |numbers| {
-        numbers.iter().copied().reduce(|a, b| gcd_pair(a, b)).unwrap_or(0)
+        numbers.iter().copied().reduce(gcd_pair).unwrap_or(0)
     })
 }
 
@@ -1399,7 +1393,9 @@ fn math_perm(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XErr
         if k < 0 || k > n {
             return 0;
         }
-        (1..=k).try_fold(1_i64, |acc, i| acc.checked_mul(n - k + i)).unwrap_or(i64::MAX)
+        (1..=k)
+            .try_fold(1_i64, |acc, i| acc.checked_mul(n - k + i))
+            .unwrap_or(i64::MAX)
     })
 }
 
@@ -1409,10 +1405,9 @@ fn math_comb(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XErr
             return 0;
         }
         let k = k.min(n - k);
-        (1..=k).try_fold(1_i64, |acc, i| {
-            acc.checked_mul(n - k + i)
-                .map(|v| v / i)
-        }).unwrap_or(i64::MAX)
+        (1..=k)
+            .try_fold(1_i64, |acc, i| acc.checked_mul(n - k + i).map(|v| v / i))
+            .unwrap_or(i64::MAX)
     })
 }
 
@@ -1481,7 +1476,7 @@ fn json_to_json(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, X
     }
     let indent = match args.get(1) {
         Some(Value::Int(n)) => Some((*n).clamp(0, 10) as usize),
-        Some(Value::Null) | Some(Value::Undefined) | None => None,
+        Some(Value::Null | Value::Undefined) | None => None,
         Some(other) => {
             return Err(XError::typed(
                 format!(
@@ -1543,11 +1538,7 @@ fn json_stringify(value: &Value, indent: Option<usize>, depth: usize) -> String 
                             key_str,
                             json_stringify(v, indent, depth + 1)
                         ),
-                        None => format!(
-                            "{}:{}",
-                            key_str,
-                            json_stringify(v, indent, depth + 1)
-                        ),
+                        None => format!("{}:{}", key_str, json_stringify(v, indent, depth + 1)),
                     }
                 })
                 .collect();
@@ -1559,7 +1550,13 @@ fn json_stringify(value: &Value, indent: Option<usize>, depth: usize) -> String 
     }
 }
 
-fn join_compact(open: &str, parts: &[String], close: &str, indent: Option<usize>, depth: usize) -> String {
+fn join_compact(
+    open: &str,
+    parts: &[String],
+    close: &str,
+    indent: Option<usize>,
+    depth: usize,
+) -> String {
     if parts.is_empty() {
         return format!("{open}{close}");
     }
@@ -1588,7 +1585,9 @@ fn json_quote(text: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -1614,7 +1613,10 @@ fn json_parse(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XEr
         pos: 0,
     };
     let value = parser.parse_value().map_err(|message| {
-        XError::typed(format!("JSON.parse failed: {message}"), "IllegalArgumentException")
+        XError::typed(
+            format!("JSON.parse failed: {message}"),
+            "IllegalArgumentException",
+        )
     })?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
@@ -1633,7 +1635,9 @@ struct JsonParser<'a> {
 
 impl JsonParser<'_> {
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r') {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
             self.pos += 1;
         }
     }
@@ -1667,10 +1671,10 @@ impl JsonParser<'_> {
 
     fn parse_object(&mut self) -> Result<Value, String> {
         self.pos += 1; // '{'
-    // Filled only on native; wasm has no environment to enumerate, so the
-    // `mut` looks unused in the wasm32 build only.
-    #[allow(unused_mut)]
-    let mut map = ObjectMap::new();
+        // Filled only on native; wasm has no environment to enumerate, so the
+        // `mut` looks unused in the wasm32 build only.
+        #[allow(unused_mut)]
+        let mut map = ObjectMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -1908,9 +1912,7 @@ fn environment_has(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value
                 Ok(Value::Bool(false))
             }
         }
-        _ => Err(XError::runtime(
-            "Environment.has expects one string key",
-        )),
+        _ => Err(XError::runtime("Environment.has expects one string key")),
     }
 }
 
@@ -1993,16 +1995,14 @@ fn async_all(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XErr
 /// (this VM has no event loop; the reference offloads to a thread).
 fn async_run(host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XError> {
     match args.as_slice() {
-        [Value::Function(_)] | [Value::Native(_)] => {
+        [Value::Function(_) | Value::Native(_)] => {
             // Natives cannot re-enter the VM to call the closure.
             let _ = host;
             Err(XError::runtime(
                 "Async.run(fn) requires calling fn from X code; use await fn() instead",
             ))
         }
-        _ => Err(XError::runtime(
-            "Async.run expects one function argument",
-        )),
+        _ => Err(XError::runtime("Async.run expects one function argument")),
     }
 }
 
@@ -2030,10 +2030,7 @@ fn throwable_namespace() -> Value {
         vec![
             ("ArithmeticException", leaf("ArithmeticException")),
             ("TypeException", leaf("TypeException")),
-            (
-                "IllegalArgumentException",
-                leaf("IllegalArgumentException"),
-            ),
+            ("IllegalArgumentException", leaf("IllegalArgumentException")),
             (
                 "IndexOutOfBoundsException",
                 leaf("IndexOutOfBoundsException"),

@@ -10,7 +10,7 @@
 //! Counts:
 //! - already-covered in `tests/control_flow.rs`: **65**
 //! - new (ported here): **0**
-//! - skipped (typecheck-only, PORT_GAPS.md): **0** — the reference file
+//! - skipped (typecheck-only, `PORT_GAPS.md)`: **0** — the reference file
 //!   contains no typecheck-only tests; every test drives the interpreter.
 //! - `#[ignore]`d rust bugs (in `control_flow.rs`, not here): **4** —
 //!   `match_null_pattern`, `match_over_array_inputs` (null match pattern

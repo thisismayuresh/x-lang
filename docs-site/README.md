@@ -34,8 +34,9 @@ build.
 | --- | --- |
 | **`xrs.wasm`** | The `x-lang` crate (lexer → parser → compiler → VM) compiled to **WebAssembly** with `cargo build --release --target wasm32-unknown-unknown --lib`. Checked in at `docs-site/xrs.wasm`; exports the C-ABI (`xrs_alloc`, `xrs_execute`, `xrs_format`, …) that the worker calls. |
 | **ES-module Web Worker** | `docs-site/playground/worker.js` fetches and instantiates `xrs.wasm` off the main thread so an infinite loop can be terminated without freezing the tab. It is spawned as a **module** worker (`{ type: "module" }`). |
-| **Monaco editor** | Microsoft’s VS Code editor core, **vendored** under `docs-site/playground/monaco/` (no CDN). Light/dark (`vs` / `vs-dark`), X Monarch highlighting, colourised matching bracket pairs, auto-close brackets/quotes, completions. |
-| **Completions** | **Ctrl+Space** (or as you type): keywords, types, builtins, snippets **plus names declared across all open playground files** (variables, parameters, functions, classes/interfaces/enums, imports). After `.` the member list is picked from the receiver’s inferred type: catalog members (`let s = "hi"` → string methods, `let xs = [1]` → list methods), **user-declared enum members and class/interface fields** (`Gender.`, `IParticipantValue.` — including types imported from another file), and **object-literal keys** for `object`-inferred variables. Inside an object-destructuring pattern (`let { | } = person`, `({ | } = person)`) the right-hand object/class field names are suggested (already-used keys are omitted), and typing at least `im` pins `import` above `implements`. Inside `import` the path completes: other open file names first after `import ` (sort order `0…`), then `System` and the static `System.…` paths (`System.io`, `System.utils.Math`, `System.concurrent.Lock`, … — `System.io.FileSystem` is omitted because the wasm build compiles it out), then that file’s exported declarations plus `*` last (`~~~`) after `import util.`, and exported-namespace members after `import util.Ns.`. Outside imports, `Ns.` offers a namespace’s declared members — including through a dotted `import util.Ns` binding, an `as` alias (`Shapes as S` → `S.`), and nested `A.B.` chains — and `System.` chains walk the member catalog at any depth (`System.io.Console.` → `print`, `input`; `System.process.` → `exit`, `args`, `Environment`). Known catalog names without a local declaration (`Console.`, `Math.`, `Stack.`) resolve straight to their member lists. Plain and type-position suggestions (after `: `, `extends`, `implements`, bare `let x = `, parameter annotations) scan **every open file**, so a type, function, import, or variable declared in another tab appears here too. Static catalog: `playground/completions.js`; declared-name/member scan and `importCompletions` in `playground.js`. |
+| **Monaco editor** | Microsoft’s VS Code editor core, **vendored** under `docs-site/playground/monaco/` (no CDN). Light/dark (`vs` / `vs-dark`), X Monarch highlighting, colourised matching bracket pairs, auto-close brackets/quotes, completions. Template `{expression}` interpolations are tokenized as real X expressions, including nested braces/templates and `{{`/`}}` literal-brace escapes. |
+| **Xterm.js terminal** | `@xterm/xterm` **6.0.0** + `@xterm/addon-fit` **0.11.0**, **vendored** under `docs-site/playground/xterm/` (no CDN). Renders the output pane as a real terminal (scrollback, selection/copy, ANSI handling). Program output and ANSI-coloured rustc-style diagnostics share the terminal; theme follows the docs light/dark palette and refits on pane resizes. |
+| **Completions** | **Ctrl+Space** (or as you type): keywords, types, builtins, snippets **plus names declared across all open playground files** (variables, parameters, functions, classes/interfaces/enums, imports). After `.` the member list is picked from the receiver’s inferred type: catalog members (`let s = "hi"` → string methods, `let xs = [1]` → list methods), **user-declared enum members and class/interface fields** (`Gender.`, `IParticipantValue.` — including types imported from another file), and **object-literal keys** for `object`-inferred variables. Inside an object-destructuring pattern (`let { | } = person`, `({ | } = person)`) the right-hand object/class field names are suggested (already-used keys are omitted), and typing at least `im` pins `import` above `implements`. Inside `import` the path completes: other open file names first after `import ` (sort order `0…`), then `System` and the static `System.…` paths (`System.io`, `System.utils.Math`, `System.concurrent.Lock`, … — `System.io.FileSystem` is omitted because the wasm build compiles it out), then that file’s exported declarations plus `*` last (`~~~`) after `import util.`, and exported-namespace members after `import util.Ns.`. Outside imports, `Ns.` offers a namespace’s declared members — including through a dotted `import util.Ns` binding, an `as` alias (`Shapes as S` → `S.`), and nested `A.B.` chains — and `System.` chains walk the member catalog at any depth (`System.io.Console.` → `print`, `input`; `System.process.` → `exit`, `args`, `Environment`). Known catalog names without a local declaration (`Console.`, `Math.`, `Stack.`) resolve straight to their member lists — including while typing a partial member (`Math.Inf` → `Math.Infinity`). Typing `Math` offers the module and accepting it auto-inserts `import System.utils.Math` when missing. Plain and type-position suggestions (after `: `, `extends`, `implements`, bare `let x = `, parameter annotations) scan **every open file**, so a type, function, import, or variable declared in another tab appears here too. Object/interface literals are shape-aware: a `UserDetails` return offers `name`/`gender`/`age`, `gender: ` offers `Gender.MALE`/`Gender.FEMALE`, and inside an interface body user-declared types sort first. Map literals (`object<string, UserDetails>`) suggest value fields inside each entry instead of treating top-level keys as fields. Static catalog: `playground/completions.js`; declared-name/member scan, shape resolution, and `importCompletions` in `playground.js`. |
 | **`x_lang::api`** | Thin Rust API (`run_files`, `format_source`, JSON encoding) in `src/api.rs`, exposed to the worker through the C-ABI in `src/wasm_api.rs`. By default it runs with the crate’s interpreter defaults; the playground’s **Config** panel edits a full `x.playground.toml` document as text, and the worker hands that string to `xrs_set_config` before every execute, so the browser parses and validates configuration with the same loader as the CLI (`config::config_from_str`) — including `strict_typing` enforcement via `run_files_with_config` → `src/strict_typing.rs` and the conservative static type pass in `src/type_checker.rs`. |
 
 ### How interpreter changes reach WASM
@@ -66,6 +67,10 @@ a rebuild always runs the new interpreter.
   and string contents preserved verbatim, and idempotent. If the file has a
   lex or parse error, the buffer is left unchanged and the error is shown in
   the output pane.
+- The **? Shortcuts** button in the editor header opens a **Help** modal
+  listing **Ctrl/Cmd+Enter** (run), **Ctrl/Cmd+S** (format),
+  **Ctrl/Cmd+Space** (completions), and **Esc** (close). It closes with
+  the × button, Esc, or a backdrop click, and returns focus to the button.
 - Drag the vertical splitter between the editor and the output pane.
 - Every launch starts clean on the **Hello, world** example — the playground
   no longer restores a previous session from `localStorage`. **Reset** at any
@@ -85,7 +90,7 @@ a rebuild always runs the new interpreter.
   on`), so the next run’s setting is visible without opening the dialog.
   The worker passes the saved text to `xrs_set_config` on every run, and
   the Rust side parses/validates it with the CLI’s loader. A malformed
-  document is refused and reported as an error block pointing at
+  document is refused and reported in the output terminal pointing at
   `x.toml:line:col`; `strict_typing = true` runs the same enforcement
   pass as the CLI (`src/strict_typing.rs`) and reports missing return
   types, parameter types and variable types with the reference’s exact
@@ -102,19 +107,21 @@ a rebuild always runs the new interpreter.
 - Windows narrower than 820px get a dismissible **wider-window** notice;
   the layout still stacks and remains usable after “Continue anyway”.
 - The strip under the output pane is reserved for **fatal errors** (WASM
-  boot failure, worker crash). Ordinary program errors stay in the
-  `#errors` box above it, rendered like the CLI’s rustc-style blocks:
-  `-->` location, the offending source line, a `^^^` caret, and any
-  `= note:` / `= help:` follow-ups the checker produced — **coloured the
-  way the CLI colours a TTY**: bold red `error` label and caret run,
-  bold blue `-->`/`|` gutter, bold cyan line number, red trailing
-  message, cyan `= note:` and green `= help:` (all contrast-checked
-  ≥ 4.5:1 on the red block in both themes). The three
-  surfaces are colour-coded in both themes: plain program output on the
-  neutral green-tinted console background, `#errors` on its own
-  red-tinted block, and the fatal bar as a heavier red strip with a
-  solid accent edge and a bold `Fatal —` prefix so it never reads like
-  an ordinary diagnostic.
+  boot failure, worker crash). Ordinary program errors are written into
+  the **Xterm.js terminal** after the program output, rendered like the
+  CLI’s rustc-style blocks: `-->` location, the offending source line, a
+  `^^^` caret, and any `= note:` / `= help:` follow-ups the checker
+  produced — **coloured the way the CLI colours a TTY**: bold red
+  `error` label and caret run, bold blue `-->`/`|` gutter, bold cyan
+  line number, red trailing message, cyan `= note:` and green
+  `= help:` (all contrast-checked ≥ 4.5:1 against the terminal
+  background in both themes). Plain output and diagnostics share the
+  same terminal surface on the neutral green-tinted console background;
+  the fatal bar stays a heavier red strip with a solid accent edge and a
+  bold `Fatal —` prefix so it never reads like an ordinary diagnostic.
+  The terminal is cleared on every run and supports scrollback,
+  selection and copy; diagnostic text is part of the terminal stream, so
+  it can be selected and copied with the rest of the output.
 
 Network, OS threads, and the **host filesystem** are not available inside
 the WebAssembly sandbox: `System.io.Network` and thread demos will not run
@@ -522,7 +529,7 @@ function main() {
 | `boolean`               | `true`                    | `true` / `false`                                                     |
 | `var`                   | `let var x = 5`           | accepts any value                                                    |
 | `any`                   | `let any x = 5`           | opt out of checking                                                  |
-| `object<K, V>`          | `object<string, integer>` | dictionary annotation, keys and values checked at runtime            |
+| `object<K, V>`          | `object<string, integer>` | dictionary annotation; keys/values checked statically and at runtime |
 | `Function` / `function` | `Function f`              | a function value (callbacks)                                         |
 | `null` / `undefined`    | `null`                    | two distinct "absent" values, printed as `null` and `undefined`      |
 
@@ -1329,7 +1336,9 @@ v y
 ```
 
 `range(start, end, step)` is an end-exclusive range you can iterate — it
-prints as `range(0, 5)` because it is a lazy sequence, not an array:
+prints as `range(0, 5)` because it is a lazy sequence, not an array. It is
+finite-only: bounds and step must be integers, so `range(1, Math.Infinity)`
+is rejected instead of creating an unbounded sequence:
 
 ```x range.x
 function main() {
@@ -4479,6 +4488,10 @@ golden-parses every program under `examples/`. One command runs everything:
 cargo test --release
 ```
 
+The release suite currently contains **3,468 tests** (3,409 passing,
+59 ignored), including generated expression matrices for numbers, strings,
+arrays, nullish/object behaviour, and Math/type operations.
+
 ### Continuous integration
 
 `.github/workflows/tests.yml` runs on every push and pull request to
@@ -4536,12 +4549,16 @@ unavailable the same program reports the `HttpException` and still runs its
 x run examples/oop_demo.x
 x run examples/rest_spread_demo.x
 x run examples/async_demo.x
+x run examples/async_eager_demo.x
 x run examples/thread_demo.x
+x run examples/lock_demo.x
 ```
 
 These examples demonstrate `new`, overloaded constructor dispatch, explicit
-`super` calls, rest/spread parameters and values, concurrent `Async.all`, and
-OS thread creation and joining.
+`super` calls, rest/spread parameters and values, eager `Async.all`,
+serialized `Thread.start` worker handles, and the re-entrant
+`System.concurrent.Lock` guard. The VM is single-threaded, so workers and
+async bodies run eagerly rather than in parallel.
 
 The multi-file [payment project](./examples/payment_project/) exercises the
 whole object model in one runnable program: an `interface` (`Gateway`), an
@@ -4798,12 +4815,13 @@ Implemented and currently demonstrated features:
 The interpreter executes code dynamically. `x run` applies the ported
 pre-execution checks first: the conservative static type pass in
 `src/type_checker.rs` rejects definite annotation/initializer, return,
-assignment, and call-argument mismatches, while `strict_typing` requires
-explicit annotations. The reference's full checker (generics, interface
-conformance, definite assignment, overloads) is not ported yet, so
-`x check` remains a lex/parse check and `x run` can still accept type
-errors the reference would reject. Runtime failures still stop execution
-at the point of failure.
+assignment, and call-argument mismatches, and checks object literals
+against `object<K, V>` and interface shapes (including `Object<T>` as
+`object<string, T>`), while `strict_typing` requires explicit annotations.
+The reference's full checker (generic classes, definite assignment,
+overloads) is not ported yet, so `x check` remains a lex/parse check and
+`x run` can still accept type errors the reference would reject. Runtime
+failures still stop execution at the point of failure.
 
 ### Diagnostics
 

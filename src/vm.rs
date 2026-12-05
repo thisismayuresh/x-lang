@@ -977,16 +977,14 @@ impl<'a> Vm<'a> {
             .proto
             .upvalues
             .get(slot as usize)
-            .map(|desc| desc.is_const())
-            .unwrap_or(false);
+            .is_some_and(crate::bytecode::UpvalueDesc::is_const);
         let name = frame
             .closure
             .proto
             .upvalues
             .get(slot as usize)
-            .map(|desc| desc.name())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("<upvalue {slot}>"));
+            .map(crate::bytecode::UpvalueDesc::name)
+            .map_or_else(|| format!("<upvalue {slot}>"), str::to_string);
         let cell = frame
             .closure
             .upvalues
@@ -1031,8 +1029,8 @@ impl<'a> Vm<'a> {
             self.globals.insert(key, value);
             return Ok(());
         }
-        if self.builtins.contains_key(&name) {
-            self.builtins.insert(name, value);
+        if let Some(slot) = self.builtins.get_mut(&name) {
+            *slot = value;
             return Ok(());
         }
         Err(self.fail_raw(XError::runtime(format!(
@@ -1374,11 +1372,7 @@ impl<'a> Vm<'a> {
         }
         let value = frame.result_override.unwrap_or(value);
         self.stack.truncate(frame.expr_base);
-        if self.frames.is_empty() {
-            self.stack.push(value);
-        } else {
-            self.stack.push(value);
-        }
+        self.stack.push(value);
         Ok(())
     }
 
@@ -1898,13 +1892,13 @@ impl<'a> Vm<'a> {
         let mut result = ObjectMap::new();
         for (key, value) in entries {
             let pair = Value::array(vec![x_collections::key_to_value(&key), value.clone()]);
-            if let Ok(mapped) = self.call_callback(mapper.clone(), vec![pair], "HashMap.map") {
-                if let Value::Array(mapped) = mapped {
-                    let mapped = mapped.borrow();
-                    if mapped.len() == 2 {
-                        let entry_key = ObjectKey::Str(Rc::from(x_collections::py_str(&mapped[0])));
-                        result.set(entry_key, mapped[1].clone());
-                    }
+            if let Ok(Value::Array(mapped)) =
+                self.call_callback(mapper.clone(), vec![pair], "HashMap.map")
+            {
+                let mapped = mapped.borrow();
+                if mapped.len() == 2 {
+                    let entry_key = ObjectKey::Str(Rc::from(x_collections::py_str(&mapped[0])));
+                    result.set(entry_key, mapped[1].clone());
                 }
             }
         }
@@ -2020,8 +2014,8 @@ impl<'a> Vm<'a> {
         Ok(map.borrow().get(&key).cloned().unwrap_or(Value::Null))
     }
 
-    /// `LinkedList.groupBy(fn)` — a fresh HashMap keyed by `str(fn(item))`.
-    /// Unlike the HashMap callbacks, failures here propagate.
+    /// `LinkedList.groupBy(fn)` — a fresh `HashMap` keyed by `str(fn(item))`.
+    /// Unlike the `HashMap` callbacks, failures here propagate.
     fn linkedlist_group_by(&mut self, data: &Value, args: &[Value]) -> Result<Value, Unwind> {
         let items = x_collections::seq_items(data).ok_or_else(|| {
             self.fail(XError::runtime(
@@ -2097,7 +2091,7 @@ impl<'a> Vm<'a> {
         ]))
     }
 
-    /// Every PriorityQueue method: the heap layout mirrors the
+    /// Every `PriorityQueue` method: the heap layout mirrors the
     /// reference's `{"heap", "comparator", "mode"}` dict, and a custom
     /// comparator re-enters the VM during sift and sort.
     fn priorityqueue_call(
@@ -2601,17 +2595,16 @@ impl<'a> Vm<'a> {
             }
             Some(ClassParent::Global(name)) => {
                 let value = self.read_global(name)?;
-                match value {
-                    Value::Class(class) => Some(class),
-                    _ => {
-                        let raw = class_proto
-                            .parent_name
-                            .clone()
-                            .unwrap_or_else(|| name.clone());
-                        return Err(self.fail(XError::runtime(format!(
-                            "Parent type '{raw}' is not a class"
-                        ))));
-                    }
+                if let Value::Class(class) = value {
+                    Some(class)
+                } else {
+                    let raw = class_proto
+                        .parent_name
+                        .clone()
+                        .unwrap_or_else(|| name.clone());
+                    return Err(self.fail(XError::runtime(format!(
+                        "Parent type '{raw}' is not a class"
+                    ))));
                 }
             }
             None => None,
@@ -2661,7 +2654,7 @@ impl<'a> Vm<'a> {
             };
             let binding = Rc::new(MethodBinding {
                 closure,
-                visibility: method.visibility.clone(),
+                visibility: method.visibility,
                 is_static: method.is_static,
                 is_constructor: method.is_constructor,
                 is_final: method.is_final,
@@ -2680,7 +2673,7 @@ impl<'a> Vm<'a> {
             let binding = Rc::new(FieldBinding {
                 name: Rc::from(field.name.clone().into_boxed_str()),
                 init,
-                visibility: field.visibility.clone(),
+                visibility: field.visibility,
                 is_static: field.is_static,
                 is_final: field.is_final,
                 type_name: field.type_name.clone(),
@@ -2866,7 +2859,7 @@ impl<'a> Vm<'a> {
             if self.frames.len() <= floor {
                 // Recover the caller's fault site: the Call instruction
                 // that pushed this frame sits just before its ip.
-                let caller_ip = self.frames.last().map(|frame| frame.ip).unwrap_or(0);
+                let caller_ip = self.frames.last().map_or(0, |frame| frame.ip);
                 if caller_ip > 0 {
                     self.op_ip = caller_ip - 1;
                 }
@@ -2950,10 +2943,7 @@ impl<'a> Vm<'a> {
                     .stack
                     .borrow()
                     .clone()
-                    .map(Value::string)
-                    // The reference's `XExceptionValue.stack` defaults to
-                    // `""`, so `.stack` is never `null` on a wrapped error.
-                    .unwrap_or_else(|| Value::string(""))),
+                    .map_or_else(|| Value::string(""), Value::string)),
                 _ => Err(XError::runtime(format!(
                     "{} has no property '{name}'",
                     exception.name
@@ -2989,7 +2979,7 @@ impl<'a> Vm<'a> {
                             .as_ref()
                             .is_some_and(|owner| owner.allows(binding.visibility, access));
                         if !allowed {
-                            denied = Some(binding.visibility.clone());
+                            denied = Some(binding.visibility);
                             let _ = requester_owner;
                             continue;
                         }
@@ -3005,7 +2995,7 @@ impl<'a> Vm<'a> {
                         if let Some(visibility) = denied {
                             return Err(XError::runtime(format!(
                                 "Cannot access {} method '{}.{name}'",
-                                visibility_noun(&visibility),
+                                visibility_noun(visibility),
                                 instance.class.name
                             )));
                         }
@@ -3046,7 +3036,7 @@ impl<'a> Vm<'a> {
                         .as_ref()
                         .is_some_and(|owner| owner.allows(binding.visibility, access));
                     if !allowed {
-                        denied = Some(binding.visibility.clone());
+                        denied = Some(binding.visibility);
                         continue;
                     }
                     let owner = owner.unwrap_or_else(|| Rc::clone(&super_value.parent_class));
@@ -3061,7 +3051,7 @@ impl<'a> Vm<'a> {
                     if let Some(visibility) = denied {
                         return Err(XError::runtime(format!(
                             "Cannot access {} method '{}.{name}'",
-                            visibility_noun(&visibility),
+                            visibility_noun(visibility),
                             super_value.parent_class.name
                         )));
                     }
@@ -3279,7 +3269,7 @@ impl<'a> Vm<'a> {
                 if !owner.allows(method.visibility, access) {
                     return Err(XError::runtime(format!(
                         "Cannot access {} method '{}.{name}'",
-                        visibility_noun(&method.visibility),
+                        visibility_noun(method.visibility),
                         owner.name
                     )));
                 }
@@ -3640,7 +3630,7 @@ impl<'a> Vm<'a> {
             }
             Value::Array(items) => index
                 .as_numeric()
-                .and_then(|numeric| numeric.as_int())
+                .and_then(crate::runtime::Numeric::as_int)
                 .is_some_and(|offset| {
                     let offset = if offset < 0 {
                         items.borrow().len() as i64 + offset
@@ -4084,9 +4074,8 @@ impl<'a> Vm<'a> {
                         .map(|step| frame.closure.proto.names[*step as usize].clone())
                         .collect()
                 };
-                let mut current = match self.lookup_global(&names[0]) {
-                    Some(value) => value,
-                    None => return Ok(None),
+                let Some(mut current) = self.lookup_global(&names[0]) else {
+                    return Ok(None);
                 };
                 for name in &names[1..] {
                     current = match self.get_member(&current, name, None) {
@@ -4186,12 +4175,9 @@ impl<'a> Vm<'a> {
             self.stack.push(Value::Null);
             return Ok(());
         }
-        let main = match self.globals.get("main").cloned() {
-            Some(main) => main,
-            None => {
-                self.stack.push(Value::Null);
-                return Ok(());
-            }
+        let Some(main) = self.globals.get("main").cloned() else {
+            self.stack.push(Value::Null);
+            return Ok(());
         };
         let candidates: Vec<Value> = match main {
             Value::Function(closure) => vec![Value::Function(closure)],
@@ -4388,7 +4374,7 @@ fn exception_from_error(error: &XError) -> Value {
     *exception.stack.borrow_mut() = error
         .location
         .as_ref()
-        .map(|location| location.source_stack());
+        .map(crate::runtime::Location::source_stack);
     Value::Exception(Rc::new(exception))
 }
 
@@ -4406,35 +4392,32 @@ fn exception_matches(value: &Value, types: Option<&str>) -> bool {
     if requested.is_empty() {
         return true;
     }
-    match value {
-        Value::Exception(exception) => {
-            let mut current = Some(exception.name.as_str());
-            while let Some(name) = current {
-                if requested.iter().any(|wanted| *wanted == name) {
-                    return true;
-                }
-                current = EXCEPTION_PARENTS
-                    .iter()
-                    .find(|(child, _)| *child == name)
-                    .map(|(_, parent)| *parent);
-            }
-            false
-        }
-        _ => {
-            if requested.iter().any(|wanted| *wanted == "Throwable") {
+    if let Value::Exception(exception) = value {
+        let mut current = Some(exception.name.as_str());
+        while let Some(name) = current {
+            if requested.contains(&name) {
                 return true;
             }
-            if let Value::Instance(instance) = value {
-                let mut current = Some(Rc::clone(&instance.class));
-                while let Some(class) = current {
-                    if requested.iter().any(|wanted| *wanted == class.name) {
-                        return true;
-                    }
-                    current = class.parent.clone();
-                }
-            }
-            false
+            current = EXCEPTION_PARENTS
+                .iter()
+                .find(|(child, _)| *child == name)
+                .map(|(_, parent)| *parent);
         }
+        false
+    } else {
+        if requested.contains(&"Throwable") {
+            return true;
+        }
+        if let Value::Instance(instance) = value {
+            let mut current = Some(Rc::clone(&instance.class));
+            while let Some(class) = current {
+                if requested.iter().any(|wanted| *wanted == class.name) {
+                    return true;
+                }
+                current = class.parent.clone();
+            }
+        }
+        false
     }
 }
 
@@ -4447,7 +4430,7 @@ fn member_noun(visibility: Visibility, is_static: bool) -> &'static str {
     }
 }
 
-fn visibility_noun(visibility: &Visibility) -> &'static str {
+fn visibility_noun(visibility: Visibility) -> &'static str {
     match visibility {
         Visibility::Private => "private",
         Visibility::Protected => "protected",
@@ -4544,10 +4527,10 @@ fn make_iterator(value: Value, mode: u8) -> Result<IteratorState, XError> {
                     let heap_key = ObjectKey::Str(Rc::from("heap"));
                     let heap = {
                         let borrowed = map.borrow();
-                        if !borrowed.contains(&heap_key) {
-                            None
-                        } else {
+                        if borrowed.contains(&heap_key) {
                             borrowed.get(&heap_key).cloned()
+                        } else {
+                            None
                         }
                     };
                     if let Some(Value::Array(items)) = heap {
@@ -4646,15 +4629,11 @@ fn iterator_has_next(iterator: &Rc<RefCell<IteratorState>>) -> bool {
             current,
             stop,
             step,
-        } => {
-            if *step > 0 {
-                current < stop
-            } else if *step < 0 {
-                current > stop
-            } else {
-                false
-            }
-        }
+        } => match (*step).cmp(&0) {
+            Ordering::Greater => current < stop,
+            Ordering::Less => current > stop,
+            Ordering::Equal => false,
+        },
     }
 }
 
@@ -4683,12 +4662,10 @@ fn iterator_next(iterator: &Rc<RefCell<IteratorState>>) -> Option<Value> {
             stop,
             step,
         } => {
-            let in_range = if *step > 0 {
-                current < stop
-            } else if *step < 0 {
-                current > stop
-            } else {
-                false
+            let in_range = match (*step).cmp(&0) {
+                Ordering::Greater => current < stop,
+                Ordering::Less => current > stop,
+                Ordering::Equal => false,
             };
             if !in_range {
                 return None;
@@ -5393,21 +5370,19 @@ fn make_native(
 pub fn describe_unwind(unwind: &Unwind, source: &str) -> Option<Diagnostic> {
     match unwind {
         Unwind::Fail(error) => {
-            let display = if error.exception_name != "RuntimeException" {
-                if error.exception_name == "ArithmeticException"
-                    && error.message.contains("Division by zero")
-                {
-                    "Cannot divide by zero"
-                } else {
-                    error.exception_name.as_str()
-                }
-            } else {
+            let display = if error.exception_name == "RuntimeException" {
                 // Plain RuntimeException: message only, no prefix.
                 return error
                     .location
                     .as_ref()
                     .map(|location| diagnostic_for(&error.message, location, source))
                     .or_else(|| Some(Diagnostic::error(error.message.clone(), Span::at(0, 0))));
+            } else if error.exception_name == "ArithmeticException"
+                && error.message.contains("Division by zero")
+            {
+                "Cannot divide by zero"
+            } else {
+                error.exception_name.as_str()
             };
             let message = format!("{display}: {}", error.message);
             Some(match &error.location {

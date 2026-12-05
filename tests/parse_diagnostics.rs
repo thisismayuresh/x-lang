@@ -44,11 +44,17 @@ fn multi(source: &str) -> Vec<(u32, u32, String)> {
 }
 
 fn positions(errors: &[(u32, u32, String)]) -> Vec<(u32, u32)> {
-    errors.iter().map(|(line, column, _)| (*line, *column)).collect()
+    errors
+        .iter()
+        .map(|(line, column, _)| (*line, *column))
+        .collect()
 }
 
 fn messages(errors: &[(u32, u32, String)]) -> Vec<&str> {
-    errors.iter().map(|(_, _, message)| message.as_str()).collect()
+    errors
+        .iter()
+        .map(|(_, _, message)| message.as_str())
+        .collect()
 }
 
 /// Strict parse (no recovery) — the reference's `recover=False`.
@@ -120,23 +126,27 @@ int function main() {
 
 #[test]
 fn identical_diagnostics_are_reported_once() {
-    let errors = multi("function main() {
+    let errors = multi(
+        "function main() {
     foo(
 , 1);
     return 0;
 }
-");
+",
+    );
     assert_eq!(errors.len(), 1);
     assert_eq!(positions(&errors), [(3, 1)]);
 }
 
 #[test]
 fn broken_statements_on_one_line_each_report_an_error() {
-    let errors = multi("function main() {
+    let errors = multi(
+        "function main() {
     foo(1 + ) let b = ;
     return 0;
 }
-");
+",
+    );
     assert_eq!(positions(&errors), [(2, 13), (2, 23)]);
     assert_eq!(errors.len(), 2);
     assert_ne!(errors[0].2, errors[1].2);
@@ -144,11 +154,13 @@ fn broken_statements_on_one_line_each_report_an_error() {
 
 #[test]
 fn three_broken_statements_on_one_line_each_report_an_error() {
-    let errors = multi("function main() {
+    let errors = multi(
+        "function main() {
     print(1 + ); print(2 + ); print(3 + );
     return 0;
 }
-");
+",
+    );
     assert_eq!(positions(&errors), [(2, 15), (2, 28), (2, 41)]);
 }
 
@@ -167,7 +179,10 @@ function main() { let x = ; return 0; }
     assert_eq!(positions(&errors), [(3, 13), (4, 13), (7, 27)]);
     for message in messages(&errors) {
         assert!(!message.contains("Expected '}'"), "{message}");
-        assert!(!message.contains("Expected ';' after expression"), "{message}");
+        assert!(
+            !message.contains("Expected ';' after expression"),
+            "{message}"
+        );
     }
 }
 
@@ -186,7 +201,10 @@ function main() {
     );
     assert_eq!(positions(&errors), [(3, 18), (6, 13)]);
     for message in messages(&errors) {
-        assert!(!message.contains("Expected ';' after expression"), "{message}");
+        assert!(
+            !message.contains("Expected ';' after expression"),
+            "{message}"
+        );
     }
 }
 
@@ -209,12 +227,14 @@ function main() {
 
 #[test]
 fn object_literal_errors_report_once_per_object() {
-    let errors = multi("function main() {
+    let errors = multi(
+        "function main() {
     let o = { a: , b: 2 };
     let p = { c: , d: 4 };
     return 0;
 }
-");
+",
+    );
     assert_eq!(positions(&errors), [(2, 18), (3, 18)]);
 }
 
@@ -304,9 +324,21 @@ function main() {
 ",
     );
     let lines: Vec<u32> = errors.iter().map(|(line, _, _)| *line).collect();
-    assert_eq!(lines.iter().filter(|line| **line == 4).count(), 1, "{errors:?}");
-    assert_eq!(lines.iter().filter(|line| **line == 5).count(), 1, "{errors:?}");
-    assert_eq!(lines.iter().filter(|line| **line == 7).count(), 1, "{errors:?}");
+    assert_eq!(
+        lines.iter().filter(|line| **line == 4).count(),
+        1,
+        "{errors:?}"
+    );
+    assert_eq!(
+        lines.iter().filter(|line| **line == 5).count(),
+        1,
+        "{errors:?}"
+    );
+    assert_eq!(
+        lines.iter().filter(|line| **line == 7).count(),
+        1,
+        "{errors:?}"
+    );
     assert_eq!(errors.len(), 3, "{errors:?}");
 }
 
@@ -365,15 +397,19 @@ fn missing_let_for_array_type_declaration() {
 
 #[test]
 fn missing_let_inside_function_keeps_other_statements_parseable() {
-    let errors = multi("function main() {
+    let errors = multi(
+        "function main() {
     Foo bar;
     let x = 1;
     return 0;
 }
-");
+",
+    );
     assert_eq!(errors.len(), 1);
     assert!(
-        errors[0].2.contains("Declarations must start with 'let' or 'const'"),
+        errors[0]
+            .2
+            .contains("Declarations must start with 'let' or 'const'"),
         "{:?}",
         errors[0].2
     );
@@ -381,7 +417,8 @@ fn missing_let_inside_function_keeps_other_statements_parseable() {
 
 #[test]
 fn ordinary_expressions_are_not_flagged() {
-    let errors = multi("function main() {
+    let errors = multi(
+        "function main() {
     a = 1;
     foo();
     a.b.c();
@@ -389,18 +426,20 @@ fn ordinary_expressions_are_not_flagged() {
     let values = [1, 2];
     return 0;
 }
-");
+",
+    );
     assert_eq!(errors, []);
 }
 
 #[test]
 fn missing_keyword_raises_in_non_recovery_mode() {
-    let error = strict("UserAccount account = new UserAccount(1);")
-        .expect_err("expected a parse error");
+    let error =
+        strict("UserAccount account = new UserAccount(1);").expect_err("expected a parse error");
     assert_eq!(error.span.start.line, 1);
     assert_eq!(error.span.start.column, 13);
     assert!(
-        error.message
+        error
+            .message
             .contains("Declarations must start with 'let' or 'const'"),
         "{}",
         error.message
@@ -641,7 +680,10 @@ fn template_double_braces_escape_literal_braces() {
 
 fn assert_reports_depth_error(source: &str) {
     match strict(source) {
-        Ok(program) => panic!("expected a depth error, parsed {} declarations", program.declarations.len()),
+        Ok(program) => panic!(
+            "expected a depth error, parsed {} declarations",
+            program.declarations.len()
+        ),
         Err(error) => {
             assert_eq!(error.message, "Program is nested too deeply to parse");
             assert_eq!(error.span.start.line, 1);
@@ -662,7 +704,11 @@ fn deep_brackets_report_a_positioned_diagnostic() {
 
 #[test]
 fn deep_object_literals_report_a_positioned_diagnostic() {
-    assert_reports_depth_error(&format!("let a = {}1{};", "{a: ".repeat(500), "}".repeat(500)));
+    assert_reports_depth_error(&format!(
+        "let a = {}1{};",
+        "{a: ".repeat(500),
+        "}".repeat(500)
+    ));
 }
 
 // rust bug: a deep unary chain (`!`×2000) overflows the parser stack
@@ -695,7 +741,11 @@ fn recovery_mode_records_the_depth_error_once() {
     let depth_count = parser
         .errors()
         .iter()
-        .filter(|error| error.message.contains("Program is nested too deeply to parse"))
+        .filter(|error| {
+            error
+                .message
+                .contains("Program is nested too deeply to parse")
+        })
         .count();
     assert_eq!(depth_count, 1);
 }
@@ -760,15 +810,18 @@ fn one_hundred_thousand_character_line_parses() {
     // exercising a very long single-line expression.
     let terms: Vec<String> = (0..8_000).map(|index| index.to_string()).collect();
     let source = format!("let a = {};", terms.join(" + "));
-    assert!(source.len() < 64_000, "probe source too large: {}", source.len());
+    assert!(
+        source.len() < 64_000,
+        "probe source too large: {}",
+        source.len()
+    );
     let program = strict(&source).expect("long line should parse");
     assert_eq!(program.declarations.len(), 1);
 }
 
 #[test]
 fn nested_templates_still_parse() {
-    let program = strict("let a = `x{ `y{ `z{1}` }` }z`;")
-        .expect("nested templates should parse");
+    let program = strict("let a = `x{ `y{ `z{1}` }` }z`;").expect("nested templates should parse");
     assert_eq!(program.declarations.len(), 1);
 }
 

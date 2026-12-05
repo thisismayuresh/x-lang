@@ -178,8 +178,7 @@ fn write_string(out: &mut String, value: &str) {
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
             ch if (ch as u32) < 0x20 => {
-                write!(out, "\\u{:04x}", u32::from(ch))
-                    .expect("writing to a String cannot fail");
+                write!(out, "\\u{:04x}", u32::from(ch)).expect("writing to a String cannot fail");
             }
             ch => out.push(ch),
         }
@@ -200,10 +199,7 @@ pub fn parse(input: &str) -> Result<Json, String> {
     let value = parser.value()?;
     parser.whitespace();
     if parser.position != parser.bytes.len() {
-        return Err(format!(
-            "trailing data at byte {}",
-            parser.position
-        ));
+        return Err(format!("trailing data at byte {}", parser.position));
     }
     Ok(value)
 }
@@ -322,9 +318,7 @@ impl Parser<'_> {
                                 let combined = 0x1_0000
                                     + (u32::from(code - 0xD800) << 10)
                                     + u32::from(low.wrapping_sub(0xDC00));
-                                out.push(
-                                    char::from_u32(combined).unwrap_or('\u{FFFD}'),
-                                );
+                                out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
                             } else {
                                 out.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
                             }
@@ -353,8 +347,8 @@ impl Parser<'_> {
                 .ok_or_else(|| "truncated \\u escape".to_string())?,
         )
         .map_err(|_| "invalid \\u escape".to_string())?;
-        let code = u16::from_str_radix(text, 16)
-            .map_err(|_| format!("invalid \\u escape {text:?}"))?;
+        let code =
+            u16::from_str_radix(text, 16).map_err(|_| format!("invalid \\u escape {text:?}"))?;
         self.position = end;
         Ok(code)
     }
@@ -417,10 +411,7 @@ mod tests {
     fn round_trips_a_typical_response() {
         let source = r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"hoverProvider":true}}}"#;
         let value = parse(source).expect("parses");
-        assert_eq!(
-            value.get_str("jsonrpc"),
-            Some("2.0")
-        );
+        assert_eq!(value.get_str("jsonrpc"), Some("2.0"));
         assert_eq!(
             value
                 .get("result")

@@ -33,3 +33,33 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
 similar_names = "allow"
+# Numeric casts are deliberate in a bytecode interpreter (arity/indices are
+# range-checked at the language boundary; float formatting mirrors the
+# reference). Splitting every cast into try_from would obscure the VM code.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+# Large interpreter/dispatch functions are intentionally kept together.
+too_many_lines = "allow"
+# Diagnostic/type shapes are clearer inline than behind one-use aliases.
+type_complexity = "allow"
+# VM/helper methods stay grouped on their owning impl for symmetry even when
+# a particular method does not read `self`.
+unused_self = "allow"
+# Values at the interpreter boundary are intentionally taken by value; call
+# sites already decide when to clone.
+needless_pass_by_value = "allow"
+too_many_arguments = "allow"
+# Exact float equality is language semantics (`===`, NaN rules), not an
+# accidental epsilon-free comparison.
+float_cmp = "allow"
+# Kept separate to document distinct language cases even when bodies match.
+match_same_arms = "allow"
+# `clone_from` would force borrow-pattern rewrites in class-chain walks.
+assigning_clones = "allow"
+# A few methods keep `Result`/`Ok(())` signatures for symmetry with their
+# opcode/call-site neighbours even when the current body cannot fail.
+unnecessary_wraps = "allow"
+# `.x` source suffixes are compared exactly; X filenames are case-sensitive.
+case_sensitive_file_extension_comparisons = "allow"

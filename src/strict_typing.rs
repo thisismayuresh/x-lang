@@ -355,7 +355,9 @@ fn member_noun(modifiers: &Modifiers) -> &'static str {
 fn capitalize(text: &str) -> String {
     let mut characters = text.chars();
     match characters.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + &characters.as_str().to_lowercase(),
+        Some(first) => {
+            first.to_uppercase().collect::<String>() + &characters.as_str().to_lowercase()
+        }
         None => String::new(),
     }
 }

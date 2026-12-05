@@ -195,11 +195,11 @@ print(null ?? true ? "a" : "b");
 #[test]
 fn ternary_branches_absorb_coalesce() {
     ok(
-        r#"
+        r"
 print(true ? 1 : 0 ?? 2);
 print(false ? 1 : 0 ?? 2);
 print(true ? null : 5 ?? 9);
-"#,
+",
         &["1", "0", "null"],
     );
 }

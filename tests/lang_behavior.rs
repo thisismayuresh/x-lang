@@ -27,11 +27,7 @@ fn run_args(source: &str, args: &[&str]) -> api::RunResult {
 /// Run `source` and assert it succeeds with exactly `expected` stdout lines.
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -97,16 +93,8 @@ function main() {
 }
 ",
         &[
-            "object",
-            "string",
-            "number",
-            "number",
-            "boolean",
-            "object",
-            "Array",
-            "function",
-            "function",
-            "object",
+            "object", "string", "number", "number", "boolean", "object", "Array", "function",
+            "function", "object",
         ],
     );
 }
@@ -140,23 +128,22 @@ function main() {
 }
 ",
         &[
-            "function",
-            "function",
-            "function",
-            "function",
-            "function",
-            "function",
-            "method",
-            "method",
-            "method",
+            "function", "function", "function", "function", "function", "function", "method",
+            "method", "method",
         ],
     );
 }
 
 #[test]
 fn type_of_requires_exactly_one_argument() {
-    err("function main() { typeOf(); }", "typeOf expects one argument");
-    err("function main() { typeOf(1, 2); }", "typeOf expects one argument");
+    err(
+        "function main() { typeOf(); }",
+        "typeOf expects one argument",
+    );
+    err(
+        "function main() { typeOf(1, 2); }",
+        "typeOf expects one argument",
+    );
 }
 
 #[test]
@@ -1383,10 +1370,7 @@ int function main()
 ";
     let result = run(source);
     assert!(result.ok, "errors: {:?}", result.errors);
-    assert_eq!(
-        result.output,
-        ["4", "sample", "2", "true", "2", "2"]
-    );
+    assert_eq!(result.output, ["4", "sample", "2", "true", "2", "2"]);
     assert_eq!(result.exit_code, Some(4));
 }
 
@@ -2028,10 +2012,10 @@ fn caught_exceptions_stamp_the_throw_site_on_stack() {
     ok(
         "function main() {\n    try { throw Exception(\"x\"); } catch (e) { print(\"caught:[\" + e.stack + \"]\"); }\n    let fresh = Exception(\"x\");\n    print(\"fresh:[\" + fresh.stack + \"]\");\n    let factory = RuntimeException(\"y\");\n    print(\"factory:[\" + factory.stack + \"]\");\n    try { throw factory; } catch (e2) { print(\"shared:[\" + factory.stack + \"]\"); }\n}",
         &[
-    "caught:[at main.x:2:17]",
-    "fresh:[]",
-    "factory:[]",
-    "shared:[at main.x:7:17]",
+            "caught:[at main.x:2:17]",
+            "fresh:[]",
+            "factory:[]",
+            "shared:[at main.x:7:17]",
         ],
     );
 }

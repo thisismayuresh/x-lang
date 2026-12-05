@@ -25,7 +25,7 @@ pub enum InterpolationStatus {
 ///
 /// The reference walks nested templates with mutual recursion and lets its
 /// interpreter's recursion limit abort the scan, which for the suite's
-/// `"{\`y" * n` source trips at `n == 498`.  The frames tracked here line up
+/// nested-template stress source trips at `n == 498`.  The frames tracked here line up
 /// one-for-one with those Python frames, so the same budget reproduces the
 /// reference's `Template literals are nested too deeply` boundary instead of
 /// scanning the whole input and reporting a merely unterminated template.

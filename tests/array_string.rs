@@ -16,11 +16,7 @@ fn run(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -199,13 +195,7 @@ function main() {
     print([1, 2, 3, 4].slice(1, -1));
 }
 ",
-        &[
-            "[1, 2, 3, 4]",
-            "[2, 3, 4]",
-            "[2, 3]",
-            "[3, 4]",
-            "[2, 3]",
-        ],
+        &["[1, 2, 3, 4]", "[2, 3, 4]", "[2, 3]", "[3, 4]", "[2, 3]"],
     );
 }
 
@@ -242,9 +232,7 @@ function main() {
     print([].isEmpty());
 }
 ",
-        &[
-            "1", "3", "false", "[]", "true", "null", "null", "true",
-        ],
+        &["1", "3", "false", "[]", "true", "null", "null", "true"],
     );
 }
 
@@ -337,8 +325,14 @@ function main() {
 
 #[test]
 fn map_rejects_missing_or_invalid_callback() {
-    err("function main() {\n    [1].map();\n}", "Array.map expects a callback function");
-    err("function main() {\n    [1].map(5);\n}", "Array.map callback must be a function");
+    err(
+        "function main() {\n    [1].map();\n}",
+        "Array.map expects a callback function",
+    );
+    err(
+        "function main() {\n    [1].map(5);\n}",
+        "Array.map callback must be a function",
+    );
     err(
         "function main() {\n    [1].filter();\n}",
         "Array.filter expects a callback function",
@@ -363,8 +357,14 @@ function main() {
 
 #[test]
 fn index_of_contains_and_join_reject_bad_arguments() {
-    err("function main() {\n    [1].indexOf();\n}", "Array.indexOf expects a value argument");
-    err("function main() {\n    [1].concat(5);\n}", "Array.concat expects an array argument");
+    err(
+        "function main() {\n    [1].indexOf();\n}",
+        "Array.indexOf expects a value argument",
+    );
+    err(
+        "function main() {\n    [1].concat(5);\n}",
+        "Array.concat expects an array argument",
+    );
     err(
         "function main() {\n    [1].join(5);\n}",
         "Array.join separator must be a string",
@@ -397,8 +397,14 @@ function main() {
 
 #[test]
 fn no_argument_array_methods_reject_arguments() {
-    err("function main() {\n    [1].first(2);\n}", "Array.first expects no arguments");
-    err("function main() {\n    [1].clear(2);\n}", "Array.clear expects no arguments");
+    err(
+        "function main() {\n    [1].first(2);\n}",
+        "Array.first expects no arguments",
+    );
+    err(
+        "function main() {\n    [1].clear(2);\n}",
+        "Array.clear expects no arguments",
+    );
 }
 
 // ── string methods ─────────────────────────────────────────────────────
@@ -597,14 +603,7 @@ function main() {
     print(\"abc\".toString());
 }
 ",
-        &[
-            "true",
-            "false",
-            "[a, b, c]",
-            "[h, é, l, l, o]",
-            "3",
-            "abc",
-        ],
+        &["true", "false", "[a, b, c]", "[h, é, l, l, o]", "3", "abc"],
     );
 }
 

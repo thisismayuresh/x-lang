@@ -127,6 +127,60 @@ window.X_PLAYGROUND_EXAMPLES = [
     ].join("\n")
   },
   {
+    id: "threads-locks",
+    label: "Threads & locks",
+    code: [
+      "import System.concurrent.Thread",
+      "",
+      "let integer counter = 0;",
+      "let System.concurrent.Lock guard = System.concurrent.Lock();",
+      "",
+      "integer function bump() {",
+      "    for (integer i in range(0, 1000)) {",
+      "        guard.lock();",
+      "        counter = counter + 1;",
+      "        guard.unlock();",
+      "    }",
+      "    return 0;",
+      "}",
+      "",
+      "function main() {",
+      "    print(guard.isLocked());",
+      "    let ThreadHandle first = Thread.start(bump, []);",
+      "    let ThreadHandle second = Thread.start(bump, []);",
+      "    first.join();",
+      "    second.join();",
+      "    print(counter);",
+      "    print(guard.isLocked());",
+      "}"
+    ].join("\n")
+  },
+  {
+    id: "async",
+    label: "Async/await",
+    code: [
+      "import System.concurrent.Async",
+      "",
+      "async string function label(string text) {",
+      "    return \"ready: \" + text;",
+      "}",
+      "",
+      "async any function main() {",
+      "    print(\"Starting eager async work.\");",
+      "",
+      "    let string[] labels = await Async.all([",
+      "        label(\"first\"),",
+      "        label(\"second\"),",
+      "        label(\"third\")",
+      "    ]);",
+      "",
+      "    for (string label in labels) {",
+      "        print(label);",
+      "    }",
+      "}"
+    ].join("\n")
+  },
+  {
     id: "errors",
     label: "Type error demo",
     code: [

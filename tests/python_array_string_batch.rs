@@ -27,11 +27,7 @@ fn run(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -77,7 +73,7 @@ function main() {
 #[test]
 fn pop_removes_last() {
     ok(
-        r#"
+        r"
 function main() {
     let a = [1, 2, 3];
     print(a.pop());
@@ -87,7 +83,7 @@ function main() {
     print(single.pop());
     print(single);
 }
-"#,
+",
         &["3", "[1, 2]", "2", "9", "[]"],
     );
 }
@@ -95,14 +91,14 @@ function main() {
 #[test]
 fn add_appends_single_values() {
     ok(
-        r#"
+        r"
 function main() {
     let a = [];
     a.add(1);
     a.add(2);
     print(a);
 }
-"#,
+",
         &["[1, 2]"],
     );
 }
@@ -110,7 +106,7 @@ function main() {
 #[test]
 fn array_slice_out_of_range() {
     ok(
-        r#"
+        r"
 function main() {
     let a = [1, 2, 3, 4];
     print(a.slice(5));
@@ -120,22 +116,15 @@ function main() {
     print(a.slice(null, null));
     print(a.slice(0, 100));
 }
-"#,
-        &[
-            "[]",
-            "[1, 2]",
-            "[]",
-            "[]",
-            "[1, 2, 3, 4]",
-            "[1, 2, 3, 4]",
-        ],
+",
+        &["[]", "[1, 2]", "[]", "[]", "[1, 2, 3, 4]", "[1, 2, 3, 4]"],
     );
 }
 
 #[test]
 fn array_concat_is_independent() {
     ok(
-        r#"
+        r"
 function main() {
     let a = [1, 2];
     let b = a.concat([3, 4]);
@@ -146,7 +135,7 @@ function main() {
     print(b);
     print([].concat([]));
 }
-"#,
+",
         &["[1, 2]", "[1, 2, 3, 4]", "[1, 2, 9]", "[1, 2, 3, 4]", "[]"],
     );
 }
@@ -201,7 +190,7 @@ function main() {
 #[test]
 fn array_reverse_empty_and_single() {
     ok(
-        r#"
+        r"
 function main() {
     let empty = [];
     print(empty.reverse());
@@ -212,7 +201,7 @@ function main() {
     print(a);
     print(r);
 }
-"#,
+",
         &["[]", "[7]", "[4, 3, 2, 1]", "[4, 3, 2, 1]"],
     );
 }
@@ -242,7 +231,7 @@ function main() {
 #[test]
 fn array_first_last_after_mutation() {
     ok(
-        r#"
+        r"
 function main() {
     let a = [5];
     print(a.first());
@@ -253,7 +242,7 @@ function main() {
     print([null].isEmpty());
     print([0].isEmpty());
 }
-"#,
+",
         &["5", "5", "5", "6", "false", "false"],
     );
 }
@@ -261,7 +250,7 @@ function main() {
 #[test]
 fn array_aliases_share_storage() {
     ok(
-        r#"
+        r"
 function main() {
     let a = [1];
     let b = a;
@@ -271,7 +260,7 @@ function main() {
     print(b);
     print(a.length);
 }
-"#,
+",
         &["[1, 2, 3]", "[1, 2, 3]", "3"],
     );
 }

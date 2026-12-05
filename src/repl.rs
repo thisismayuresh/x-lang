@@ -93,11 +93,10 @@ pub fn run(config: &Config) -> i32 {
         buffer.push(entry);
         let source = buffer.join("\n");
         match parse_source(&source, config) {
-            Err(error) if is_incomplete(&source, &error) => continue,
+            Err(error) if is_incomplete(&source, &error) => {}
             Err(error) => {
                 buffer.clear();
                 report_diagnostic(&error.to_diagnostic(), &source, 0);
-                continue;
             }
             Ok(program) => {
                 buffer.clear();
@@ -744,16 +743,14 @@ impl RawTerminal {
                         [b'[', b'A'] => {
                             if *history_index > 0 {
                                 *history_index -= 1;
-                                line = history[*history_index].clone();
+                                line.clone_from(&history[*history_index]);
                                 redraw(prompt, &line)?;
                             }
                         }
-                        [b'[', b'B'] => {
-                            if *history_index < history.len() {
-                                *history_index += 1;
-                                line = history.get(*history_index).cloned().unwrap_or_default();
-                                redraw(prompt, &line)?;
-                            }
+                        [b'[', b'B'] if *history_index < history.len() => {
+                            *history_index += 1;
+                            line = history.get(*history_index).cloned().unwrap_or_default();
+                            redraw(prompt, &line)?;
                         }
                         _ => {}
                     }

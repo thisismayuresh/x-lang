@@ -10,7 +10,7 @@
 //! repository `examples/namespace_demo` golden.
 //!
 //! Of the 21 tests not covered by imports.rs: 2 are typecheck-only and
-//! skipped (PORT_GAPS.md); the other 19 all pass.
+//! skipped (`PORT_GAPS.md`); the other 19 all pass.
 
 use x_lang::api::{self, run_files};
 
@@ -24,11 +24,7 @@ fn run(files: &[(&str, &str)]) -> api::RunResult {
 
 fn ok(files: &[(&str, &str)], expected: &[&str]) {
     let result = run(files);
-    assert!(
-        result.ok,
-        "files: {files:?}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "files: {files:?}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -138,10 +134,7 @@ fn flatten_collision_is_reported_across_namespaces() {
 fn nested_unexported_namespace_inside_exported_one() {
     ok(
         &[
-            (
-                "main.x",
-                "import util.Outer.Inner.tag\nprint(tag())\n",
-            ),
+            ("main.x", "import util.Outer.Inner.tag\nprint(tag())\n"),
             (
                 "util.x",
                 "export namespace Outer {\n    namespace Inner {\n        function tag() {\n            return \"outer-inner\"\n        }\n    }\n}\n",
@@ -155,10 +148,7 @@ fn nested_unexported_namespace_inside_exported_one() {
 fn unexported_namespace_in_the_chain_is_rejected() {
     err(
         &[
-            (
-                "main.x",
-                "import util.Secret.peek\nprint(peek())\n",
-            ),
+            ("main.x", "import util.Secret.peek\nprint(peek())\n"),
             (
                 "util.x",
                 "namespace Secret {\n    export string function peek() {\n        return \"secret\"\n    }\n}\n",
@@ -172,10 +162,7 @@ fn unexported_namespace_in_the_chain_is_rejected() {
 fn chain_part_that_is_not_a_namespace_is_rejected() {
     err(
         &[
-            (
-                "main.x",
-                "import util.MAX.thing\nthing()\n",
-            ),
+            ("main.x", "import util.MAX.thing\nthing()\n"),
             ("util.x", NS_UTIL),
         ],
         "'MAX' does not name a namespace in module 'util'",
@@ -202,10 +189,7 @@ fn wildcard_binds_all_exported_members() {
 fn wildcard_binds_unexported_members_too() {
     ok(
         &[
-            (
-                "main.x",
-                "import util.MyNamespace.*\nhidden()\n",
-            ),
+            ("main.x", "import util.MyNamespace.*\nhidden()\n"),
             (
                 "util.x",
                 "export namespace MyNamespace {\n    export string function greet(string who) {\n        return \"hi, \" + who;\n    }\n    function hidden() {\n        print(\"hidden\")\n    }\n}\n",
@@ -247,10 +231,7 @@ fn wildcard_with_an_alias() {
 fn wildcard_over_a_nested_namespace_chain() {
     ok(
         &[
-            (
-                "main.x",
-                "import util.Outer.Inner.*\nprint(tag())\n",
-            ),
+            ("main.x", "import util.Outer.Inner.*\nprint(tag())\n"),
             ("util.x", NESTED_UTIL),
         ],
         &["outer-inner"],
@@ -275,10 +256,7 @@ fn wildcard_and_member_import_of_the_same_module() {
 fn wildcard_of_a_namespace_without_member_exports() {
     ok(
         &[
-            (
-                "main.x",
-                "import util.MyNamespace.*\nprint(greet(\"X\"))\n",
-            ),
+            ("main.x", "import util.MyNamespace.*\nprint(greet(\"X\"))\n"),
             (
                 "util.x",
                 "export namespace MyNamespace {\n    string function greet(string who) {\n        return \"hi, \" + who;\n    }\n}\n",
@@ -292,14 +270,8 @@ fn wildcard_of_a_namespace_without_member_exports() {
 fn wildcard_of_an_empty_namespace_is_rejected() {
     err(
         &[
-            (
-                "main.x",
-                "import util.MyNamespace.*\nprint(MyNamespace)\n",
-            ),
-            (
-                "util.x",
-                "export namespace MyNamespace {\n}\n",
-            ),
+            ("main.x", "import util.MyNamespace.*\nprint(MyNamespace)\n"),
+            ("util.x", "export namespace MyNamespace {\n}\n"),
         ],
         "Namespace 'util.MyNamespace' declares no members",
     );
@@ -309,10 +281,7 @@ fn wildcard_of_an_empty_namespace_is_rejected() {
 fn wildcard_chain_part_that_is_not_a_namespace_is_rejected() {
     err(
         &[
-            (
-                "main.x",
-                "import util.MAX.*\nprint(MAX)\n",
-            ),
+            ("main.x", "import util.MAX.*\nprint(MAX)\n"),
             ("util.x", NS_UTIL),
         ],
         "'MAX' does not name a namespace in module 'util'",
@@ -323,10 +292,7 @@ fn wildcard_chain_part_that_is_not_a_namespace_is_rejected() {
 fn wildcard_over_an_unexported_namespace_is_rejected() {
     err(
         &[
-            (
-                "main.x",
-                "import util.Secret.*\nprint(peek())\n",
-            ),
+            ("main.x", "import util.Secret.*\nprint(peek())\n"),
             (
                 "util.x",
                 "namespace Secret {\n    export string function peek() {\n        return \"secret\"\n    }\n}\n",

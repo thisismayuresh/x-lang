@@ -12,7 +12,7 @@
 //! `Unknown type 'Asdfghjhg'` — so "works in the reference" is false.
 //! An earlier probe claiming the Rust port also failed
 //! (`Name 'Asdfghjhg' is not defined`) is stale: the current port accepts
-//! the form (no typechecker, PORT_GAPS.md) and runs it. The parsers are
+//! the form (no typechecker, `PORT_GAPS.md`) and runs it. The parsers are
 //! line-for-line mirrors (`xlang/parser.py:_variable_declaration` vs
 //! `src/parser/declaration.rs:variable_declaration`), so every divergence
 //! below is the missing typecheck gate, not a grammar difference.
@@ -34,11 +34,7 @@ fn run(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -322,4 +318,16 @@ print(Math.pi, Math.e, Math.tau);
 fn u5_bare_infinity_stays_undefined_in_both_languages() {
     // P and R both: `Name 'Infinity' is not defined`.
     err("print(Infinity);", "Name 'Infinity' is not defined");
+}
+
+#[test]
+fn u5_range_rejects_infinite_bound() {
+    // Finite-only by design: an infinite stop would make the lazy range
+    // unbounded, so the reference's integer check stays in force.
+    err(
+        "import System.utils.Math
+print(range(1, Math.Infinity));
+",
+        "range arguments must be integers",
+    );
 }

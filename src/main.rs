@@ -7,7 +7,8 @@
 //! [`x_lang::config`].
 
 use std::collections::HashSet;
-use std::io::IsTerminal as _;
+use std::fmt::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -338,12 +339,12 @@ fn run_script(name: &str, command: &str, arguments: &[String], loaded: &Loaded) 
             return ExitCode::from(2);
         }
     };
-    ExitCode::from(script_exit_code(&status))
+    ExitCode::from(script_exit_code(status))
 }
 
 /// Python `_run_script`'s status mapping: a signal-killed shell becomes
 /// `128 + signal`, anything above 255 clamps to 255.
-fn script_exit_code(status: &std::process::ExitStatus) -> u8 {
+fn script_exit_code(status: std::process::ExitStatus) -> u8 {
     match status.code() {
         Some(code) if code > 255 => 255,
         Some(code) => u8::try_from(code).unwrap_or(1),
@@ -683,7 +684,6 @@ fn cmd_run(path: &str, cli_args: &[String], loaded: &Loaded) -> ExitCode {
             println!("{text}");
         } else {
             print!("{text}");
-            use std::io::Write as _;
             let _ = std::io::stdout().flush();
         }
     };
@@ -1098,7 +1098,7 @@ fn render_block(block: &Block<'_>, use_color: bool) -> String {
     let gutter = " ".repeat(line.to_string().len());
     let mut location = format!("{}:{line}", block.source_name);
     if let Some(column) = column {
-        location.push_str(&format!(":{column}"));
+        let _ = write!(location, ":{column}");
     }
     lines.push(format!("{gutter}{location_marker} {location}"));
 
@@ -1360,8 +1360,7 @@ fn print_errors(
             displays
                 .iter()
                 .find(|(name, _)| name == source_name)
-                .map(|(_, display)| display.clone())
-                .unwrap_or_else(|| display_name(source_name))
+                .map_or_else(|| display_name(source_name), |(_, display)| display.clone())
         };
         let source = files
             .iter()

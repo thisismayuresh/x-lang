@@ -966,9 +966,10 @@ fn destructuring_context(
 fn identifier_path(text: &str) -> Option<String> {
     let mut out = String::new();
     for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            out.push(ch);
-        } else if ch == '.' && !out.is_empty() && !out.ends_with('.') {
+        if ch.is_alphanumeric()
+            || ch == '_'
+            || (ch == '.' && !out.is_empty() && !out.ends_with('.'))
+        {
             out.push(ch);
         } else {
             break;
@@ -1537,7 +1538,7 @@ fn auto_import_completions(
                 ("label", Json::Str(exported)),
                 ("kind", Json::Num(18.0)), // Reference
                 ("detail", Json::Str(statement.clone())),
-                ("sortText", Json::Str(format!("0a_{}", statement))),
+                ("sortText", Json::Str(format!("0a_{statement}"))),
                 (
                     "additionalTextEdits",
                     Json::Arr(vec![Json::obj(vec![

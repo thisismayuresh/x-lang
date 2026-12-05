@@ -384,7 +384,11 @@ impl FunctionProto {
         let Some(file) = file else {
             return u32::MAX;
         };
-        if let Some(index) = self.file_table.iter().position(|entry| entry.as_ref() == file) {
+        if let Some(index) = self
+            .file_table
+            .iter()
+            .position(|entry| entry.as_ref() == file)
+        {
             return table_index(index, "file");
         }
         self.file_table.push(Rc::from(file));
@@ -398,7 +402,9 @@ impl FunctionProto {
         if id == u32::MAX {
             None
         } else {
-            self.file_table.get(id as usize).map(|file| file.as_ref())
+            self.file_table
+                .get(id as usize)
+                .map(std::convert::AsRef::as_ref)
         }
     }
 

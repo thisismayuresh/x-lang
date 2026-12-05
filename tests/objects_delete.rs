@@ -18,11 +18,7 @@ fn run(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -549,10 +545,7 @@ delete({argument});
 fn delete_reports_argument_errors_with_the_key_span() {
     let result = run("let x = 1;\ndelete(x);");
     assert!(!result.ok);
-    let error = result
-        .errors
-        .first()
-        .expect("expected a delete diagnostic");
+    let error = result.errors.first().expect("expected a delete diagnostic");
     assert_eq!((error.line, error.column), (Some(2), Some(8)));
     assert!(error.end_column.is_some());
 }
@@ -730,7 +723,10 @@ print(x);
 
 #[test]
 fn numeric_match_pattern() {
-    ok("print(match (200) { 200 => \"yes\", _ => \"no\" });", &["yes"]);
+    ok(
+        "print(match (200) { 200 => \"yes\", _ => \"no\" });",
+        &["yes"],
+    );
 }
 
 // pending: object match patterns only accept identifier keys —

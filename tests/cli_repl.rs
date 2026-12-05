@@ -35,9 +35,9 @@ fn repl_retains_globals_functions_and_echoes_expressions() {
          .exit\n",
     );
     assert!(stdout.contains("42"), "stdout: {stdout}");
-    assert!(stdout.contains("5"), "stdout: {stdout}");
+    assert!(stdout.contains('5'), "stdout: {stdout}");
     assert!(
-        stdout.lines().any(|line| line.trim_end().ends_with("7")),
+        stdout.lines().any(|line| line.trim_end().ends_with('7')),
         "stdout: {stdout}"
     );
 }

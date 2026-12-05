@@ -18,11 +18,21 @@ fn config(toml: &str) -> Config {
 }
 
 fn run(source: &str, cfg: &Config) -> api::RunResult {
-    api::run_files_with_config(&single("main.x", source), Some("main.x"), &[], false, Some(cfg))
+    api::run_files_with_config(
+        &single("main.x", source),
+        Some("main.x"),
+        &[],
+        false,
+        Some(cfg),
+    )
 }
 
 fn messages(result: &api::RunResult) -> Vec<&str> {
-    result.errors.iter().map(|error| error.message.as_str()).collect()
+    result
+        .errors
+        .iter()
+        .map(|error| error.message.as_str())
+        .collect()
 }
 
 const USER_REPORT: &str = "integer function hello() {\n    let integer a =\"Hello\"\n    print(a)\n    return \"hello world\";\n}\n\nprint(hello());\n";
@@ -31,7 +41,7 @@ const USER_REPORT: &str = "integer function hello() {\n    let integer a =\"Hell
 fn reported_strict_program_rejects_initializer_and_return() {
     let result = run(USER_REPORT, &config("[features]\nstrict_typing = true\n"));
     assert!(!result.ok, "expected type errors: {:?}", result.errors);
-    assert!(result.output.is_empty());
+    assert_eq!(result.output, [] as [std::string::String; 0]);
     assert_eq!(
         messages(&result),
         vec![
@@ -40,13 +50,16 @@ fn reported_strict_program_rejects_initializer_and_return() {
         ]
     );
     let first = &result.errors[0];
-    assert_eq!((first.kind, first.line, first.column), ("type", Some(2), Some(5)));
+    assert_eq!(
+        (first.kind, first.line, first.column),
+        ("type", Some(2), Some(5))
+    );
     assert_eq!((first.end_line, first.end_column), (Some(2), Some(26)));
     assert_eq!(first.notes, vec!["expected `integer`, found `string`"]);
     let second = &result.errors[1];
     assert_eq!((second.line, second.column), (Some(4), Some(5)));
     assert_eq!((second.end_line, second.end_column), (Some(4), Some(25)));
-    assert!(second.notes.is_empty());
+    assert_eq!(second.notes, [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -141,4 +154,122 @@ fn statement_spans_stay_width_one_where_the_reference_does() {
         rendered.contains("  |     ^ Cannot assign 'string' to 'a' of type 'integer'"),
         "rendered:\n{rendered}"
     );
+}
+
+#[test]
+fn interface_literal_reports_missing_required_member() {
+    let source = r#"enum Gender { FEMALE = "female", MALE = "male" }
+interface UserDetails {
+  string name,
+  Gender gender,
+  integer age,
+}
+UserDetails function getUser() {
+  return { name: "A", age: 20 };
+}
+print(getUser());
+"#;
+    let result = run(source, &Config::default());
+    assert!(!result.ok, "{:?}", result.errors);
+    assert_eq!(
+        messages(&result),
+        vec!["Return type '{ name: string, age: integer }' is not compatible with 'UserDetails'"]
+    );
+    assert_eq!(
+        result.errors[0].notes,
+        vec!["missing required member `gender: Gender`"]
+    );
+    assert_eq!(
+        (result.errors[0].line, result.errors[0].column),
+        (Some(8), Some(3))
+    );
+}
+
+#[test]
+fn generic_object_map_checks_value_shape() {
+    let missing = r#"enum Gender { FEMALE = "female", MALE = "male" }
+interface UserDetails {
+  string name,
+  Gender gender,
+  integer age,
+}
+Object<string, UserDetails> function getUsers() {
+  return { a: { name: "A", age: 20 } };
+}
+print(getUsers());
+"#;
+    let result = run(missing, &Config::default());
+    assert!(!result.ok, "{:?}", result.errors);
+    assert_eq!(
+        messages(&result),
+        vec![
+            "Return type '{ a: { name: string, age: integer } }' is not compatible with 'Object<string, UserDetails>'"
+        ]
+    );
+
+    let valid = missing.replace("age: 20", "gender: Gender.MALE, age: 20");
+    let result = run(&valid, &Config::default());
+    assert!(result.ok, "{:?}", result.errors);
+    assert_eq!(result.output, vec!["{a: {name: A, gender: MALE, age: 20}}"]);
+}
+
+#[test]
+fn map_interface_literal_checks_value_shape() {
+    let missing = r#"enum Gender { FEMALE = "female", MALE = "male" }
+interface Participants {
+  integer key {
+    string name,
+    Gender gender,
+    integer age,
+  }
+}
+Participants function getParticipants() {
+  return { 1: { name: "A", age: 20 } };
+}
+print(getParticipants());
+"#;
+    let result = run(missing, &Config::default());
+    assert!(!result.ok, "{:?}", result.errors);
+    assert_eq!(
+        messages(&result),
+        vec![
+            "Return type '{ 1: { name: string, age: integer } }' is not compatible with 'Participants'"
+        ]
+    );
+
+    let valid = missing.replace("age: 20", "gender: Gender.FEMALE, age: 20");
+    let result = run(&valid, &Config::default());
+    assert!(result.ok, "{:?}", result.errors);
+    assert_eq!(
+        result.output,
+        vec!["{1: {name: A, gender: FEMALE, age: 20}}"]
+    );
+}
+
+#[test]
+fn one_argument_object_shorthand_checks_values() {
+    let source = r#"enum Gender { FEMALE = "female", MALE = "male" }
+interface UserDetails {
+  string name,
+  Gender gender,
+  integer age,
+}
+Object<UserDetails> function getUsers() {
+  return { a: { name: "A", age: 20 } };
+}
+print(getUsers());
+"#;
+    let result = run(source, &Config::default());
+    assert!(!result.ok, "{:?}", result.errors);
+    assert_eq!(
+        messages(&result),
+        vec![
+            "Return type '{ a: { name: string, age: integer } }' is not compatible with 'Object<string, UserDetails>'"
+        ]
+    );
+
+    let valid = source.replace("age: 20", "gender: Gender.MALE, age: 20");
+    let result = run(&valid, &Config::default());
+    assert!(result.ok, "{:?}", result.errors);
+    assert_eq!(result.output, vec!["{a: {name: A, gender: MALE, age: 20}}"]);
 }

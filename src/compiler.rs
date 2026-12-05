@@ -293,28 +293,26 @@ fn last_expression_location(expression: &Expr) -> Option<Span> {
         // Short-circuiting operators return before their own update, so
         // the winner is whichever operand actually ran.  Prefer the right
         // side — the path both operands reach — and fall back to the left.
-        ExprKind::Binary { op, left, right }
-            if matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::NullishCoalesce) =>
-        {
-            last_expression_location(right).or_else(|| last_expression_location(left))
-        }
+        ExprKind::Binary {
+            op: BinaryOp::And | BinaryOp::Or | BinaryOp::NullishCoalesce,
+            left,
+            right,
+        } => last_expression_location(right).or_else(|| last_expression_location(left)),
         ExprKind::Binary { .. } => Some(expression.span),
         // Only the selected arm evaluates; statically prefer the true arm.
-        ExprKind::Conditional(conditional) => {
-            last_expression_location(&conditional.when_true)
-                .or_else(|| last_expression_location(&conditional.when_false))
-        }
+        ExprKind::Conditional(conditional) => last_expression_location(&conditional.when_true)
+            .or_else(|| last_expression_location(&conditional.when_false)),
         ExprKind::Spread(inner) | ExprKind::Await(inner) => last_expression_location(inner),
         ExprKind::Array(ArrayLiteral { items }) => last_subexpression(items.iter()),
         ExprKind::Object(ObjectLiteral { entries }) => {
             last_subexpression(entries.iter().map(|entry| &entry.value))
         }
-        ExprKind::Template(parts) => last_subexpression(parts.iter().filter_map(|part| {
-            match part {
+        ExprKind::Template(parts) => {
+            last_subexpression(parts.iter().filter_map(|part| match part {
                 TemplatePart::Expression(part) => Some(part),
                 TemplatePart::Text(_) => None,
-            }
-        })),
+            }))
+        }
         ExprKind::New { arguments, .. } => last_subexpression(arguments.iter()),
         ExprKind::OptionalChain(OptionalChain { object, segments }) => {
             let mut location = last_expression_location(object);
@@ -337,14 +335,10 @@ fn last_expression_location(expression: &Expr) -> Option<Span> {
         ExprKind::Match(match_expression) => {
             let mut location = last_expression_location(&match_expression.value);
             for arm in &match_expression.arms {
-                for update in arm
-                    .guard
-                    .iter()
-                    .chain(match &arm.body {
-                        MatchArmBody::Expression(body) => Some(body),
-                        MatchArmBody::Block(_) => None,
-                    })
-                {
+                for update in arm.guard.iter().chain(match &arm.body {
+                    MatchArmBody::Expression(body) => Some(body),
+                    MatchArmBody::Block(_) => None,
+                }) {
                     if let Some(span) = last_expression_location(update) {
                         location = Some(span);
                     }
@@ -1836,8 +1830,7 @@ impl Compiler {
                         self.unit().declare(&name, declaration.constant);
                     }
                 } else {
-                    self.unit()
-                        .declare(&declaration.name, declaration.constant);
+                    self.unit().declare(&declaration.name, declaration.constant);
                 }
                 self.compile_variable_declaration(declaration, span)?;
             }
@@ -2793,9 +2786,7 @@ impl Compiler {
                 SegmentKind::Member(name) => {
                     let name_index = self.name_index(name);
                     if segment.optional {
-                        let context = self
-                            .emit_context_setup(segment_span)
-                            .unwrap_or(NO_CONTEXT);
+                        let context = self.emit_context_setup(segment_span).unwrap_or(NO_CONTEXT);
                         self.emit(Op::GetOptionalMember(name_index, context), segment_span);
                     } else {
                         match self.emit_context_setup(segment_span) {
@@ -3049,7 +3040,8 @@ impl Compiler {
         if target.path.starts_with("System.Throwable") && target.alias.is_none() {
             return Ok(());
         }
-        self.emit_import_binding(&target.path, target.alias.as_deref(), span)
+        self.emit_import_binding(&target.path, target.alias.as_deref(), span);
+        Ok(())
     }
 
     /// Emit one flat import binding: walk `path` from its root global and
@@ -3057,12 +3049,7 @@ impl Compiler {
     /// stripped module-file prefixes, so `MyNamespace.greet` roots at a
     /// top-level namespace; `bound` records the local so later
     /// declarations (class parents, statements) resolve it.
-    fn emit_import_binding(
-        &mut self,
-        path: &str,
-        alias: Option<&str>,
-        span: Span,
-    ) -> Result<(), Diagnostic> {
+    fn emit_import_binding(&mut self, path: &str, alias: Option<&str>, span: Span) {
         let local = alias.map_or_else(
             || path.rsplit('.').next().unwrap_or(path).to_string(),
             str::to_string,
@@ -3078,7 +3065,6 @@ impl Compiler {
         let local_index = self.name_index(&local);
         self.emit(Op::RebindGlobal(local_index), span);
         self.bound.insert(local);
-        Ok(())
     }
 
     /// Emit the flat bindings of non-`System` file-import targets whose
@@ -3107,7 +3093,7 @@ impl Compiler {
                         &target.path,
                         target.alias.as_deref(),
                         declaration.span,
-                    )?;
+                    );
                 }
             }
         }
@@ -3477,12 +3463,16 @@ impl Compiler {
     /// (deferring classes whose parent root is not bound yet), then the
     /// statement pass in source order, then the entry tail.
     fn compile_root(&mut self, declarations: &[Decl]) -> Result<(), Diagnostic> {
-        self.compile_root_inner(declarations).map_err(|mut diagnostic| {
-            if diagnostic.source_name.is_none() {
-                diagnostic.source_name = self.current_file.as_ref().map(|file| file.to_string());
-            }
-            diagnostic
-        })
+        self.compile_root_inner(declarations)
+            .map_err(|mut diagnostic| {
+                if diagnostic.source_name.is_none() {
+                    diagnostic.source_name = self
+                        .current_file
+                        .as_ref()
+                        .map(std::string::ToString::to_string);
+                }
+                diagnostic
+            })
     }
 
     fn compile_root_inner(&mut self, declarations: &[Decl]) -> Result<(), Diagnostic> {

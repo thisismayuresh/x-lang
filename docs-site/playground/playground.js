@@ -1,6 +1,6 @@
 /* X playground UI: multi-file editor (Monaco), formatter, Rust WASM worker host. */
 
-/* global require, monaco, X_PLAYGROUND_EXAMPLES */
+/* global require, monaco, X_PLAYGROUND_EXAMPLES, Terminal, FitAddon */
 
 "use strict";
 
@@ -21,6 +21,8 @@
   var lastRunStrict = false;
   var project = { files: [{ name: DEFAULT_ENTRY, content: "" }], active: 0 };
   var suppressChange = false;
+  var outputTerminal = null;
+  var terminalHasError = false;
 
   var els = {};
 
@@ -57,6 +59,119 @@
     }
   }
 
+  function themeValue(styles, name, fallback) {
+    var value = (styles.getPropertyValue(name) || "").trim();
+    return value || fallback;
+  }
+
+  function terminalTheme() {
+    var styles = getComputedStyle(document.documentElement);
+    var background = themeValue(styles, "--output-bg",
+      themeValue(styles, "--bg", "#151515"));
+    var foreground = themeValue(styles, "--code-text",
+      themeValue(styles, "--text", "#d8d8d6"));
+    var dark = currentTheme() === "dark";
+    var red = dark ? "#ff8f8f" : "#b3261e";
+    var green = dark ? "#8fd98f" : "#1a7020";
+    var blue = dark ? "#8ab8ff" : "#1355b3";
+    var cyan = dark ? "#7adbe0" : "#0d6a72";
+    var yellow = themeValue(styles, "--fn", "#d9a44a");
+    var magenta = themeValue(styles, "--dec", "#e0a176");
+    return {
+      background: background,
+      foreground: foreground,
+      cursor: themeValue(styles, "--accent", foreground),
+      cursorAccent: background,
+      selectionBackground: themeValue(styles, "--accent-soft", "#444444"),
+      black: foreground,
+      red: red,
+      green: green,
+      yellow: yellow,
+      blue: blue,
+      magenta: magenta,
+      cyan: cyan,
+      white: foreground,
+      brightBlack: themeValue(styles, "--muted", "#97979b"),
+      brightRed: red,
+      brightGreen: green,
+      brightYellow: yellow,
+      brightBlue: blue,
+      brightMagenta: magenta,
+      brightCyan: cyan,
+      brightWhite: themeValue(styles, "--text", foreground)
+    };
+  }
+
+  function syncTerminalThemes() {
+    var theme = terminalTheme();
+    if (outputTerminal) {
+      outputTerminal.options.theme = theme;
+    }
+  }
+
+  function createTerminal(host, options) {
+    if (!host || typeof Terminal !== "function") {
+      return null;
+    }
+    var terminal = new Terminal(Object.assign({
+      convertEol: true,
+      disableStdin: true,
+      cursorBlink: false,
+      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+      fontSize: 13,
+      lineHeight: 1.45,
+      scrollback: 5000,
+      theme: terminalTheme()
+    }, options || {}));
+    var fit = null;
+    if (typeof FitAddon !== "undefined" && FitAddon && FitAddon.FitAddon) {
+      fit = new FitAddon.FitAddon();
+      terminal.loadAddon(fit);
+    }
+    terminal.open(host);
+    function fitNow() {
+      if (fit) {
+        try {
+          fit.fit();
+        } catch (ignore) { /* hidden host or zero metrics */ }
+      }
+    }
+    requestAnimationFrame(fitNow);
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(fitNow).observe(host);
+    } else {
+      window.addEventListener("resize", fitNow);
+    }
+    return { terminal: terminal, fit: fit };
+  }
+
+  function initOutputTerminal() {
+    var created = createTerminal($("output"), {
+      fontSize: 13.5,
+      scrollback: 5000
+    });
+    if (created) {
+      outputTerminal = created.terminal;
+    }
+  }
+
+  function clearOutput() {
+    if (outputTerminal) {
+      outputTerminal.reset();
+    } else if (els.output) {
+      els.output.textContent = "";
+    }
+    terminalHasError = false;
+  }
+
+  function writeOutput(text, dim) {
+    if (outputTerminal) {
+      outputTerminal.write(dim ? "\x1b[2m" + text + "\x1b[0m" : text);
+    } else if (els.output) {
+      els.output.textContent += stripAnsi(text);
+    }
+  }
+
   function currentTheme() {
     return document.documentElement.getAttribute("data-theme") === "dark"
       ? "dark"
@@ -80,6 +195,7 @@
         localStorage.setItem("x-docs-theme", next);
       } catch (error) { /* private mode */ }
       label();
+      syncTerminalThemes();
     });
     label();
   }
@@ -502,44 +618,36 @@
     return out;
   }
 
-  /* HTML-escape user-supplied text (messages, file names, source lines)
-     before it goes into #errors as markup. */
-  function esc(text) {
-    return String(text)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+  function ansiSafe(text) {
+    return String(text).replace(/\x1b/g, "\\x1b");
   }
 
-  /* Wrap a plain (unstructured) message in the CLI's bold-red label
-     colour — worker failures, timeouts, format errors. */
-  function diagPlain(text) {
-    return '<span class="diag-plain">' + esc(text) + "</span>";
+  function paint(code, text) {
+    return "\x1b[" + code + "m" + ansiSafe(text) + "\x1b[0m";
   }
 
-  function hintLines(notes, helps, gutter) {
+  function stripAnsi(text) {
+    return String(text).replace(/\x1b\[[0-9;]*m/g, "");
+  }
+
+  function hintLinesAnsi(notes, helps, gutter) {
     var lines = [];
-    var prefix = gutter ? esc(gutter) + " " : "";
-    var continuation = gutter ? esc(gutter) + "   " : "  ";
-    [["note", notes || [], "diag-note-label", "diag-note"],
-     ["help", helps || [], "diag-help-label", "diag-help"]].forEach(
+    var prefix = gutter ? gutter + " " : "";
+    var continuation = gutter ? gutter + "   " : "  ";
+    [["note", notes || [], "1;36", "36"],
+     ["help", helps || [], "1;32", "32"]].forEach(
       function (pair) {
-        var kind = pair[0];
         var items = pair[1];
-        var label = '<span class="' + pair[2] + '">' +
-          esc("= " + kind + ":") + "</span>";
+        var label = paint(pair[2], "= " + pair[0] + ":");
         items.forEach(function (item) {
           String(item).split("\n").forEach(function (text, index) {
             if (index === 0) {
               lines.push(text
-                ? prefix + label + ' <span class="' + pair[3] + '">' +
-                  esc(text) + "</span>"
+                ? prefix + label + " " + paint(pair[3], text)
                 : prefix + label);
             } else {
               lines.push(text
-                ? continuation + '<span class="' + pair[3] + '">' +
-                  esc(text) + "</span>"
+                ? continuation + paint(pair[3], text)
                 : continuation.replace(/ +$/, ""));
             }
           });
@@ -551,25 +659,25 @@
 
   /* One rustc-style block, mirroring `render_block` in src/main.rs:
      bold-red `error` label, bold-blue `-->`/`|` gutter, bold-cyan line
-     number, bold-red caret run with a red trailing message, and
-     cyan `= note:` / green `= help:` follow-ups. Returns HTML; every
-     dynamic fragment goes through esc(). */
+     number, bold-red caret run with a red trailing message, and cyan
+     `= note:` / green `= help:` follow-ups. Returns ANSI text so it can
+     be written directly into the Xterm output pane. */
   function renderDiagnostic(error) {
     var name = error.file || activeFile().name;
     var sourceText = fileContentFor(error.file);
     var sourceLines = sourceText ? sourceText.split("\n") : [];
     var messageLines = String(error.message == null ? "" : error.message)
       .split("\n");
-    var label = '<span class="diag-label">error</span>';
+    var label = paint("1;31", "error");
     var lines = [
       messageLines[0]
-        ? label + ": " + esc(messageLines[0])
+        ? label + ": " + ansiSafe(messageLines[0])
         : label + ":"
     ];
     // Continuation lines indent under the label ("error" + ": ").
     var headerIndent = " ".repeat(7);
     for (var m = 1; m < messageLines.length; m++) {
-      lines.push(headerIndent + esc(messageLines[m]));
+      lines.push(headerIndent + ansiSafe(messageLines[m]));
     }
     var gutter = "";
     if (error.line != null) {
@@ -578,10 +686,9 @@
       if (error.column != null) {
         location += ":" + error.column;
       }
-      lines.push(esc(gutter) +
-        '<span class="diag-marker">--></span> ' + esc(location));
+      lines.push(gutter + paint("1;34", "-->") + " " + ansiSafe(location));
     } else {
-      lines.push('<span class="diag-marker">--></span> ' + esc(name));
+      lines.push(paint("1;34", "-->") + " " + ansiSafe(name));
     }
     if (error.line != null && error.line >= 1 &&
         error.line <= sourceLines.length) {
@@ -599,42 +706,48 @@
         1,
         expandTabs(rawLine.slice(column - 1, endInclusive)).length
       );
-      var pipe = '<span class="diag-marker">|</span>';
-      lines.push(esc(gutter) + " " + pipe);
+      var pipe = paint("1;34", "|");
+      lines.push(gutter + " " + pipe);
       lines.push(
-        '<span class="diag-lineno">' + esc(String(error.line)) + "</span> " +
-        pipe + " " + esc(expandTabs(rawLine))
+        paint("1;36", String(error.line)) + " " +
+        pipe + " " + ansiSafe(expandTabs(rawLine))
       );
-      var base = esc(gutter) + " " + pipe + " " +
+      var base = gutter + " " + pipe + " " +
         " ".repeat(caretStart);
-      var caret = '<span class="diag-caret">' +
-        "^".repeat(caretLength) + "</span>";
+      var caret = paint("1;31", "^".repeat(caretLength));
       var first = messageLines[0] || "";
       lines.push(
         base + caret +
-        (first ? ' <span class="diag-msg">' + esc(first) + "</span>" : "")
+        (first ? " " + paint("31", first) : "")
       );
       for (var c = 1; c < messageLines.length; c++) {
         var rest = messageLines[c];
         lines.push(rest
-          ? base + '  <span class="diag-msg">' + esc(rest) + "</span>"
+          ? base + "  " + paint("31", rest)
           : (base + "  ").replace(/ +$/, ""));
       }
     }
     return lines
-      .concat(hintLines(error.notes, error.helps, gutter))
+      .concat(hintLinesAnsi(error.notes, error.helps, gutter))
       .join("\n");
   }
 
+  function showTerminalError(text) {
+    clearOutput();
+    writeOutput(paint("1;31", text), false);
+    terminalHasError = true;
+  }
+
   function renderOutput(result) {
-    els.output.textContent = "";
-    els.errors.textContent = "";
+    clearOutput();
+    var hadOutput = false;
 
     if (result.output && result.output.length) {
-      els.output.textContent = result.output.join("\n");
+      writeOutput(result.output.join("\n"), false);
+      hadOutput = true;
       els.output.classList.remove("output-pane-empty");
     } else if (result.ok) {
-      els.output.textContent = "(no output)";
+      writeOutput("(no output)", true);
       els.output.classList.add("output-pane-empty");
     } else {
       els.output.classList.remove("output-pane-empty");
@@ -648,7 +761,11 @@
         }
         return renderDiagnostic(error);
       });
-      els.errors.innerHTML = blocks.join("\n\n");
+      terminalHasError = true;
+      if (hadOutput) {
+        writeOutput("\n\n", false);
+      }
+      writeOutput(blocks.join("\n\n"), false);
     }
 
     var ms = typeof result.durationMs === "number" ? result.durationMs : null;
@@ -716,7 +833,7 @@
         }
       } else if (data.type === "error") {
         setStatus("Runner error", "error");
-        els.errors.innerHTML = diagPlain(data.message || String(data));
+        showTerminalError(data.message || String(data));
       }
     });
     worker.addEventListener("error", function (event) {
@@ -764,10 +881,9 @@
         return;
       }
       setStatus("Stopped after " + RUN_TIMEOUT_MS / 1000 + "s (possible infinite loop)", "error");
-      els.errors.innerHTML = diagPlain(
+      showTerminalError(
         "Execution timed out. The program was terminated so the page stays responsive."
       );
-      els.output.textContent = "";
       spawnWorker();
       els.run.disabled = false;
     }, RUN_TIMEOUT_MS);
@@ -779,7 +895,7 @@
     }
     if (!result || result.ok === false) {
       setStatus("Format failed", "error");
-      els.errors.innerHTML = diagPlain(
+      showTerminalError(
         (result && result.error) || "Could not format this file."
       );
       return;
@@ -801,7 +917,9 @@
         suppressChange = false;
       }
       setStatus("Formatted " + activeFile().name, "ok");
-      els.errors.textContent = "";
+      if (terminalHasError) {
+        clearOutput();
+      }
     }
   }
 
@@ -821,6 +939,47 @@
       id: activeRunId,
       source: activeFile().content || "",
       name: activeFile().name
+    });
+  }
+
+  /* ---------- help / keyboard shortcuts modal ---------- */
+
+  function initHelpModal() {
+    var toggle = $("help-toggle");
+    var modal = $("help-modal");
+    var dialog = $("help-dialog");
+    var closeBtn = $("help-close");
+    if (!toggle || !modal) {
+      return;
+    }
+    function setOpen(open) {
+      modal.hidden = !open;
+      if (open) {
+        if (dialog) {
+          dialog.focus();
+        }
+      } else {
+        toggle.focus();
+      }
+    }
+    toggle.addEventListener("click", function () {
+      setOpen(modal.hidden);
+    });
+    if (closeBtn) {
+      closeBtn.addEventListener("click", function () {
+        setOpen(false);
+      });
+    }
+    modal.addEventListener("mousedown", function (event) {
+      if (event.target === modal) {
+        setOpen(false);
+      }
+    });
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && !modal.hidden) {
+        event.preventDefault();
+        setOpen(false);
+      }
     });
   }
 
@@ -1126,9 +1285,6 @@
     items.forEach(function (item) {
       var name = item.displayText || item.text;
       var lowerName = name.toLowerCase();
-      if (lowerName === lowered) {
-        return;
-      }
       if (lowerName.indexOf(lowered) === 0) {
         starts.push(item);
       } else if (lowerName.indexOf(lowered) !== -1) {
@@ -1141,7 +1297,11 @@
   function dottedChain(linePrefix) {
     var chain = [];
     var re = /([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*$/;
-    var cursor = linePrefix;
+    // Drop the member/identifier currently being typed so `Math.Inf`
+    // still resolves the receiver chain `Math`; otherwise only complete
+    // `Math.` chains would use Math members and partial members would fall
+    // back to the global `*` list.
+    var cursor = linePrefix.replace(/[A-Za-z_][A-Za-z0-9_]*\s*$/, "");
     while (true) {
       var match = cursor.match(re);
       if (!match) {
@@ -1160,6 +1320,186 @@
       /(^|[^\w.])(class|interface|extends|implements)\s+[A-Za-z_]*$/.test(before) ||
       // parameter / field annotations: `f(a: Gen` , `f(x, other: Par`
       /\([^()]*[A-Za-z_][A-Za-z0-9_]*\s*:\s*[A-Za-z_]*$/.test(before);
+  }
+
+  function splitTopLevel(text, separator) {
+    var parts = [];
+    var depth = 0;
+    var start = 0;
+    for (var i = 0; i < text.length; i += 1) {
+      var ch = text[i];
+      if (ch === "<" || ch === "(" || ch === "[" || ch === "{") {
+        depth += 1;
+      } else if (ch === ">" || ch === ")" || ch === "]" || ch === "}") {
+        depth -= 1;
+      } else if (ch === separator && depth === 0) {
+        parts.push(text.slice(start, i));
+        start = i + 1;
+      }
+    }
+    parts.push(text.slice(start));
+    return parts;
+  }
+
+  // Resolve an annotation such as `UserDetails`, `Object<UserDetails>`, or a
+  // simple `type Participants = Object<integer, Participant>` alias to the
+  // interface/class members an object literal should provide.
+  function shapeForType(typeText, decls, depth) {
+    if (!typeText || depth > 4) {
+      return null;
+    }
+    var text = typeText.trim().replace(/^export\s+/, "");
+    var alias = decls.typeAliases && decls.typeAliases[text];
+    if (alias) {
+      return shapeForType(alias, decls, depth + 1);
+    }
+    var generic = /^[Oo]bject\s*<([\s\S]*)>$/.exec(text);
+    if (generic) {
+      var args = splitTopLevel(generic[1], ",").map(function (part) {
+        return part.trim();
+      }).filter(Boolean);
+      var valueType = args.length > 1 ? args[1] : args[0];
+      var valueShape = shapeForType(valueType, decls, depth + 1);
+      if (!valueShape) {
+        return null;
+      }
+      return {
+        kind: "map",
+        members: [],
+        memberTypes: {},
+        valueType: valueType,
+        valueShape: valueShape
+      };
+    }
+    var owner = decls.typeMembers[text];
+    if (owner && owner.members) {
+      return {
+        kind: owner.kind,
+        members: owner.members,
+        memberTypes: owner.memberTypes || {}
+      };
+    }
+    return null;
+  }
+
+  function lastFunctionReturnType(before) {
+    var re = /(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_<>,|.\[\] ]*?)\s+function\s+[A-Za-z_]\w*\s*\([^)]*\)/g;
+    var match;
+    var last = null;
+    while ((match = re.exec(before)) !== null) {
+      last = match[1].trim().replace(
+        /^(?:export|public|private|protected|static|final|abstract|virtual|override|async)\s+/,
+        ""
+      );
+    }
+    if (!last || isCatalogKeyword(last)) {
+      return null;
+    }
+    return last;
+  }
+
+  function objectLiteralTarget(before, decls) {
+    var ret = /return\s*\{[^}]*$/.exec(before);
+    if (ret) {
+      var returnType = lastFunctionReturnType(before);
+      var returnShape = shapeForType(returnType, decls, 0);
+      if (returnShape) {
+        return {
+          shape: returnShape,
+          open: before.lastIndexOf("{"),
+          topOpen: ret.index + ret[0].indexOf("{")
+        };
+      }
+    }
+    var typed = /(?:let|const|var)\s+([A-Za-z_]\w*)\s*:\s*([A-Za-z_][A-Za-z0-9_<>,|.\[\] ]*?)\s*=\s*\{[^}]*$/.exec(before);
+    if (typed) {
+      var typedShape = shapeForType(typed[2], decls, 0);
+      if (typedShape) {
+        return {
+          shape: typedShape,
+          open: before.lastIndexOf("{"),
+          topOpen: typed.index + typed[0].indexOf("{")
+        };
+      }
+    }
+    var declared = /(?:let|const|var)\s+([A-Za-z_][A-Za-z0-9_<>,|.\[\] ]*?)\s+([A-Za-z_]\w*)\s*=\s*\{[^}]*$/.exec(before);
+    if (declared) {
+      var declaredShape = shapeForType(declared[1], decls, 0);
+      if (declaredShape) {
+        return {
+          shape: declaredShape,
+          open: before.lastIndexOf("{"),
+          topOpen: declared.index + declared[0].indexOf("{")
+        };
+      }
+    }
+    return null;
+  }
+
+  function objectLiteralContext(before, decls) {
+    var target = objectLiteralTarget(before, decls);
+    if (!target || target.open < 0) {
+      return null;
+    }
+    var segment = before.slice(target.open + 1);
+    var shape = target.shape;
+    if (target.open !== target.topOpen) {
+      var parentKey = /([A-Za-z_]\w*)\s*:\s*$/.exec(before.slice(0, target.open));
+      if (shape.kind === "map") {
+        shape = shape.valueShape;
+      } else if (parentKey) {
+        shape = shapeForType(shape.memberTypes[parentKey[1]], decls, 0) || shape;
+      }
+    }
+    var used = {};
+    var keyRe = /(?:^|,)\s*([A-Za-z_]\w*)\s*:/g;
+    var match;
+    while ((match = keyRe.exec(segment)) !== null) {
+      used[match[1]] = true;
+    }
+    var valueMatch = /(?:^|,)\s*([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)?\s*$/.exec(segment);
+    if (valueMatch) {
+      return {
+        kind: "value",
+        key: valueMatch[1],
+        fieldType: shape.kind === "map"
+          ? shape.valueType
+          : shape.memberTypes[valueMatch[1]],
+        shape: shape
+      };
+    }
+    if (shape.kind === "map") {
+      return null;
+    }
+    return { kind: "key", used: used, shape: shape };
+  }
+
+  function enumValueItems(typeName, decls) {
+    var owner = decls.typeMembers && decls.typeMembers[typeName];
+    if (!owner || owner.kind !== "enum" || !owner.members) {
+      return null;
+    }
+    return owner.members.map(function (member) {
+      return {
+        text: typeName + "." + member,
+        type: "enumMember",
+        detail: "enum member"
+      };
+    });
+  }
+
+  function insideInterfaceBody(before) {
+    return /\binterface\s+[A-Za-z_]\w*[^{]*\{[^}]*$/.test(before);
+  }
+
+  function inInterfaceTypePosition(linePrefix, before) {
+    if (!insideInterfaceBody(before)) {
+      return false;
+    }
+    var rest = linePrefix.replace(/^\s+/, "");
+    return /^[A-Za-z_]\w*\s*:\s*[A-Za-z_]*$/.test(rest) ||
+      /^[A-Za-z_]\w*\s+[A-Za-z_]*$/.test(rest) ||
+      /^[A-Za-z_]*$/.test(rest);
   }
 
   function inferVarType(content, name) {
@@ -1736,10 +2076,16 @@
     var variables = [];
     var types = [];
     var typeMembers = {};
+    var typeAliases = {};
     var seenVar = {};
     var seenType = {};
     if (!content) {
-      return { variables: variables, types: types, typeMembers: typeMembers };
+      return {
+        variables: variables,
+        types: types,
+        typeMembers: typeMembers,
+        typeAliases: typeAliases
+      };
     }
     content = content
       .replace(/\/\*[\s\S]*?\*\//g, " ")
@@ -1765,6 +2111,11 @@
     var typeRe = /\b(type|class|interface|enum|namespace)\s+([A-Za-z_][A-Za-z0-9_]*)/g;
     while ((match = typeRe.exec(content)) !== null) {
       addType(match[2], match[1]);
+    }
+
+    var aliasRe = /\btype\s+([A-Za-z_]\w*)\s*=\s*([^;\n]+)/g;
+    while ((match = aliasRe.exec(content)) !== null) {
+      typeAliases[match[1]] = match[2].trim();
     }
 
     var fnRe = /\bfunction(?:\s*<[^<>]*>)?\s+([A-Za-z_][A-Za-z0-9_]*)/g;
@@ -1817,6 +2168,7 @@
         continue;
       }
       var classMembers = [];
+      var memberTypes = {};
       match[2].split(/[,;\n]/).forEach(function (piece) {
         var text = piece
           .replace(
@@ -1835,15 +2187,17 @@
           return;
         }
         var fieldText = text.replace(/=.*$/, "").trim();
-        var fieldMatch = /^.*\s([A-Za-z_][A-Za-z0-9_]*)$/.exec(fieldText);
+        var fieldMatch = /^(.*?)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(fieldText);
         if (fieldMatch) {
-          classMembers.push(fieldMatch[1]);
+          classMembers.push(fieldMatch[2]);
+          memberTypes[fieldMatch[2]] = fieldMatch[1].trim();
         }
       });
       typeMembers[match[1]] = {
         kind: match[0].indexOf("interface") === 0 ||
           /\binterface\b/.test(match[0]) ? "interface" : "class",
-        members: classMembers
+        members: classMembers,
+        memberTypes: memberTypes
       };
     }
 
@@ -1936,6 +2290,17 @@
     return unique;
   }
 
+  function prioritizeItems(items, group) {
+    return (items || []).map(function (item, index) {
+      var copy = {};
+      Object.keys(item).forEach(function (key) {
+        copy[key] = item[key];
+      });
+      copy.sortText = String(group) + String(1000 + index).slice(1);
+      return copy;
+    });
+  }
+
   function kindForType(type) {
     switch (type) {
       case "keyword": return monaco.languages.CompletionItemKind.Keyword;
@@ -1951,13 +2316,37 @@
     }
   }
 
-  function toCompletion(item, range) {
+  function autoImportEdit(model, path) {
+    if (!model || !path) {
+      return null;
+    }
+    var escaped = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    var imported = new RegExp(
+      "^\\s*import\\s+" + escaped + "\\s*(?:as\\s+[A-Za-z_][A-Za-z0-9_]*)?\\s*;?\\s*$",
+      "m"
+    ).test(model.getValue());
+    if (imported) {
+      return null;
+    }
+    return {
+      range: new monaco.Range(1, 1, 1, 1),
+      text: "import " + path + "\n"
+    };
+  }
+
+  function toCompletion(item, range, model) {
     var result = {
       label: item.displayText || item.text,
       kind: kindForType(item.type),
       insertText: item.snippet || item.text,
       range: range
     };
+    if (item.importPath) {
+      var importEdit = autoImportEdit(model, item.importPath);
+      if (importEdit) {
+        result.additionalTextEdits = [importEdit];
+      }
+    }
     if (item.detail) {
       result.detail = item.detail;
       result.documentation = { value: item.detail };
@@ -1992,7 +2381,7 @@
     var importPath = /\bimport\s+([A-Za-z0-9_.]*)$/.exec(linePrefix);
     if (importPath) {
       return importCompletions(importPath[1], model).map(function (item) {
-        return toCompletion(item, range);
+        return toCompletion(item, range, model);
       });
     }
 
@@ -2000,7 +2389,7 @@
       linePrefix, model.getLineContent(position.lineNumber), content
     );
     if (destructured) {
-      return destructured.map(function (item) { return toCompletion(item, range); });
+      return destructured.map(function (item) { return toCompletion(item, range, model); });
     }
 
     if (chain.length || /\.\s*[A-Za-z0-9_]*$/.test(linePrefix)) {
@@ -2016,42 +2405,66 @@
       // All open files: a type/import declared in another tab belongs in
       // this file's suggestions too.
       var projectDecls = collectDeclarations(allProjectContent());
-      if (inTypePosition(linePrefix)) {
-        var typePool = (catalog().types || [])
-          .concat(catalog().keywords || [])
-          .concat(projectDecls.types);
-        var rest = prefixFilter(
-          (catalog().builtins || [])
+      var cursorIndex = model.getOffsetAt(position);
+      var before = content.slice(0, cursorIndex);
+      var objectCtx = objectLiteralContext(before, projectDecls);
+      var typeContext = inTypePosition(linePrefix) ||
+        inInterfaceTypePosition(linePrefix, before);
+      if (objectCtx && objectCtx.kind === "key") {
+        var keyItems = (objectCtx.shape.members || []).filter(function (name) {
+          return !objectCtx.used[name];
+        }).map(function (name) {
+          return { text: name, type: "property", detail: "field" };
+        });
+        list = prefixFilter(keyItems, wordPrefix);
+      } else if (objectCtx && objectCtx.kind === "value") {
+        var enumItems = enumValueItems(objectCtx.fieldType, projectDecls);
+        if (enumItems) {
+          list = prefixFilter(enumItems, wordPrefix);
+        } else {
+          typeContext = true;
+        }
+      }
+      if (!list) {
+        if (typeContext) {
+          // User-declared interfaces/enums come before the static catalog so
+          // Ctrl+Space in an empty type slot surfaces `Gender` immediately.
+          var typePool = prioritizeItems(projectDecls.types || [], 0)
+            .concat(prioritizeItems(catalog().types || [], 1))
+            .concat(prioritizeItems(catalog().keywords || [], 2));
+          var rest = prioritizeItems(prefixFilter(
+            (catalog().builtins || [])
+              .concat(catalog().classes || [])
+              .concat(catalog().snippets || [])
+              .concat(projectDecls.variables),
+            wordPrefix
+          ), 3);
+          list = prefixFilter(dedupeItems(typePool), wordPrefix).concat(rest);
+        } else {
+          var pool = []
+            .concat(catalog().types || [])
+            .concat(catalog().keywords || [])
+            .concat(catalog().builtins || [])
             .concat(catalog().classes || [])
             .concat(catalog().snippets || [])
-            .concat(projectDecls.variables),
-          wordPrefix
-        );
-        list = prefixFilter(dedupeItems(typePool), wordPrefix).concat(rest);
-      } else {
-        var pool = []
-          .concat(catalog().types || [])
-          .concat(catalog().keywords || [])
-          .concat(catalog().builtins || [])
-          .concat(catalog().classes || [])
-          .concat(catalog().snippets || [])
-          .concat(projectDecls.types)
-          .concat(projectDecls.variables);
-        list = prefixFilter(dedupeItems(pool), wordPrefix);
-        if (
-          wordPrefix.length >= 2 &&
-          "import".indexOf(wordPrefix.toLowerCase()) === 0
-        ) {
-          list.forEach(function (item) {
-            if (item.text === "import") {
-              item.sortText = "0import";
-            }
-          });
+            .concat(projectDecls.types)
+            .concat(projectDecls.variables);
+          list = prefixFilter(dedupeItems(pool), wordPrefix);
+          if (
+            wordPrefix.length >= 2 &&
+            "import".indexOf(wordPrefix.toLowerCase()) === 0
+          ) {
+            list.forEach(function (item) {
+              if (item.text === "import") {
+                item.sortText = "0import";
+              }
+            });
+          }
         }
       }
     }
 
-    return list.map(function (item) { return toCompletion(item, range); });
+    return list.map(function (item) { return toCompletion(item, range, model); });
   }
 
   /* ---------- Monaco language + editor ---------- */
@@ -2154,16 +2567,16 @@
           [/'/, { token: "string.quote", bracket: "@close", next: "@pop" }]
         ],
         templateString: [
-          [/[^\\`$]+/, "string"],
+          [/[^\\`{]+/, "string"],
           [/\\./, "string.escape"],
-          [/`\{/, { token: "delimiter", next: "@templateExpr" }],
+          [/\{\{/, "string"],
+          [/\{/, { token: "delimiter.bracket", next: "@templateExpr" }],
           [/`/, { token: "string.quote", bracket: "@close", next: "@pop" }]
         ],
         templateExpr: [
-          [/`/, "delimiter"],
-          [/[{}]/, "delimiter"],
-          [/[^`{}]+/, "expression"],
-          [/`/, { token: "string.quote", next: "@pop" }]
+          [/\{/, { token: "delimiter.bracket", next: "@templateExpr" }],
+          [/\}/, { token: "delimiter.bracket", next: "@pop" }],
+          { include: "@root" }
         ]
       }
     });
@@ -2238,7 +2651,6 @@
       run: $("run"),
       status: $("run-status"),
       output: $("output"),
-      errors: $("errors"),
       examples: $("examples"),
       reset: $("reset"),
       format: $("format"),
@@ -2247,9 +2659,11 @@
       fatal: $("fatal-bar")
     };
 
+    initOutputTerminal();
     initThemeToggle();
     initSplitter();
     initViewportGate();
+    initHelpModal();
     initConfigPanel();
 
     setStatus("Loading editor…", "busy");

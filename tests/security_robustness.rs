@@ -24,11 +24,7 @@ fn run(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -139,10 +135,7 @@ function main() { print(greet); }
 fn xrs_run_source(source: &str) -> (Option<i32>, String) {
     static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "xrs-sec-cli-{}-{unique}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("xrs-sec-cli-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("main.x");
     std::fs::write(&path, source).expect("write source");
@@ -183,8 +176,9 @@ fn python_modules_do_not_resolve() {
 #[test]
 fn absolute_and_parent_paths_are_parse_errors() {
     for path in ["/etc/passwd", "../../secret", "../x"] {
-        let (code, stderr) =
-            xrs_run_source(&format!("import {path}\nfunction main() {{ print(\"x\"); }}"));
+        let (code, stderr) = xrs_run_source(&format!(
+            "import {path}\nfunction main() {{ print(\"x\"); }}"
+        ));
         assert_eq!(code, Some(1), "path {path}: {stderr}");
         assert!(
             stderr.contains("Expected import path"),
@@ -394,8 +388,7 @@ fn cli_agrees_with_api_on_dunder_rejection() {
     let dir = std::env::temp_dir().join(format!("xrs-sec-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("main.x");
-    std::fs::write(&path, "function main() { print(\"x\".__class__); }\n")
-        .expect("write source");
+    std::fs::write(&path, "function main() { print(\"x\".__class__); }\n").expect("write source");
     let output = Command::new(env!("CARGO_BIN_EXE_xrs"))
         .arg("run")
         .arg("--color")

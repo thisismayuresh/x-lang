@@ -18,11 +18,7 @@ fn run(files: &[(&str, &str)]) -> api::RunResult {
 
 fn ok(files: &[(&str, &str)], expected: &[&str]) {
     let result = run(files);
-    assert!(
-        result.ok,
-        "files: {files:?}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "files: {files:?}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -223,10 +219,7 @@ fn grouped_import_cannot_be_called() {
 #[test]
 fn wildcard_import_cannot_be_called() {
     err(
-        &[
-            ("main.x", "import B.*(\"Maya\");\n"),
-            ("B.x", GREETER),
-        ],
+        &[("main.x", "import B.*(\"Maya\");\n"), ("B.x", GREETER)],
         "A wildcard import cannot be called; import the name directly, then call it",
     );
 }
@@ -388,10 +381,7 @@ fn namespace_prints_as_a_namespace_label() {
 fn member_import_binds_flat_and_keeps_namespace_closure() {
     ok(
         &[
-            (
-                "main.x",
-                "import util.MyNamespace.fun\nfun()\n",
-            ),
+            ("main.x", "import util.MyNamespace.fun\nfun()\n"),
             ("util.x", NS_UTIL),
         ],
         &["{name: Maya}"],
@@ -458,10 +448,7 @@ fn repeated_member_imports_from_the_same_module() {
 fn nested_namespace_chain() {
     ok(
         &[
-            (
-                "main.x",
-                "import util.Outer.Inner.tag\nprint(tag())\n",
-            ),
+            ("main.x", "import util.Outer.Inner.tag\nprint(tag())\n"),
             (
                 "util.x",
                 "export namespace Outer {\n    export namespace Inner {\n        export string function tag() {\n            return \"outer-inner\"\n        }\n    }\n}\n",
@@ -488,7 +475,10 @@ fn whole_module_import_exposes_namespace_members() {
 #[test]
 fn module_level_const_is_reachable_through_the_module_object() {
     ok(
-        &[("main.x", "import plain\nprint(plain.MAX);\n"), ("plain.x", "export const integer MAX = 5;\n")],
+        &[
+            ("main.x", "import plain\nprint(plain.MAX);\n"),
+            ("plain.x", "export const integer MAX = 5;\n"),
+        ],
         &["5"],
     );
 }
@@ -497,10 +487,7 @@ fn module_level_const_is_reachable_through_the_module_object() {
 fn export_specifier_can_export_the_namespace_itself() {
     ok(
         &[
-            (
-                "main.x",
-                "import util.Outer.tag\nprint(tag())\n",
-            ),
+            ("main.x", "import util.Outer.tag\nprint(tag())\n"),
             (
                 "util.x",
                 "export namespace Outer {\n    export string function tag() {\n        return \"outer\"\n    }\n}\nexport { Outer };\n",
@@ -514,10 +501,7 @@ fn export_specifier_can_export_the_namespace_itself() {
 fn unexported_member_inside_exported_namespace_is_importable() {
     ok(
         &[
-            (
-                "main.x",
-                "import util.MyNamespace.hidden\nhidden()\n",
-            ),
+            ("main.x", "import util.MyNamespace.hidden\nhidden()\n"),
             (
                 "util.x",
                 "export namespace MyNamespace {\n    function hidden() {\n        print(\"hidden\")\n    }\n}\n",
@@ -548,10 +532,7 @@ fn import_call_of_a_namespace_member() {
 fn missing_member_is_rejected() {
     err(
         &[
-            (
-                "main.x",
-                "import util.MyNamespace.nope\nnope()\n",
-            ),
+            ("main.x", "import util.MyNamespace.nope\nnope()\n"),
             ("util.x", NS_UTIL),
         ],
         "'nope' is not a member of namespace 'util.MyNamespace'",

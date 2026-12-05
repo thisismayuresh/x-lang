@@ -93,7 +93,10 @@ fn t08_string_last_index_of() {
 
 #[test]
 fn t09_string_char_at_out_of_range() {
-    err("print(\"ab\".charAt(10));", "String.charAt index out of bounds");
+    err(
+        "print(\"ab\".charAt(10));",
+        "String.charAt index out of bounds",
+    );
 }
 
 #[test]
@@ -163,7 +166,10 @@ fn t18_array_concat() {
 #[test]
 fn t19_array_contains() {
     // Python's `_ARRAY_METHODS` has `contains`, not `includes`.
-    ok("print([1, 2, 3].contains(2), [1].contains(9));", &["true false"]);
+    ok(
+        "print([1, 2, 3].contains(2), [1].contains(9));",
+        &["true false"],
+    );
 }
 
 #[test]
@@ -600,10 +606,7 @@ fn t74_thrown_non_exception_value() {
 
 #[test]
 fn t75_template_interpolation_expression() {
-    ok(
-        "let int n = 3;\nprint(`{n * 2} items`);",
-        &["6 items"],
-    );
+    ok("let int n = 3;\nprint(`{n * 2} items`);", &["6 items"]);
 }
 
 #[test]
@@ -700,19 +703,13 @@ fn t86_enum_with_explicit_values_in_match() {
 #[test]
 fn t87_optional_chaining_on_null_short_circuits() {
     // Python prints `undefined` for the short-circuited member.
-    ok(
-        "let string? s = null;\nprint(s?.length);",
-        &["undefined"],
-    );
+    ok("let string? s = null;\nprint(s?.length);", &["undefined"]);
 }
 
 #[test]
 fn t88_optional_chaining_when_present() {
     // Present-value path of the optional chain underflows the stack.
-    ok(
-        "let string? s = \"abc\";\nprint(s?.length);",
-        &["3"],
-    );
+    ok("let string? s = \"abc\";\nprint(s?.length);", &["3"]);
 }
 
 #[test]
@@ -812,10 +809,9 @@ fn t97b_member_import_requires_export() {
     let result = run_files(&files, Some("main.x"));
     assert!(!result.ok, "expected export-boundary failure, got ok");
     assert!(
-        result
-            .errors
-            .iter()
-            .any(|error| error.message.contains("'sum' is not exported by module 'util'")),
+        result.errors.iter().any(|error| error
+            .message
+            .contains("'sum' is not exported by module 'util'")),
         "errors: {:?}",
         result.errors
     );

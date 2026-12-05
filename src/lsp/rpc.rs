@@ -54,8 +54,7 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<Json>, String> 
 /// Propagates stream failures from the underlying writer.
 pub fn write_message<W: Write>(writer: &mut W, message: &Json) -> Result<(), String> {
     let body = message.write();
-    write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body)
-        .map_err(|e| e.to_string())?;
+    write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body).map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())
 }
 
@@ -69,12 +68,16 @@ mod tests {
         let mut writer = Vec::new();
         let message = Json::obj(vec![("jsonrpc", Json::Str("2.0".into()))]);
         write_message(&mut writer, &message).expect("writes");
-        assert!(writer
-            .windows("Content-Length: ".len())
-            .any(|window| window == b"Content-Length: "));
+        assert!(
+            writer
+                .windows("Content-Length: ".len())
+                .any(|window| window == b"Content-Length: ")
+        );
 
         let mut reader = Cursor::new(writer);
-        let read = read_message(&mut reader).expect("reads").expect("a message");
+        let read = read_message(&mut reader)
+            .expect("reads")
+            .expect("a message");
         assert_eq!(read, message);
     }
 

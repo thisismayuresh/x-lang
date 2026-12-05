@@ -12,11 +12,7 @@ fn run(source: &str) -> api::RunResult {
 
 fn ok(source: &str, expected: &[&str]) {
     let result = run(source);
-    assert!(
-        result.ok,
-        "source:\n{source}\nerrors: {:?}",
-        result.errors
-    );
+    assert!(result.ok, "source:\n{source}\nerrors: {:?}", result.errors);
     let want: Vec<String> = expected.iter().map(|line| (*line).to_string()).collect();
     assert_eq!(
         result.output, want,
@@ -43,18 +39,12 @@ fn err(source: &str, needle: &str) {
 
 #[test]
 fn empty_object() {
-    ok(
-        "function main() { let o = {}; print(o); }",
-        &["{}"],
-    );
+    ok("function main() { let o = {}; print(o); }", &["{}"]);
 }
 
 #[test]
 fn single_field() {
-    ok(
-        "function main() { let o = {a: 1}; print(o.a); }",
-        &["1"],
-    );
+    ok("function main() { let o = {a: 1}; print(o.a); }", &["1"]);
 }
 
 #[test]
@@ -163,20 +153,14 @@ fn object_in_array() {
 
 #[test]
 fn type_of_object() {
-    ok(
-        "function main() { print(typeOf({})); }",
-        &["object"],
-    );
+    ok("function main() { print(typeOf({})); }", &["object"]);
 }
 
 // ── TypeAnnotationTests ───────────────────────────────────────────────
 
 #[test]
 fn let_with_integer() {
-    ok(
-        "function main() { let v: integer = 1; print(v); }",
-        &["1"],
-    );
+    ok("function main() { let v: integer = 1; print(v); }", &["1"]);
 }
 
 #[test]
@@ -249,10 +233,7 @@ fn const_reassign_fails() {
 
 #[test]
 fn let_reassign_ok() {
-    ok(
-        "function main() { let a = 1; a = 2; print(a); }",
-        &["2"],
-    );
+    ok("function main() { let a = 1; a = 2; print(a); }", &["2"]);
 }
 
 #[test]
@@ -308,18 +289,12 @@ fn float_division() {
 
 #[test]
 fn modulo() {
-    ok(
-        "function main() { print(7 % 3); }",
-        &["1"],
-    );
+    ok("function main() { print(7 % 3); }", &["1"]);
 }
 
 #[test]
 fn string_concat() {
-    ok(
-        "function main() { print(\"a\" + \"b\"); }",
-        &["ab"],
-    );
+    ok("function main() { print(\"a\" + \"b\"); }", &["ab"]);
 }
 
 #[test]
@@ -332,10 +307,7 @@ fn string_length() {
 
 #[test]
 fn string_index() {
-    ok(
-        "function main() { print(\"hello\"[0]); }",
-        &["h"],
-    );
+    ok("function main() { print(\"hello\"[0]); }", &["h"]);
 }
 
 #[test]
@@ -356,10 +328,7 @@ fn equality() {
 
 #[test]
 fn inequality() {
-    ok(
-        "function main() { print(1 != 2); }",
-        &["true"],
-    );
+    ok("function main() { print(1 != 2); }", &["true"]);
 }
 
 #[test]
@@ -372,10 +341,7 @@ fn comparison_operators() {
 
 #[test]
 fn ternary_operator() {
-    ok(
-        "function main() { print(true ? 1 : 2); }",
-        &["1"],
-    );
+    ok("function main() { print(true ? 1 : 2); }", &["1"]);
 }
 
 #[test]
@@ -414,10 +380,7 @@ fn literal_and_index() {
 
 #[test]
 fn length() {
-    ok(
-        "function main() { print([1, 2, 3].length); }",
-        &["3"],
-    );
+    ok("function main() { print([1, 2, 3].length); }", &["3"]);
 }
 
 #[test]

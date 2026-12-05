@@ -153,11 +153,7 @@ fn template_nesting_over_the_reference_limit_is_a_lex_error() {
     .expect_err("the reference raises LexError here");
     assert_eq!(error.message, "Template literals are nested too deeply");
     assert_eq!(error.line, 1);
-    assert!(
-        error.column > 1,
-        "column {} should be > 1",
-        error.column
-    );
+    assert!(error.column > 1, "column {} should be > 1", error.column);
 }
 
 /// Exact boundary probed on the reference's direct lexer: `n = 498` trips the
@@ -225,8 +221,14 @@ fn nested_class_parsing_matches_the_reference() {
     }
     // Rejected by both, same message.
     for (source, message) in [
-        ("class A { class B { m() { return 7; } } }", "Expected a member name"),
-        ("class A { m() { class Inner { } } }", "Expected a member name"),
+        (
+            "class A { class B { m() { return 7; } } }",
+            "Expected a member name",
+        ),
+        (
+            "class A { m() { class Inner { } } }",
+            "Expected a member name",
+        ),
         ("class A { let x = 1; }", "Expected a name"),
         (
             "function f() { class A { } }",
@@ -250,8 +252,8 @@ fn nested_class_parsing_matches_the_reference() {
 #[ignore = "rust bug: nested class is not bound on the outer class (needs src/compiler.rs)"]
 fn nested_class_is_visible_on_the_outer_class() {
     let source = "class A { class B { } }\nlet b = A.B;\nprint(b);";
-    let program = parse_str(source, ParserOptions::default())
-        .expect("the reference parses and runs this");
+    let program =
+        parse_str(source, ParserOptions::default()).expect("the reference parses and runs this");
     assert_eq!(program.declarations.len(), 2);
 }
 
