@@ -680,7 +680,7 @@ print(s?[99] ?? "oob");
 print(s?[-1]);
 print(s?[0]);
 "#,
-        &["e", "oob", "o", "h"],
+        &["e", "oob", "undefined", "h"],
     );
 }
 

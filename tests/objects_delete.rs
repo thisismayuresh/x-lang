@@ -270,14 +270,13 @@ print(values[2 - 1]);
 }
 
 #[test]
-fn delete_supports_negative_indices() {
-    ok(
+fn delete_negative_index_is_out_of_range() {
+    err(
         "
 let integer[] values = [1, 2, 3];
-print(delete(values[-1]));
-print(values);
+delete(values[-1]);
 ",
-        &["true", "[1, 2]"],
+        "Cannot delete index -1: out of range for array of length 3",
     );
 }
 

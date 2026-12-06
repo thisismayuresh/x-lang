@@ -3806,12 +3806,7 @@ impl<'a> Vm<'a> {
                     ));
                 };
                 let length = items.borrow().len();
-                let normalized = if *offset < 0 {
-                    length as i64 + offset
-                } else {
-                    *offset
-                };
-                if normalized < 0 || normalized as usize >= length {
+                if *offset < 0 || *offset as usize >= length {
                     return Err(XError::typed(
                         format!(
                             "Cannot assign to index {offset}: out of range for array of length {length}"
@@ -3819,7 +3814,7 @@ impl<'a> Vm<'a> {
                         "IndexOutOfBoundsException",
                     ));
                 }
-                items.borrow_mut()[normalized as usize] = value;
+                items.borrow_mut()[*offset as usize] = value;
                 Ok(())
             }
             Value::Object(map) => {
@@ -3861,12 +3856,7 @@ impl<'a> Vm<'a> {
                     ));
                 };
                 let length = items.borrow().len();
-                let normalized = if *offset < 0 {
-                    length as i64 + offset
-                } else {
-                    *offset
-                };
-                if normalized < 0 || normalized as usize >= length {
+                if *offset < 0 || *offset as usize >= length {
                     return Err(XError::typed(
                         format!(
                             "Cannot delete index {offset}: out of range for array of length {length}"
@@ -3874,7 +3864,7 @@ impl<'a> Vm<'a> {
                         "IndexOutOfBoundsException",
                     ));
                 }
-                items.borrow_mut().remove(normalized as usize);
+                items.borrow_mut().remove(*offset as usize);
                 Ok(true)
             }
             Value::Object(map) => {
@@ -3934,12 +3924,8 @@ impl<'a> Vm<'a> {
                 .as_numeric()
                 .and_then(crate::runtime::Numeric::as_int)
                 .is_some_and(|offset| {
-                    let offset = if offset < 0 {
-                        items.borrow().len() as i64 + offset
-                    } else {
-                        offset
-                    };
-                    offset < 0 || offset as usize >= items.borrow().len()
+                    let length = items.borrow().len();
+                    offset < 0 || offset as usize >= length
                 }),
             _ => false,
         }
@@ -5067,18 +5053,11 @@ fn integer_index(index: &Value) -> Result<i64, XError> {
 }
 
 /// A non-negative slot for `offset` within `length`, or `None` when the
-/// (possibly negative) index falls outside the container.
+/// index falls outside the container. Negative indices are never valid:
+/// X requires the explicit `length - 1` form for the last element.
 fn normalize_offset(offset: i64, length: usize) -> Option<usize> {
-    let normalized = if offset < 0 {
-        length as i64 + offset
-    } else {
-        offset
-    };
-    if normalized < 0 || normalized as usize >= length {
-        None
-    } else {
-        Some(normalized as usize)
-    }
+    let offset = usize::try_from(offset).ok()?;
+    (offset < length).then_some(offset)
 }
 
 fn update_value(old: &Value, delta: i8) -> Result<Value, XError> {

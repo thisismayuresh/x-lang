@@ -155,11 +155,12 @@ fn linkedlist_group_partition_and_array_methods() {
 #[test]
 fn instance_indexing_and_missing_reads() {
     ok(
-        "function main() {\n    let l = new LinkedList([10, 20, 30]);\n    print(l[1], l[-1]);\n    let m = new HashMap();\n    m.set(\"a\", 1);\n    print(m[\"a\"], m[\"missing\"]);\n    try { print(l[9]); } catch (e) { print(\"oob: \" + e); }\n    try { print(new Set([1])[0]); } catch (e) { print(\"setidx: \" + e); }\n}",
+        "function main() {\n    let l = new LinkedList([10, 20, 30]);\n    print(l[1], l[2]);\n    let m = new HashMap();\n    m.set(\"a\", 1);\n    print(m[\"a\"], m[\"missing\"]);\n    try { print(l[9]); } catch (e) { print(\"oob: \" + e); }\n    try { print(l[-1]); } catch (e) { print(\"neg: \" + e); }\n    try { print(new Set([1])[0]); } catch (e) { print(\"setidx: \" + e); }\n}",
         &[
             "20 30",
             "1 null",
             "oob: Cannot access index 9: out of range for array of length 3",
+            "neg: Cannot access index -1: out of range for array of length 3",
             "setidx: Cannot access index 0: object values are not indexable",
         ],
     );

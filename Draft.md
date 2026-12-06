@@ -3949,9 +3949,9 @@ The intentionally invalid programs under `examples/errors/` show private
 member access, final-class extension, runtime arithmetic failure, and syntax
 error diagnostics.
 
-String values support integer indexing and `.length`. Indexes follow Python
-sequence behavior: each index is a Unicode code point, negative indexes count
-from the end, and out-of-range indexes raise a runtime error. Grapheme
+String values support integer indexing and `.length`. Each index is a Unicode
+code point, negative or otherwise out-of-range indexes raise a runtime error,
+and the last character is reached with `text[text.length - 1]`. Grapheme
 clusters are not counted, and this differs from JavaScript UTF-16 indexing for
 some Unicode characters.
 
