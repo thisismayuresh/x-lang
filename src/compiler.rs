@@ -802,7 +802,7 @@ impl Compiler {
         match &statement.kind {
             StmtKind::Expression(expression) => {
                 self.compile_expression(expression)?;
-                self.emit(Op::Pop, span);
+                self.emit(Op::PopStatement, span);
             }
             StmtKind::Block(statements) => {
                 let mark = self.unit().temp_top;

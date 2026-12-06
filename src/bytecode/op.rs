@@ -38,6 +38,9 @@ pub enum Op {
     // ── stack ────────────────────────────────────────────────────────────
     /// Discard the top of the stack.
     Pop,
+    /// Discard the result of an expression statement. A `Promise` result
+    /// raises (an async call must be awaited).
+    PopStatement,
     /// Discard the top `count` values (statement results, temporaries).
     PopN(u16),
     /// Leave a block scope: freshen every local slot at or above `base`
@@ -360,6 +363,7 @@ impl Op {
             Self::True => "TRUE",
             Self::False => "FALSE",
             Self::Pop => "POP",
+            Self::PopStatement => "POP_STATEMENT",
             Self::PopN(_) => "POP_N",
             Self::CloseTo(_) => "CLOSE_TO",
             Self::Dup => "DUP",

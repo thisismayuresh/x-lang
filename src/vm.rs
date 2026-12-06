@@ -287,6 +287,14 @@ impl<'a> Vm<'a> {
             Op::Pop => {
                 self.stack.pop();
             }
+            Op::PopStatement => {
+                let value = self.stack.pop().unwrap_or(Value::Undefined);
+                if matches!(value, Value::Promise(_)) {
+                    return Err(self.fail(XError::runtime(
+                        "The asynchronous result was discarded — did you forget 'await'?",
+                    )));
+                }
+            }
             Op::PopN(count) => {
                 let count = count as usize;
                 let len = self.stack.len().saturating_sub(count);
@@ -3509,6 +3517,9 @@ impl<'a> Vm<'a> {
             ))),
             Value::Null => Err(XError::runtime(format!(
                 "Cannot access member '{name}' on null"
+            ))),
+            Value::Promise(_) => Err(XError::runtime(format!(
+                "Cannot read '{name}' from an asynchronous result — did you forget 'await'?"
             ))),
             other => Err(XError::runtime(format!(
                 "Value has no member '{name}' ({})",

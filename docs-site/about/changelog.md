@@ -96,6 +96,15 @@ on its own (`vscode-xlang/package.json`).
 
 ### Bug fixes
 
+- **Discarded async results and Promise member reads now match the reference
+  wording.** An expression statement whose value is a `Promise` raises
+  `The asynchronous result was discarded — did you forget 'await'?` instead
+  of silently dropping the call (`Op::PopStatement`). Reading a member on a
+  `Promise` (`p.then(...)`, `p.catch(...)`) reports
+  `Cannot read '<name>' from an asynchronous result — did you forget
+  'await'?`. Ported with the `AsyncPromiseRuntimeTests` batch from the Python
+  suite (`tests/python_async_promise_batch.rs`, 12 tests).
+
 - **`JSON.parse` failures now quote CPython's `json` wording.** Malformed
   documents report `Expecting property name enclosed in double quotes: line
   1 column 2 (char 1)`, `Expecting value`, `Expecting ',' delimiter`,
