@@ -3336,7 +3336,7 @@ false
 | Target                         | What `delete` does                                                                                |
 | ------------------------------ | ------------------------------------------------------------------------------------------------- |
 | `object.key` / `object["key"]` | Removes the key and its value; `in`, `Object.keys`, and `Object.values` stop reporting it.        |
-| `array[index]`                 | Splices the element out — the array shrinks and later elements shift left. Negative indices work. |
+| `array[index]`                 | Splices the element out — the array shrinks and later elements shift left. Negative indices are out of range. |
 | `instance.field`               | Removes the field from that instance only; visibility rules still apply.                          |
 
 Delete never no-ops: a missing entry is an error even where the matching
@@ -4852,11 +4852,11 @@ themselves are not a formal proof of Turing completeness. The current Python
 interpreter remains subject to practical memory, recursion, and execution-time
 limits.
 
-Strings are indexable and expose `.length`. Indexing follows Python sequence
-semantics: indices count Unicode code points, negative indices count backward
-from the end, and an out-of-range index reports a runtime error. It does not
-count grapheme clusters, and this differs from JavaScript's UTF-16 code-unit
-indexing for some characters.
+Strings are indexable and expose `.length`. Indexing counts Unicode code
+points and accepts non-negative offsets only; a negative or otherwise
+out-of-range index reports a runtime error, so the last character is
+`text[text.length - 1]`. It does not count grapheme clusters, and this
+differs from JavaScript's UTF-16 code-unit indexing for some characters.
 
 ## Language features implemented
 

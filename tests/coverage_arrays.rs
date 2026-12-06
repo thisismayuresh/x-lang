@@ -21,6 +21,20 @@ fn ok(source: &str, expected: &[&str]) {
     );
 }
 
+fn err(source: &str, needle: &str) {
+    let result = run(source);
+    assert!(!result.ok, "source:\n{source}\nexpected failure, got ok");
+    let messages: Vec<String> = result
+        .errors
+        .iter()
+        .map(|error| error.message.clone())
+        .collect();
+    assert!(
+        messages.iter().any(|message| message.contains(needle)),
+        "source:\n{source}\nexpected `{needle}` in {messages:?}"
+    );
+}
+
 #[test]
 fn arrays_0001() {
     ok("print([].length)", &["0"]);
@@ -548,7 +562,7 @@ fn arrays_0105() {
 
 #[test]
 fn arrays_0106() {
-    ok("print([1][-1])", &["1"]);
+    err("print([1][-1])", "Cannot access index -1: out of range for array of length 1");
 }
 
 #[test]
@@ -823,7 +837,7 @@ fn arrays_0160() {
 
 #[test]
 fn arrays_0161() {
-    ok("print([1, 2, 3][-1])", &["3"]);
+    err("print([1, 2, 3][-1])", "Cannot access index -1: out of range for array of length 3");
 }
 
 #[test]
@@ -1103,7 +1117,7 @@ fn arrays_0216() {
 
 #[test]
 fn arrays_0217() {
-    ok("print([3, 1, 2][-1])", &["2"]);
+    err("print([3, 1, 2][-1])", "Cannot access index -1: out of range for array of length 3");
 }
 
 #[test]
@@ -1392,7 +1406,7 @@ fn arrays_0272() {
 
 #[test]
 fn arrays_0273() {
-    ok("print([1, 2, 3, 4][-1])", &["4"]);
+    err("print([1, 2, 3, 4][-1])", "Cannot access index -1: out of range for array of length 4");
 }
 
 #[test]
@@ -1672,7 +1686,7 @@ fn arrays_0328() {
 
 #[test]
 fn arrays_0329() {
-    ok("print([0, -1, 5][-1])", &["5"]);
+    err("print([0, -1, 5][-1])", "Cannot access index -1: out of range for array of length 3");
 }
 
 #[test]
@@ -1985,7 +1999,7 @@ fn arrays_0384() {
 
 #[test]
 fn arrays_0385() {
-    ok("print([5, 4, 3, 2, 1][-1])", &["1"]);
+    err("print([5, 4, 3, 2, 1][-1])", "Cannot access index -1: out of range for array of length 5");
 }
 
 #[test]
@@ -2070,7 +2084,7 @@ fn arrays_0401() {
 
 #[test]
 fn arrays_0402() {
-    ok("print([\"a\"][-1])", &["a"]);
+    err("print([\"a\"][-1])", "Cannot access index -1: out of range for array of length 1");
 }
 
 #[test]
@@ -2165,7 +2179,7 @@ fn arrays_0420() {
 
 #[test]
 fn arrays_0421() {
-    ok("print([\"a\", \"b\"][-1])", &["b"]);
+    err("print([\"a\", \"b\"][-1])", "Cannot access index -1: out of range for array of length 2");
 }
 
 #[test]
@@ -2265,7 +2279,7 @@ fn arrays_0440() {
 
 #[test]
 fn arrays_0441() {
-    ok("print([\"b\", \"a\", \"c\"][-1])", &["c"]);
+    err("print([\"b\", \"a\", \"c\"][-1])", "Cannot access index -1: out of range for array of length 3");
 }
 
 #[test]
@@ -2365,7 +2379,7 @@ fn arrays_0460() {
 
 #[test]
 fn arrays_0461() {
-    ok("print([\"\"][-1])", &[""]);
+    err("print([\"\"][-1])", "Cannot access index -1: out of range for array of length 1");
 }
 
 #[test]

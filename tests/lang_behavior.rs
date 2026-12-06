@@ -1648,10 +1648,23 @@ function main() {
     print(sample.length);
     print(sample[0]);
     print(sample[2]);
-    print(sample[-1]);
+    print(sample[sample.length - 1]);
 }
 ",
         &["3", "A", "🙂", "🙂"],
+    );
+}
+
+#[test]
+fn string_negative_index_is_out_of_range() {
+    err(
+        "
+function main() {
+    let string sample = \"abc\";
+    print(sample[-1]);
+}
+",
+        "Cannot access index -1: out of range for string of length 3",
     );
 }
 
@@ -1706,15 +1719,15 @@ function main() {
 }
 
 #[test]
-fn negative_indexes_count_from_the_end() {
-    ok(
+fn negative_indexes_are_out_of_range() {
+    err(
         "
 function main() {
     let values = [1, 2, 3];
     print(values[-1]);
 }
 ",
-        &["3"],
+        "Cannot access index -1: out of range for array of length 3",
     );
     err(
         "

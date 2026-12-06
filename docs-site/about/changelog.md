@@ -63,6 +63,16 @@ on its own (`vscode-xlang/package.json`).
 
 ## Unreleased
 
+### Language semantics
+
+- **Negative bracket indices are out of range instead of counting from the
+  end.** `values[-1]` now raises the same `IndexOutOfBoundsException` as any
+  other out-of-range offset on arrays and strings; the last element is
+  `values[values.length - 1]`. This intentionally diverges from Python
+  sequence indexing. Writes, deletes, and optional `?[` reads follow the same
+  rule (`values?[-1]` yields `undefined`). Range-taking helpers such as
+  `slice` and `charAt` keep their existing negative-offset behaviour.
+
 ### CLI — `x init`
 
 - **`x init [name]` scaffolds a self-contained X project.** It creates
