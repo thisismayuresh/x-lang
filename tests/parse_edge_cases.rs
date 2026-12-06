@@ -199,20 +199,11 @@ fn crlf_tabs_and_byte_order_mark_still_parse() {
 }
 
 // ── KNOWN DIVERGENCES ─────────────────────────────────────────────────
-// - rust bug: deep unary chain (`!`×2000) aborts via stack overflow
-//   (SIGABRT) instead of a positioned depth diagnostic — repro:
-//   `let a = ` + `!`*2000 + `true;` through `parse_str`. Verified
-//   against the Python reference, which raises
-//   "Program is nested too deeply to parse" at 1:1009. Test
-//   `deep_unary_chains_report_a_positioned_diagnostic` is `#[ignore]`d;
-//   the same bug is `#[ignore]`d in `parse_diagnostics.rs`.
-// - rust bug: the lexer has no template-nesting depth limit — repro:
-//   `let a = ` + `{`y`*1500 + `1` + `}`y`*1500 + `;` through
-//   `Lexer::tokenize` returns `Ok` (one giant TemplateString token)
-//   where the reference raises LexError "Template literals are nested
-//   too deeply" at 1:>1. Test
-//   `nested_templates_report_a_lexical_diagnostic` is `#[ignore]`d; also
-//   `#[ignore]`d in `parse_diagnostics.rs`.
+// - fixed: deep unary chains (`!`×2000) now report the positioned
+//   "Program is nested too deeply to parse" diagnostic instead of
+//   aborting via stack overflow.
+// - fixed: the lexer now enforces a template-nesting depth limit and
+//   raises "Template literals are nested too deeply".
 // - Skipped for typecheck (PORT_GAPS.md): none — this suite is entirely
 //   parser/lexer level (0 of 13 tests are typecheck-only).
 // - Note: `parse_diagnostics.rs` carries duplicate copies of these 13

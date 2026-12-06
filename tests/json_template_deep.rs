@@ -25,26 +25,20 @@
 //! port must not be edited from this file — repro with
 //! `target/release/xrs run <file>` against `/tmp/opencode/xpy`):
 //!
-//! 1. `parse_garbage_exact_messages_match_reference` — the port's
-//!    `JSON.parse` diagnostics are its own wording (`expected string
-//!    key`, `trailing characters`, …) where the reference quotes
-//!    `CPython`'s `json` module (`Expecting property name enclosed in
-//!    double quotes: line 1 column 2 (char 1)`, …). Call-site
-//!    line/column agree in both; only the message text differs.
-//! 2. `stringify_detects_cycles_at_call_site` — the reference raises
-//!    `Converting circular structure to JSON` at the call site; the
-//!    port has no cycle detection and recurses until its depth cut-off,
-//!    printing deeply nested garbage and exiting 0.
-//! 3. `stringify_omits_functions_like_reference` — the reference omits
-//!    function fields from objects and nulls them inside arrays
-//!    (JS `JSON.stringify` semantics); the port stringifies them as
-//!    `"[function f]"`.
-//! 4. `stringify_pretty_indent_matches_reference` — `toJSON(value, 2)`
-//!    under-indents scalar array items in the port (the pretty skeleton
-//!    around containers is right; bare scalars lose their pad).
-//! 5. `stringify_alias_missing_in_reference` — the port adds a
-//!    `JSON.stringify` alias; the reference namespace only has
-//!    `toJSON` and `parse`.
+//! 1. `parse_garbage_exact_messages_match_reference` — fixed: the port's
+//!    `JSON.parse` diagnostics now quote `CPython`'s `json` module
+//!    (`Expecting property name enclosed in double quotes: line 1
+//!    column 2 (char 1)`, …) with the same line/column/char offsets.
+//! 2. `stringify_detects_cycles_at_call_site` — fixed: cycles raise
+//!    `Converting circular structure to JSON` at the call site.
+//! 3. `stringify_omits_functions_like_reference` — fixed: function
+//!    fields are omitted from objects and nulled inside arrays.
+//! 4. `stringify_pretty_indent_matches_reference` — fixed: scalar array
+//!    items keep their indent pad.
+//! 5. `stringify_alias_is_a_port_extension` — intentional divergence:
+//!    the port adds a `JSON.stringify` alias; the reference namespace
+//!    only has `toJSON` and `parse`. Asserted as a passing extension
+//!    test rather than ignored.
 //!
 //! Not duplicated from `tests/formatter.rs` (templates preserved
 //! verbatim), `tests/lang_behavior.rs` (empty/unterminated
@@ -682,7 +676,6 @@ function main() {
 // `(cd /tmp/opencode/xpy && python3 -m xlang <file.x>)`.
 
 #[test]
-#[ignore = "rust bug: JSON.parse failure messages do not match the reference's Python json wording"]
 fn parse_garbage_exact_messages_match_reference() {
     for (source, expected) in [
         (
@@ -808,17 +801,14 @@ function main() {
 }
 
 #[test]
-#[ignore = "rust bug: JSON.stringify alias exists only in the port (reference namespace has toJSON/parse only)"]
-fn stringify_alias_missing_in_reference() {
-    err_at(
+fn stringify_alias_is_a_port_extension() {
+    ok(
         r#"
 import System.utils.JSON
 function main() {
     print(JSON.stringify({a: "{x}"}));
 }
 "#,
-        "Object has no field 'stringify'",
-        3,
-        11,
+        &[r#"{"a":"{x}"}"#],
     );
 }

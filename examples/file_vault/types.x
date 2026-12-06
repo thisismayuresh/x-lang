@@ -74,6 +74,9 @@ export class VaultSpec {
     public static integer MAX_PIECES = 100000;
     public static integer DEFAULT_WORKERS = 4;
     public static integer MAX_WORKERS = 64;
+    public static integer DEFAULT_SHRED_PASSES = 3;
+    public static integer MAX_SHRED_PASSES = 7;
+    public static integer SHRED_CHUNK_SIZE = 1048576;
 }
 
 export class SplitOptions {
@@ -84,6 +87,8 @@ export class SplitOptions {
     public integer chunk = VaultSpec.DEFAULT_CHUNK_SIZE;
     public integer iterations = VaultSpec.DEFAULT_ITERATIONS;
     public integer workers = VaultSpec.DEFAULT_WORKERS;
+    public boolean shred = false;
+    public integer shredPasses = VaultSpec.DEFAULT_SHRED_PASSES;
     public boolean overwrite = false;
     public boolean quiet = false;
     public boolean help = false;

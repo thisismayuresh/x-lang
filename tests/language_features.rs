@@ -12,11 +12,9 @@
 //! - new (ported here): **0**
 //! - skipped (typecheck-only, `PORT_GAPS.md)`: **0** — the reference file
 //!   contains no typecheck-only tests; every test drives the interpreter.
-//! - `#[ignore]`d rust bugs (in `control_flow.rs`, not here): **4** —
-//!   `match_null_pattern`, `match_over_array_inputs` (null match pattern
-//!   never matches), `builtin_trace_decorator`, `trace_on_class_and_method`
-//!   (`@trace` builtin is a no-op). See the KNOWN DIVERGENCES block at the
-//!   end of `control_flow.rs`.
+//! - `#[ignore]`d rust bugs: **0** — the four previously listed
+//!   (`match_null_pattern`, `match_over_array_inputs`, and the `@trace`
+//!   decorator tests) are fixed and now pass.
 //!
 //! Name mapping (Python → `control_flow.rs`): switch/match tests gained a
 //! `switch_`/`match_` prefix, plus three renames —

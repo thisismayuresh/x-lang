@@ -390,23 +390,15 @@ fn cli_agrees_with_api_on_dunder_rejection() {
     );
 }
 
-// KNOWN DIVERGENCES (reported, not fixed):
-// - rust bug: no maximum string length — `"ab".repeat(10000001)`
-//   succeeds (reference: `exceeds the maximum string length of
-//   10000000`); larger counts attempt multi-GB allocations and abort
-//   the process with a Rust OOM message instead of an X error.
-//   `string_repeat_is_capped` above is `#[ignore]`d.
-// - rust bug: `JSON.parse` has no depth limit (reference caps at 500
-//   with `nests too deeply`); extreme nesting overflows the stack and
-//   aborts the process (exit 134) — a DoS on hostile input. Two tests
-//   above are `#[ignore]`d.
-// - rust bug: `Math.pow(9, 999999999)` prints `inf`; the reference
-//   raises `math range error`.
-// - rust bug: the library API (`x_lang::api::run_files`) silently
-//   skips imports it cannot resolve (the CLI reports them) — the
-//   playground WASM therefore accepts `import os`. Test
-//   `library_api_rejects_unresolvable_imports_too` above is
-//   `#[ignore]`d.
+// KNOWN DIVERGENCES (previously reported; now fixed):
+// - fixed: strings are capped at 10,000,000 characters —
+//   `"ab".repeat(10000001)` raises the reference's
+//   `exceeds the maximum string length of 10000000`.
+// - fixed: `JSON.parse` enforces the 500-level depth cap and raises
+//   `nests too deeply` instead of overflowing the stack.
+// - fixed: `Math.pow(9, 999999999)` raises `math range error`.
+// - fixed: the library API (`x_lang::api::run_files`) rejects
+//   unresolvable imports just like the CLI.
 // - message-only: unresolvable imports report
 //   `cannot resolve import 'os'` where the reference says
 //   `… does not exist`; the tests assert the port's wording. Same

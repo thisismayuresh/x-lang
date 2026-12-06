@@ -831,10 +831,9 @@ fn crlf_tabs_and_byte_order_mark_still_parse() {
 }
 
 // ── KNOWN DIVERGENCES ─────────────────────────────────────────────────
-// - rust bug: deep unary chain (`!`×2000) aborts via stack overflow
-//   instead of a positioned depth diagnostic
+// - fixed: deep unary chains now report a positioned depth diagnostic
 //   (`deep_unary_chains_report_a_positioned_diagnostic`).
-// - rust bug: the lexer has no template-nesting depth limit
+// - fixed: the lexer now enforces a template-nesting depth limit
 //   (`nested_templates_report_a_lexical_diagnostic`).
 // - The reference's 100_000-character-line test is scaled down to stay
 //   under the Rust API's 64_000-byte file cap (a separate known

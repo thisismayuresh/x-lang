@@ -38,6 +38,39 @@ fn messages(result: &api::RunResult) -> Vec<&str> {
 const USER_REPORT: &str = "integer function hello() {\n    let integer a =\"Hello\"\n    print(a)\n    return \"hello world\";\n}\n\nprint(hello());\n";
 
 #[test]
+fn bare_return_is_allowed_in_void_functions_and_methods() {
+    let source = r"
+void function stop(integer value) {
+    if (value < 0) {
+        return;
+    }
+    print(value);
+}
+
+class Box {
+    void close() {
+        return;
+    }
+}
+
+function main() {
+    stop(-1);
+    stop(3);
+    let Box box = new Box();
+    box.close();
+    return 0;
+}
+";
+    let result = run(source, &config(""));
+    assert!(
+        result.ok,
+        "bare return in void code should not be a type error: {:?}",
+        result.errors
+    );
+    assert_eq!(result.output, vec!["3".to_string()]);
+}
+
+#[test]
 fn reported_strict_program_rejects_initializer_and_return() {
     let result = run(USER_REPORT, &config("[features]\nstrict_typing = true\n"));
     assert!(!result.ok, "expected type errors: {:?}", result.errors);

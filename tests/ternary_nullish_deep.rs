@@ -26,16 +26,32 @@
 //! through `?[]` but `null` through plain `[]` (falsy-null edit in the
 //! reference).
 //!
-//! Divergences from the reference are kept as `#[ignore]`d tests with
-//! `rust bug:` reasons — see the KNOWN DIVERGENCES block at the bottom
-//! of this file.
+//! Divergences from the reference are documented in the KNOWN
+//! DIVERGENCES block at the bottom of this file; fixed ones are recorded
+//! there too instead of leaving stale `#[ignore]`d tests.
+
+use std::path::Path;
 
 use x_lang::api::{self, run_files};
+use x_lang::config;
 
 fn run(source: &str) -> api::RunResult {
     run_files(
         &[("main.x".to_string(), source.to_string())],
         Some("main.x"),
+    )
+}
+
+/// Like [`run`], but through the config path so the pre-execution type
+/// checker runs (the reference interpreter always validates).
+fn run_typed(source: &str) -> api::RunResult {
+    let cfg = config::config_from_str("", Path::new("x.toml")).expect("valid x.toml");
+    api::run_files_with_config(
+        &[("main.x".to_string(), source.to_string())],
+        Some("main.x"),
+        &[],
+        false,
+        Some(&cfg),
     )
 }
 
@@ -582,23 +598,35 @@ fn continue_call_chain_after_missing_member() {
     );
 }
 
-// ── rust bug: the reference typechecker rejects assigning `null` to a
-// declared non-nullable type; the rust typechecker accepts it and the
-// program runs. (`object` accepts null in both.) ───────────────────────
+// ── fixed: the reference typechecker rejects assigning `null` to a
+// declared non-nullable type, and so does the port's type checker.
+// (`object` accepts null in both.) ────────────────────────────────────
 
 #[test]
-#[ignore = "rust bug: null assigned to non-nullable declared type passes the typechecker"]
 fn null_literal_for_non_nullable_class_type() {
-    err_at(
+    let result = run_typed(
         r#"class Box {
     int value;
     public Box(int value) { this.value = value; }
 }
 let nb: Box = null;
 print("ran");"#,
-        "Cannot assign 'null'",
-        5,
-        1,
+    );
+    assert!(!result.ok, "expected failure, got ok");
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|error| error.message.contains("Cannot assign 'null'")),
+        "errors: {:?}",
+        result.errors
+    );
+    let error = &result.errors[0];
+    assert_eq!(
+        (error.line, error.column),
+        (Some(5), Some(1)),
+        "errors: {:?}",
+        result.errors
     );
 }
 
@@ -770,10 +798,12 @@ print(objn ? (objn?.a?.v ?? 0) > 5 ? "big" : "small" : "noobj");
     );
 }
 
-// KNOWN DIVERGENCES (reported, not fixed) — the remaining `#[ignore]`d
-// test above belongs to this root cause:
+// KNOWN DIVERGENCES:
 //
-// - rust bug: assigning `null` to a declared non-nullable type
+// - fixed: assigning `null` to a declared non-nullable type
 //   (`let s: string = null;`, `let n: int = null;`, `let nb: Box =
-//   null;`) is a type error in the reference but accepted here, so the
-//   program runs. `let o: object = null;` is accepted by both.
+//   null;`) is rejected by the pre-execution type checker with the
+//   reference message. The test now runs through
+//   `run_files_with_config` (type checker on) because the config-less
+//   `run_files` library entry point only performs runtime checks;
+//   `let o: object = null;` is accepted by both.

@@ -1135,17 +1135,11 @@ any function main() {
     );
 }
 
-// KNOWN DIVERGENCES (reported, not fixed):
-// - rust bug: `null` literal match patterns never match — the pattern
-//   compiles to the string constant `"null"` (src/compiler.rs:1213,
-//   src/parser/pattern.rs:49). Repro:
-//   `match (null) { null => "empty", _ => "other" }` → `other`.
-//   Tests `match_null_pattern` and `match_over_array_inputs` above are
-//   `#[ignore]`d; the same bug is documented in lang_behavior.rs.
-// - rust bug: the `@trace` builtin is a no-op in this port — it returns
-//   the decorated target but never logs `Calling work` /
-//   `Constructing Box`. Tests `builtin_trace_decorator` and
-//   `trace_on_class_and_method` above are `#[ignore]`d; also documented
-//   in lang_behavior.rs.
+// KNOWN DIVERGENCES (previously reported; now fixed):
+// - fixed: `null` literal match patterns now match correctly
+//   (`match (null) { null => "empty", _ => "other" }` → `empty`).
+//   `match_null_pattern` and `match_over_array_inputs` pass.
+// - fixed: `@trace` now logs `Calling …` / `Constructing …`; the
+//   `builtin_trace_decorator` and `trace_on_class_and_method` tests pass.
 // - Skipped here (typecheck gap / PORT_GAPS.md): runtime type-annotation
 //   validation tests from the reference suite.

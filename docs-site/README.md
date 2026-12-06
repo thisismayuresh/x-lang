@@ -234,6 +234,7 @@ in the Rust binary. `--watch` works for `run`, `check`, and `format`, and
 ```sh
 x run path/to/main.x [arguments...]
 x path/to/main.x [arguments...]
+x init [name]
 x check path/to/main.x
 x lint path/to/main.x
 x build path/to/main.x
@@ -252,6 +253,18 @@ x help
 
 - `run` executes an X source file and supplies remaining command-line values
   through the `string[] args` parameter to `main`.
+- `init [name]` scaffolds a self-contained project in `./<name>/`: a named
+  `x.<name>.toml` config, a starter entry file (`main.x`), an executable `x`
+  launcher, a bundled copy of the `xrs` runtime, `README.md`, and a
+  `.gitignore` for the binary. `x` is the project-local launcher; `xrs` is
+  the interpreter binary it executes. The launcher prefers the bundled copy
+  and falls back to an `xrs` on `PATH`. On a terminal it asks for the
+  project name, entry file, strict typing, type checker, and whether to bundle
+  the runtime;
+  `--yes` accepts the defaults. `--directory`, `--entry`, `--name`,
+  `--strict`/`--no-strict`, `--no-type-checker`, `--no-binary`, `--here`,
+  `--force`, and `-y` make it scriptable. A non-empty target is refused
+  unless `--force` is given. Run the result with `cd <name> && ./x run main.x`.
 - Running `x file.x` is shorthand for `x run file.x`.
 - The entry file may have any name; `main.x` is only the CLI/playground
   default. A zero- or one-argument `main` is auto-invoked when present;
@@ -318,7 +331,10 @@ x help
 ## Project configuration
 
 The CLI discovers `x.toml` in the current directory by default, falling back
-to the source file's directory when the current directory has none. Pass
+to the source file's directory when the current directory has none. A named
+project config written by `x init`, `x.<project>.toml`, is also discovered
+when no `x.toml` is present (`x.toml` always wins; `x.test.toml` is never
+treated as a project config). Pass
 `--config path/to/file.toml` to select another file, or `--no-config` to
 disable discovery. Command-line `--feature NAME=on|off` settings override
 feature values in TOML. The supported features are `access_modifiers`,
@@ -3381,7 +3397,7 @@ System/
 │   ├── FileSystem                 # file operations, plus every *Async twin
 │   │   ├── exists, isFile, isDirectory
 │   │   ├── readText, writeText, appendText
-│   │   ├── size, readBytes, writeBytes, appendBytes
+│   │   ├── size, readBytes, writeBytes, overwriteBytes, appendBytes
 │   │   ├── createDirectory, listDirectory
 │   │   ├── deleteFile, deleteDirectory
 │   │   └── existsAsync, readTextAsync, writeTextAsync, ...
@@ -3466,6 +3482,7 @@ Text operations use UTF-8. **CLI only:** the browser playground compiles
 | `size`            | `integer size(string path)`                    | Returns the file size in bytes.                                                           |
 | `readBytes`       | `integer[] readBytes(string path, integer offset, integer length)` | Reads up to `length` raw bytes at `offset`; each element is `0..255`. Capped at 64 MiB per call. |
 | `writeBytes`      | `void writeBytes(string path, integer[] bytes)` | Creates or replaces a file with raw bytes (or a string's UTF-8 bytes).                    |
+| `overwriteBytes`  | `void overwriteBytes(string path, integer offset, integer[] bytes)` | Writes raw bytes at `offset` in place without truncating, so an existing file can be streamed over chunk by chunk; writing past EOF extends it. |
 | `appendBytes`     | `void appendBytes(string path, integer[] bytes)` | Appends raw bytes, creating the file if needed.                                          |
 | `createDirectory` | `void createDirectory(string path)`            | Creates a directory and missing parent directories; succeeds if it already exists.        |
 | `listDirectory`   | `string[] listDirectory(string path)`          | Returns immediate entry names in sorted order.                                            |
@@ -4587,8 +4604,8 @@ golden-parses every program under `examples/`. One command runs everything:
 cargo test --release
 ```
 
-The release suite currently contains **3,473 tests** (3,414 passing,
-59 ignored), including generated expression matrices for numbers, strings,
+The release suite currently contains **3,492 tests** (3,488 passing,
+4 ignored), including generated expression matrices for numbers, strings,
 arrays, nullish/object behaviour, and Math/type operations.
 
 ### Continuous integration
@@ -4597,7 +4614,7 @@ arrays, nullish/object behaviour, and Math/type operations.
 `development` and `main` with three jobs:
 
 - **cargo test**: the full suite above.
-- **playground WASM freshness**: rebuilds the wasm library with
+- **Playground WebAssembly matches current source**: rebuilds the wasm library with
   `cargo build --release --target wasm32-unknown-unknown --lib` and `cmp`s
   it against the committed `docs-site/xrs.wasm`, then verifies the
   committed binary exposes the worker's C-ABI exports
@@ -4635,6 +4652,7 @@ reads and lists it, then removes the file and its now-empty directory. The
 
 ```sh
 x run examples/file_vault/file_vault.x split archive.tar --pieces 8
+x run examples/file_vault/file_vault.x split archive.tar --pieces 8 --shred
 x run examples/file_vault/file_vault.x info archive.tar.xvault.json
 x run examples/file_vault/file_vault.x merge archive.tar.xvault.json
 ```
@@ -4646,9 +4664,12 @@ them back with the same password. It streams through bounded
 memory, and it encrypts pieces with `System.concurrent.Thread` workers (bounded
 by `--workers`). The manifest records the PBKDF2-HMAC-SHA-256 salt/iterations,
 the AES-256-CTR nonce, the original name/kind/size, folder entries and empty
-directories, per-piece lengths and HMAC tags, and a manifest MAC. A wrong
-password, a missing piece, or a modified byte fails the merge and removes the
-partial plaintext. See
+directories, per-piece lengths and HMAC tags, and a manifest MAC. Pass
+`--shred` to overwrite the original file or folder with random bytes (default
+three passes, tune with `--shred-passes`) and unlink it only after the vault is
+written; this is best-effort, since copy-on-write, journaling, snapshots, and
+SSD wear-levelling can retain old blocks. A wrong password, a missing piece, or
+a modified byte fails the merge and removes the partial plaintext. See
 [`examples/file_vault/README.md`](../examples/file_vault/README.md) for the
 format, the worker model, and security notes.
 

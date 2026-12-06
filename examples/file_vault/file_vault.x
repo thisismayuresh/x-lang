@@ -16,6 +16,7 @@
 // Run:
 //   x run examples/file_vault/file_vault.x help
 //   x run examples/file_vault/file_vault.x split archive.tar --pieces 8
+//   x run examples/file_vault/file_vault.x split archive.tar --pieces 8 --shred
 //   x run examples/file_vault/file_vault.x split photos --pieces 12
 //   x run examples/file_vault/file_vault.x merge archive.tar.xvault.json
 //   x run examples/file_vault/file_vault.x info archive.tar.xvault.json

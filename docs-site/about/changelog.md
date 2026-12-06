@@ -16,7 +16,7 @@ on its own (`vscode-xlang/package.json`).
 
 - **`x-lang` crate — `0.2.0`** (`Cargo.toml`; the Python `x` CLI package
   and `pyproject.toml` are gone — the Rust `xrs` binary implements
-  `run` / `check` / `format` / `repl` / `version` / `help`, plus
+  `run` / `init` / `check` / `format` / `repl` / `version` / `help`, plus
   `--watch` for `run`, `check`, and `format`)
 - **VS Code extension — `0.1.7`** (`vscode-xlang/package.json`; bundles
   the Rust `xlsp` language server; the Python server is gone)
@@ -62,6 +62,67 @@ on its own (`vscode-xlang/package.json`).
 
 
 ## Unreleased
+
+### CLI — `x init`
+
+- **`x init [name]` scaffolds a self-contained X project.** It creates
+  `./<name>/` with a named `x.<name>.toml` config, a starter entry file
+  (`main.x`), an executable `x` launcher, a bundled copy of the `xrs`
+  runtime (`--no-binary` opts out), `README.md`, and a `.gitignore`. The
+  executable `x` is the project-level entry point; `xrs` is the interpreter
+  it executes, bundled by default and falling back to an `xrs` on `PATH`.
+  Generated READMEs explain both. On a
+  terminal it asks for the project name, entry file, strict typing, type
+  checker, and whether to bundle the runtime; `--yes` accepts defaults, and
+  `--directory`, `--entry`, `--name`, `--strict`/`--no-strict`,
+  `--no-type-checker`, `--here`, `--force`, and `-y` make it scriptable.
+  Non-empty targets are refused unless `--force` is passed.
+- **`x.<project>.toml` is discovered when `x.toml` is absent.** Discovery
+  still prefers `x.toml`; among named configs the lexicographically first is
+  used, and `x.test.toml` is never treated as a project config. The LSP uses
+  the same discovery, so editor settings follow the generated project.
+- Covered by `tests/cli_init.rs` (5 tests: scaffold + bundled/launcher run,
+  named-config discovery, overwrite safety, flag matrix, usage errors).
+
+### Bug fixes
+
+- **`JSON.parse` failures now quote CPython's `json` wording.** Malformed
+  documents report `Expecting property name enclosed in double quotes: line
+  1 column 2 (char 1)`, `Expecting value`, `Expecting ',' delimiter`,
+  `Extra data`, `Unterminated string starting at`, invalid escapes, and
+  control characters with the same `line/column/char` offsets as the
+  reference. The parser now carries a positioned `JsonError` and formats
+  offsets via `json_location`; the 500-level `nests too deeply` cap is
+  unchanged. `tests/json_template_deep.rs::parse_garbage_exact_messages_match_reference`
+  is un-ignored.
+- **Stale `KNOWN DIVERGENCES` blocks reconciled.** Match-null, destructuring
+  default+rest, local `const`, same-arity overloads, `@trace`, nested
+  classes, deep unary/template nesting, the string-length cap, `Math.pow`
+  range, JSON depth/cycles/functions/indent, and library import rejection
+  were already fixed; their comments and `#[ignore]` markers are cleared.
+  The `null`-to-non-nullable test now runs through the config/type-checker
+  path that the CLI and reference use. Only the intentional Set hash-order
+  divergence remains ignored.
+
+### File vault
+
+- **`split --shred` removes the original after the vault is written.** It
+  overwrites the file (or every file in a folder) in place with random bytes
+  through the new `FileSystem.overwriteBytes(path, offset, bytes)` primitive,
+  repeats for `--shred-passes` (default 3), then unlinks the file and removes
+  empty directories. The new primitive writes at an offset without
+  truncating, so shredding streams in 1 MiB chunks; it is documented as
+  best-effort because copy-on-write, journaling, snapshots, and SSD
+  wear-levelling can retain old blocks.
+
+### Type checker
+
+- **Bare `return;` is legal in `void` functions, methods, and constructors
+  again.** The checker treated the missing value as an error
+  (`Missing return value of type 'void'`) even though the language permits an
+  early bare return. Fixed in `src/type_checker.rs` and pinned by
+  `tests/type_checking.rs::bare_return_is_allowed_in_void_functions_and_methods`;
+  returning a value from `void` code still errors.
 
 ### Async
 
@@ -373,7 +434,7 @@ Branch: `feat/rust-compiler-and-wasm-playground`.
   (`src/wasm_api.rs`), and a faithful port of the reference formatter
   (`src/formatter.rs`). The toolchain is pinned in `rust-toolchain.toml`
   (1.99.1 + `wasm32-unknown-unknown`), which is what makes release wasm
-  builds byte-reproducible for CI's freshness check.
+  builds byte-reproducible for CI's Playground WebAssembly matches current source check.
 - **190 tests, one command** — `cargo test --release` runs the unit tests
   beside the modules (`#[cfg(test)]` under `src/`), the embedding-API
   integration suite (`tests/api.rs`: run files, diagnostics, multi-file
@@ -419,7 +480,7 @@ Branch: `feat/rust-compiler-and-wasm-playground`.
   changing `src/`, rebuild with
   `cargo build --release --target wasm32-unknown-unknown --lib` and copy
   `target/wasm32-unknown-unknown/release/x_lang.wasm` to
-  `docs-site/xrs.wasm`. CI's **playground WASM freshness** job rebuilds and
+  `docs-site/xrs.wasm`. CI's **Playground WebAssembly matches current source** job rebuilds and
   `cmp`s the binary so a stale committed wasm fails the check. Multi-file
   runs merge helper-file declarations into the entry program (`import`
   linking is not implemented in this VM yet), and **Format** (Ctrl+S) runs
@@ -725,7 +786,7 @@ Branch: `feat/rust-compiler-and-wasm-playground`.
 
 - **CI rewritten for Rust** — `.github/workflows/tests.yml` now runs three
   jobs on every push and pull request: `cargo test --release` (the whole
-  suite); a **playground WASM freshness** check that rebuilds the wasm
+  suite); a **Playground WebAssembly matches current source** check that rebuilds the wasm
   library and `cmp`s it against the committed `docs-site/xrs.wasm` (then
   verifies the binary exports the worker's C-ABI); and `node --check` over
   the authored docs-site JavaScript. The Python jobs (pytest on 3.10 and
