@@ -1,14 +1,17 @@
 //! `xrs` — command-line front end for the X language.
 //!
 //! Subcommands mirror the reference `x` CLI surface that this port still
-//! aims at (`run`, `format`, `check`, `version`, `help`); running a file
-//! with no subcommand is shorthand for `run`. `x.toml` discovery,
+//! aims at (`run`, `init`, `format`, `check`, `version`, `help`); running a
+//! file with no subcommand is shorthand for `run`. `x.toml` discovery,
 //! `--config`/`--no-config`, `[scripts]`, `[cli]`, and `[run]` come from
 //! [`x_lang::config`].
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::fs;
 use std::io::{IsTerminal as _, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -31,6 +34,7 @@ X language CLI (Rust implementation)
 
 Usage:
   xrs [run] <file.x> [args...]     Run a program (default subcommand)
+  xrs init [name]                  Scaffold a self-contained X project
   xrs repl                         Start an interactive session
   xrs format <file.x>              Rewrite the file with canonical formatting
   xrs check <file.x>               Lex and parse only; report errors
@@ -54,7 +58,7 @@ string array (same as the reference `x run file.x ...`).
 /// reference prints its full multi-line argparse usage block; these carry
 /// the same shape with only the flags this binary actually accepts.
 const MAIN_USAGE: &str =
-    "usage: x [-h] [-V] [--color {auto,always,never}] {run,format,check,version,help} ...";
+    "usage: x [-h] [-V] [--color {auto,always,never}] {run,init,format,check,version,help} ...";
 const RUN_USAGE: &str = "usage: x run [-h] [--color {auto,always,never}] source ...";
 
 /// `usage: x <command> [-h] [--color {auto,always,never}] source`
@@ -138,6 +142,7 @@ fn main() -> ExitCode {
     let command = argv.remove(0);
     match command.as_str() {
         "run" => run_branch(&argv, &flags),
+        "init" => cmd_init(&argv),
         "repl" => with_config(&flags, None, |loaded| {
             ExitCode::from(x_lang::repl::run(&loaded.config) as u8)
         }),
@@ -1463,6 +1468,483 @@ fn file_name(path: &str) -> String {
     Path::new(path).file_name().map_or_else(
         || path.to_string(),
         |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+const INIT_USAGE: &str = "\
+usage: x init [name] [options]
+
+Scaffold a self-contained X project: a named x.<project>.toml config, a
+starter .x file, an `x` launcher, and a bundled copy of the X runtime.
+
+Options:
+  --directory <path>   Target directory (default: ./<name>)
+  --here               Initialize in the current directory
+  --entry <file>       Entry file name (default: main.x)
+  --name <name>        Project name (skips the prompt)
+  --strict             Enable strict typing
+  --no-strict          Disable strict typing (default)
+  --no-type-checker    Disable the pre-execution type checker
+  --no-binary          Do not bundle the xrs runtime
+  --yes, -y            Accept defaults without prompting
+  --force              Overwrite files in a non-empty target
+  -h, --help           Show this help
+";
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Default)]
+struct InitOptions {
+    name: Option<String>,
+    directory: Option<PathBuf>,
+    entry: Option<String>,
+    strict: Option<bool>,
+    type_checker: Option<bool>,
+    bundle_runtime: Option<bool>,
+    here: bool,
+    yes: bool,
+    force: bool,
+}
+
+struct InitFailure {
+    message: String,
+    usage: bool,
+}
+
+impl InitFailure {
+    fn usage(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            usage: true,
+        }
+    }
+
+    fn fail(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            usage: false,
+        }
+    }
+}
+
+fn cmd_init(argv: &[String]) -> ExitCode {
+    match run_init(argv) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => {
+            if failure.usage {
+                eprintln!("{INIT_USAGE}\nx init: error: {}", failure.message);
+                ExitCode::from(2)
+            } else {
+                eprintln!("x init: {}", failure.message);
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+fn run_init(argv: &[String]) -> Result<(), InitFailure> {
+    let mut options = InitOptions::default();
+    let mut positionals: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < argv.len() {
+        let arg = &argv[index];
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "-h" | "--help" => {
+                print!("{INIT_USAGE}");
+                return Ok(());
+            }
+            "-y" | "--yes" => options.yes = true,
+            "--force" => options.force = true,
+            "--here" => options.here = true,
+            "--strict" => options.strict = Some(true),
+            "--no-strict" => options.strict = Some(false),
+            "--type-checker" => options.type_checker = Some(true),
+            "--no-type-checker" => options.type_checker = Some(false),
+            "--bundle-binary" => options.bundle_runtime = Some(true),
+            "--no-binary" => options.bundle_runtime = Some(false),
+            "--name" => {
+                options.name = Some(init_value(argv, &mut index, inline, "--name")?);
+            }
+            "--directory" | "--dir" => {
+                let value = init_value(argv, &mut index, inline, flag)?;
+                options.directory = Some(PathBuf::from(value));
+            }
+            "--entry" => {
+                options.entry = Some(init_value(argv, &mut index, inline, "--entry")?);
+            }
+            other if other.starts_with('-') && other != "-" => {
+                return Err(InitFailure::usage(format!(
+                    "unrecognized arguments: {other}"
+                )));
+            }
+            _ => positionals.push(arg.clone()),
+        }
+        index += 1;
+    }
+    if positionals.len() > 1 {
+        return Err(InitFailure::usage(format!(
+            "unrecognized arguments: {}",
+            positionals[1..].join(" ")
+        )));
+    }
+    if options.name.is_none() {
+        options.name = positionals.into_iter().next();
+    }
+    if options.name.as_deref() == Some(".") {
+        options.name = None;
+        options.here = true;
+    }
+    let interactive =
+        !options.yes && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    create_project(options, interactive)
+}
+
+fn init_value(
+    argv: &[String],
+    index: &mut usize,
+    inline: Option<&str>,
+    flag: &str,
+) -> Result<String, InitFailure> {
+    if let Some(value) = inline {
+        return Ok(value.to_string());
+    }
+    *index += 1;
+    argv.get(*index)
+        .cloned()
+        .ok_or_else(|| InitFailure::usage(format!("argument {flag}: expected one argument")))
+}
+
+fn create_project(mut options: InitOptions, interactive: bool) -> Result<(), InitFailure> {
+    let cwd = std::env::current_dir().map_err(|error| {
+        InitFailure::fail(format!("cannot read the working directory: {error}"))
+    })?;
+
+    let mut name = options.name.take();
+    if name.as_deref().is_none_or(|value| value.trim().is_empty()) {
+        let default = if options.here {
+            cwd.file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("x-app")
+        } else if let Some(directory) = options.directory.as_deref() {
+            directory
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("x-app")
+        } else {
+            "x-app"
+        };
+        name = Some(if interactive {
+            ask("Project name", default)?
+        } else {
+            default.to_string()
+        });
+    }
+    let name = sanitize_project_name(&name.unwrap_or_default());
+
+    let entry = match options.entry.take() {
+        Some(entry) => normalize_entry(&entry)?,
+        None if interactive => normalize_entry(&ask("Entry file", "main.x")?)?,
+        None => "main.x".to_string(),
+    };
+
+    let strict = match options.strict {
+        Some(value) => value,
+        None if interactive => ask_bool("Enable strict typing?", false)?,
+        None => false,
+    };
+    let type_checker = match options.type_checker {
+        Some(value) => value,
+        None if interactive => ask_bool("Enable the type checker?", true)?,
+        None => true,
+    };
+    let bundle = match options.bundle_runtime {
+        Some(value) => value,
+        None if interactive => ask_bool("Bundle the X runtime binary?", true)?,
+        None => true,
+    };
+
+    let target = if options.here {
+        cwd.clone()
+    } else if let Some(directory) = options.directory.take() {
+        if directory.is_absolute() {
+            directory
+        } else {
+            cwd.join(directory)
+        }
+    } else {
+        cwd.join(&name)
+    };
+
+    if target.exists() {
+        let non_empty = fs::read_dir(&target)
+            .map_err(|error| {
+                InitFailure::fail(format!("cannot read '{}': {error}", target.display()))
+            })?
+            .next()
+            .is_some();
+        if non_empty && !options.force {
+            return Err(InitFailure::fail(format!(
+                "directory '{}' is not empty (pass --force to overwrite)",
+                target.display()
+            )));
+        }
+    } else {
+        fs::create_dir_all(&target).map_err(|error| {
+            InitFailure::fail(format!("cannot create '{}': {error}", target.display()))
+        })?;
+    }
+
+    let config_name = format!("x.{name}.toml");
+    let mut written = vec![config_name.clone(), entry.clone()];
+    write_project_file(
+        &target,
+        &config_name,
+        &init_config(&name, strict, type_checker),
+        options.force,
+    )?;
+    write_project_file(&target, &entry, &init_entry(&name, strict), options.force)?;
+    write_project_file(&target, "x", init_launcher(), options.force)?;
+    write_project_file(
+        &target,
+        "README.md",
+        &init_readme(&name, &config_name, &entry),
+        options.force,
+    )?;
+    write_project_file(&target, ".gitignore", "/xrs\n/build/\n", options.force)?;
+    written.push("x".to_string());
+    written.push("README.md".to_string());
+    written.push(".gitignore".to_string());
+    #[cfg(unix)]
+    {
+        let launcher = target.join("x");
+        let _ = fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755));
+    }
+    if bundle {
+        if bundle_runtime(&target)? {
+            written.push("xrs".to_string());
+        } else {
+            println!("note: runtime not bundled (run x init through the xrs binary)");
+        }
+    }
+
+    println!("Created X project '{name}' in {}", target.display());
+    for file in &written {
+        println!("  {file}");
+    }
+    println!();
+    println!("Run it with:");
+    if options.here {
+        println!("  ./x run {entry}");
+    } else {
+        println!("  cd {} && ./x run {entry}", target.display());
+    }
+    Ok(())
+}
+
+fn ask(label: &str, default: &str) -> Result<String, InitFailure> {
+    eprint!("{label} [{default}]: ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let read = std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|error| InitFailure::fail(format!("cannot read input: {error}")))?;
+    if read == 0 {
+        return Ok(default.to_string());
+    }
+    let answer = line.trim();
+    if answer.is_empty() {
+        Ok(default.to_string())
+    } else {
+        Ok(answer.to_string())
+    }
+}
+
+fn ask_bool(label: &str, default: bool) -> Result<bool, InitFailure> {
+    loop {
+        let hint = if default { "Y/n" } else { "y/N" };
+        eprint!("{label} [{hint}]: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let read = std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|error| InitFailure::fail(format!("cannot read input: {error}")))?;
+        if read == 0 {
+            return Ok(default);
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" => return Ok(default),
+            "y" | "yes" => return Ok(true),
+            "n" | "no" => return Ok(false),
+            _ => eprintln!("Please answer y or n."),
+        }
+    }
+}
+
+fn sanitize_project_name(raw: &str) -> String {
+    let mut name = String::new();
+    for character in raw.trim().chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+            name.push(character);
+        } else if character.is_whitespace() || character == '.' {
+            name.push('-');
+        }
+    }
+    let name = name.trim_matches('-');
+    if name.is_empty() {
+        "x-app".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn normalize_entry(raw: &str) -> Result<String, InitFailure> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Ok("main.x".to_string());
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err(InitFailure::usage("entry file must be a plain file name"));
+    }
+    Ok(if name.ends_with(".x") {
+        name.to_string()
+    } else {
+        format!("{name}.x")
+    })
+}
+
+fn write_project_file(
+    directory: &Path,
+    name: &str,
+    contents: &str,
+    force: bool,
+) -> Result<(), InitFailure> {
+    let path = directory.join(name);
+    if path.exists() && !force {
+        return Err(InitFailure::fail(format!(
+            "'{}' already exists (pass --force to overwrite)",
+            path.display()
+        )));
+    }
+    fs::write(&path, contents)
+        .map_err(|error| InitFailure::fail(format!("cannot write '{}': {error}", path.display())))
+}
+
+fn bundle_runtime(directory: &Path) -> Result<bool, InitFailure> {
+    let exe = std::env::current_exe().map_err(|error| {
+        InitFailure::fail(format!("cannot locate the running xrs binary: {error}"))
+    })?;
+    let file_name = exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !matches!(file_name, "xrs" | "xrs.exe") {
+        return Ok(false);
+    }
+    let target = directory.join(if cfg!(windows) { "xrs.exe" } else { "xrs" });
+    fs::copy(&exe, &target)
+        .map_err(|error| InitFailure::fail(format!("cannot bundle the runtime: {error}")))?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+    }
+    Ok(true)
+}
+
+fn init_config(name: &str, strict: bool, type_checker: bool) -> String {
+    format!(
+        r#"# Project: {name}
+# Generated by `x init`. Discovery order: x.toml, then x.<project>.toml.
+
+[cli]
+default-command = "run"
+color = "auto"
+
+[features]
+strict_typing = {strict}
+type_checker = {type_checker}
+
+[run]
+args = []
+
+[imports]
+default = [
+  "System.utils.Math",
+  "System.utils.JSON",
+  "System.io.Console",
+  "System.io.FileSystem",
+]
+"#
+    )
+}
+
+fn init_entry(name: &str, strict: bool) -> String {
+    if strict {
+        format!(
+            r#"// {name} - created by `x init`.
+void function main() {{
+    let string greeting = "Hello from {name}!";
+    print(greeting);
+}}
+"#
+        )
+    } else {
+        format!(
+            r#"// {name} - created by `x init`.
+function main() {{
+    print("Hello from {name}!");
+}}
+"#
+        )
+    }
+}
+
+const INIT_LAUNCHER: &str = r#"#!/bin/sh
+# Run this project's bundled X runtime.
+set -e
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -x "$dir/xrs" ]; then
+    exec "$dir/xrs" "$@"
+fi
+if command -v xrs >/dev/null 2>&1; then
+    exec xrs "$@"
+fi
+echo "x: no X runtime found; bundle one with 'x init --force' or install xrs" >&2
+exit 127
+"#;
+
+fn init_launcher() -> &'static str {
+    INIT_LAUNCHER
+}
+
+fn init_readme(name: &str, config_name: &str, entry: &str) -> String {
+    format!(
+        r"# {name}
+
+A self-contained X project created by `x init`.
+
+## Run
+
+```sh
+./x run {entry}
+```
+
+## Layout
+
+- `x` — the project-local launcher (a small shell script). It is only the
+  entry point: it finds and executes the interpreter for you.
+- `xrs` — the X interpreter binary that `./x` runs. `x init` bundles a copy
+  so the project runs without a global install; if the file is absent (for
+  example after `--no-binary`), `./x` falls back to an `xrs` on your `PATH`.
+- `{config_name}` — project settings: default command, features, and the
+  default import list.
+- `{entry}` — the starter program.
+
+Both `x` and `xrs` run the same compiler and VM; `x` is the convenient
+project-level wrapper.
+"
     )
 }
 

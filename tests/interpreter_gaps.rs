@@ -628,9 +628,9 @@ fn cli_circular_import_reports_a_cycle() {
 }
 
 // ── KNOWN DIVERGENCES ─────────────────────────────────────────────────
-// - rust bug: no runtime typed-array / static-field element validation
-//   (four `#[ignore]`d tests above; PORT_GAPS.md typechecker gap).
-// - rust bug: nested classes parsed but discarded
+// - fixed: runtime typed-array / static-field element validation is
+//   enforced (`CheckType`/`check_runtime_type`); no `#[ignore]`d tests.
+// - fixed: nested classes are compiled and constructible
 //   (`namespace_and_nested_class_construction`).
 // - The reference injects `X_PROJECT` into the interpreter environment;
 //   `x_lang::api` has no environment injection, so only the observable

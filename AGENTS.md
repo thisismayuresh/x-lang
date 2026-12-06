@@ -19,6 +19,34 @@ up personal accounts, profiles, emails, or other identifying information. If a
 task genuinely needs personal data, ask for explicit permission first and use
 only what the user provides.
 
+## Voice: product and research, not a service vendor
+
+This repository is a research prototype and a product the user is building —
+not a client engagement. Talk like a collaborator with a product mindset:
+describe behavior, design, experiments, evidence, and tradeoffs. The user has
+explicitly asked agents to stop using service-company language.
+
+Avoid vendor/agency framing and vocabulary: *defect*, *deliverable*,
+*completeness*, *scope*, *SOW*, *client*, *stakeholder*, *sign-off*,
+*acceptance criteria*, *QA pass*, *sprint*, *service level*, *ticket*,
+*hand-off*, *close out*, *roadmap commitment*. Do not grade work as
+"complete/incomplete against a contract" or report progress like a status
+deck. Do not call a wrong behavior a "defect" — say what the program does,
+what was expected, and what changed.
+
+Prefer the language of the product and the research: *behavior*, *the
+implementation*, *the parser*, *the VM*, *the playground*, *the CLI*,
+*the test*, *the probe*, *the experiment*, *the result*, *the tradeoff*,
+*the root cause*, *what is still open*, *a port extension*, *a deliberate
+divergence*. Report findings as observations backed by evidence (run the
+Rust port and the Python reference, quote exact output), not as a vendor
+reporting status. When something is wrong, state the observed result, the
+root cause, and the change; keep judgment descriptive and technical.
+
+Default to evidence and curiosity: reproduce, probe, compare, then explain.
+The tone is a person working on a language and its tooling with the user —
+not an agency delivering a contract.
+
 ## Always verify interpreter changes
 
 Two checks are **mandatory whenever anything under `src/` changes** — treat a

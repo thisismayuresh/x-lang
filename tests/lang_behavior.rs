@@ -2063,43 +2063,18 @@ fn uncaught_throw_location_follows_the_thrown_expression() {
     );
 }
 
-// KNOWN DIVERGENCES (reported, not fixed):
-// - rust bug: `match` with a `null` literal pattern never matches — the
-//   pattern compiles to the string constant `"null"`
-//   (src/compiler.rs:1213 `LiteralValue::Null => …Str("null")…`; the
-//   parser maps `null` to `Pattern::Literal` in src/parser/pattern.rs:49
-//   while `undefined` gets its own `Pattern::Undefined`).
-//   Repro: `print(match null { null => "empty", _ => "other" });`
-//   → prints `other`, reference prints `empty`.
-//   Test kept above as `#[ignore]`.
-// - rust bug: array destructuring with a defaulted item *and* a rest
-//   pattern panics the VM — src/vm.rs:3143 `sequence[items.len()..]`
-//   slices past the end when `items.len() > sequence.len()`.
-//   Repro: `function main(){ const [f, s = 20, ...r] = [10]; print(f, s, r.length); }`
-//   → panic "range start index 2 out of range for slice of length 1"
-//   (reference prints `10 20 0`). Test kept above as `#[ignore]`.
-// - rust bug: `const` reassignment *inside a function* is not rejected
-//   (the VM const check only tracks globals).
-//   Repro: `function main(){ const integer limit = 2; limit = 3; }` →
-//   runs fine; reference raises "Cannot reassign constant". Top-level
-//   const reassign is correctly rejected (parity t95).
-//   Test kept above as `#[ignore]`.
-// - rust bug: same-arity overloads (functions or constructors differing
-//   only in parameter types) always fail with "Call to overloaded … is
-//   ambiguous for the supplied argument types"; the VM never selects a
-//   candidate by runtime argument type.
-//   Repro: `function f(integer x){…} function f(string x){…}` then
-//   `f("Ada")` → error; reference calls the string overload.
-//   Test kept above as `#[ignore]`.
-// - rust bug: the `@trace` builtin is a no-op — it returns the
-//   decorated target without logging `Calling greet` /
-//   `Constructing Box` the way the reference does.
-//   Test kept above as `#[ignore]`.
-// - pending: nested classes (class declared inside a class body) are
-//   parsed and then discarded (src/parser/declaration.rs:498,
-//   src/compiler.rs:2893 "not compiled"), so `new Outer.Inner()` and
-//   `class Outer extends A.B.C` fail with "'Outer' has no member …".
-//   Tests kept above as `#[ignore]`.
+// KNOWN DIVERGENCES (previously reported; now fixed):
+// - fixed: `match` with a `null` literal pattern now matches.
+// - fixed: array destructuring with a defaulted item *and* a rest
+//   pattern no longer panics (`[f, s = 20, ...r]` on `[10]` prints
+//   `10 20 0`).
+// - fixed: `const` reassignment inside a function is rejected with
+//   "Cannot reassign constant".
+// - fixed: same-arity overloads differing only in parameter types now
+//   select a candidate by runtime argument type.
+// - fixed: `@trace` logs `Calling …` / `Constructing …`.
+// - fixed: nested classes are compiled, so `new Outer.Inner()` and
+//   `class Outer extends A.B.C` work.
 // - divergence (message only): huge-operand failures use different
 //   wording — `"x" * 99999999999999999999` reports
 //   `Invalid operands for '*'` (the literal becomes a float) instead of

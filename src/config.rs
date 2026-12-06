@@ -14,9 +14,10 @@
 use std::path::{Path, PathBuf};
 
 /// Reference `config.BUILTIN_COMMANDS`: a `[scripts]` name may not shadow
-/// one of these.
+/// one of these. `init` is a port-only command, so it is reserved here
+/// too.
 pub const BUILTIN_COMMANDS: &[&str] = &[
-    "run", "check", "build", "install", "repl", "format", "compile", "lint",
+    "run", "check", "build", "install", "repl", "format", "compile", "lint", "init",
 ];
 
 /// Reference `config.FEATURE_DEFAULTS` (sorted, as the "Available
@@ -1073,6 +1074,11 @@ pub fn config_from_str(text: &str, path: &Path) -> Result<Config, ConfigError> {
 
 /// Walk `directory` and its parents for an `x.toml` (reference
 /// `discover_config`).
+///
+/// The port also accepts a named project config, `x.<project>.toml`, when
+/// no `x.toml` is present (the file `x init` writes). `x.toml` always
+/// wins; among named configs the lexicographically first is used, and the
+/// repo's `x.test.toml` is never treated as a project config.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn discover_config(directory: &Path) -> Option<PathBuf> {
     let mut current = Some(directory);
@@ -1081,9 +1087,33 @@ pub fn discover_config(directory: &Path) -> Option<PathBuf> {
         if candidate.is_file() {
             return Some(candidate);
         }
+        if let Some(named) = named_project_config(directory) {
+            return Some(named);
+        }
         current = directory.parent();
     }
     None
+}
+
+/// `x.<name>.toml` in `directory`, ignoring `x.toml` and `x.test.toml`.
+/// Deterministic when several exist (first by file name).
+#[cfg(not(target_arch = "wasm32"))]
+fn named_project_config(directory: &Path) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(directory)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("x.") && name.ends_with(".toml") && name != "x.test.toml"
+                })
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
 }
 
 /// Read, parse, and validate the configuration file at `path`

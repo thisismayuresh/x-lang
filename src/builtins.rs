@@ -2134,20 +2134,64 @@ fn json_parse(_host: &mut dyn NativeHost, args: Vec<Value>) -> Result<Value, XEr
         bytes: text.as_bytes(),
         pos: 0,
     };
-    let value = parser.parse_value(0).map_err(|message| {
-        XError::typed(
-            format!("JSON.parse failed: {message}"),
-            "IllegalArgumentException",
-        )
+    let value = parser.parse_value(0).map_err(|error| {
+        let message = match error.position {
+            Some(pos) => format!(
+                "JSON.parse failed: {}: {}",
+                error.message,
+                json_location(text, pos)
+            ),
+            None => format!("JSON.parse failed: {}", error.message),
+        };
+        XError::typed(message, "IllegalArgumentException")
     })?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
         return Err(XError::typed(
-            "JSON.parse failed: trailing characters",
+            format!(
+                "JSON.parse failed: Extra data: {}",
+                json_location(text, parser.pos)
+            ),
             "IllegalArgumentException",
         ));
     }
     Ok(value)
+}
+
+/// Format a byte offset the way `CPython`'s `json` module reports it:
+/// `line L column C (char P)`, where `P` is the character offset.
+fn json_location(text: &str, byte_pos: usize) -> String {
+    let byte_pos = byte_pos.min(text.len());
+    let prefix = &text[..byte_pos];
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+    let column = text[line_start..byte_pos].chars().count() + 1;
+    let char_index = prefix.chars().count();
+    format!("line {line} column {column} (char {char_index})")
+}
+
+/// A JSON parse failure. `position` is the byte offset `CPython`'s `json`
+/// module would report; the depth-limit error is positionless, matching
+/// the reference wording.
+struct JsonError {
+    message: String,
+    position: Option<usize>,
+}
+
+impl JsonError {
+    fn at(message: impl Into<String>, position: usize) -> Self {
+        Self {
+            message: message.into(),
+            position: Some(position),
+        }
+    }
+
+    fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            position: None,
+        }
+    }
 }
 
 struct JsonParser<'a> {
@@ -2168,33 +2212,34 @@ impl JsonParser<'_> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_value(&mut self, depth: usize) -> Result<Value, String> {
+    fn parse_value(&mut self, depth: usize) -> Result<Value, JsonError> {
         if depth >= 500 {
-            return Err("value nests too deeply".to_string());
+            return Err(JsonError::plain("value nests too deeply"));
         }
         self.skip_ws();
         match self.peek() {
-            None => Err("unexpected end of input".to_string()),
+            None => Err(JsonError::at("Expecting value", self.pos)),
             Some(b'{') => self.parse_object(depth),
             Some(b'[') => self.parse_array(depth),
             Some(b'"') => self.parse_string().map(Value::string),
             Some(b't') => self.expect_literal("true").map(|()| Value::Bool(true)),
             Some(b'f') => self.expect_literal("false").map(|()| Value::Bool(false)),
             Some(b'n') => self.expect_literal("null").map(|()| Value::Null),
-            Some(_) => self.parse_number(),
+            Some(byte) if byte == b'-' || byte.is_ascii_digit() => self.parse_number(),
+            Some(_) => Err(JsonError::at("Expecting value", self.pos)),
         }
     }
 
-    fn expect_literal(&mut self, literal: &str) -> Result<(), String> {
+    fn expect_literal(&mut self, literal: &str) -> Result<(), JsonError> {
         if self.bytes[self.pos..].starts_with(literal.as_bytes()) {
             self.pos += literal.len();
             Ok(())
         } else {
-            Err(format!("expected `{literal}`"))
+            Err(JsonError::at("Expecting value", self.pos))
         }
     }
 
-    fn parse_object(&mut self, depth: usize) -> Result<Value, String> {
+    fn parse_object(&mut self, depth: usize) -> Result<Value, JsonError> {
         self.pos += 1; // '{'
         // Filled only on native; wasm has no environment to enumerate, so the
         // `mut` looks unused in the wasm32 build only.
@@ -2208,12 +2253,15 @@ impl JsonParser<'_> {
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
-                return Err("expected string key".to_string());
+                return Err(JsonError::at(
+                    "Expecting property name enclosed in double quotes",
+                    self.pos,
+                ));
             }
             let key = self.parse_string()?;
             self.skip_ws();
             if self.peek() != Some(b':') {
-                return Err("expected `:`".to_string());
+                return Err(JsonError::at("Expecting ':' delimiter", self.pos));
             }
             self.pos += 1;
             let value = self.parse_value(depth + 1)?;
@@ -2227,13 +2275,13 @@ impl JsonParser<'_> {
                     self.pos += 1;
                     break;
                 }
-                _ => return Err("expected `,` or `}`".to_string()),
+                _ => return Err(JsonError::at("Expecting ',' delimiter", self.pos)),
             }
         }
         Ok(Value::Object(Rc::new(RefCell::new(map))))
     }
 
-    fn parse_array(&mut self, depth: usize) -> Result<Value, String> {
+    fn parse_array(&mut self, depth: usize) -> Result<Value, JsonError> {
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -2252,25 +2300,31 @@ impl JsonParser<'_> {
                     self.pos += 1;
                     break;
                 }
-                _ => return Err("expected `,` or `]`".to_string()),
+                _ => return Err(JsonError::at("Expecting ',' delimiter", self.pos)),
             }
         }
         Ok(Value::array(items))
     }
 
-    fn parse_string(&mut self) -> Result<String, String> {
+    fn parse_string(&mut self) -> Result<String, JsonError> {
+        let start = self.pos;
         self.pos += 1; // '"'
         let mut out = String::new();
         loop {
-            let byte = self.peek().ok_or("unterminated string")?;
+            let byte = self
+                .peek()
+                .ok_or_else(|| JsonError::at("Unterminated string starting at", start))?;
             match byte {
                 b'"' => {
                     self.pos += 1;
                     return Ok(out);
                 }
                 b'\\' => {
+                    let backslash = self.pos;
                     self.pos += 1;
-                    let esc = self.peek().ok_or("unterminated escape")?;
+                    let esc = self
+                        .peek()
+                        .ok_or_else(|| JsonError::at("Unterminated string starting at", start))?;
                     self.pos += 1;
                     match esc {
                         b'"' => out.push('"'),
@@ -2283,27 +2337,30 @@ impl JsonParser<'_> {
                         b'f' => out.push('\u{c}'),
                         b'u' => {
                             if self.pos + 4 > self.bytes.len() {
-                                return Err("invalid \\u escape".to_string());
+                                return Err(JsonError::at("Invalid \\uXXXX escape", backslash));
                             }
                             let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| "invalid \\u escape".to_string())?;
+                                .map_err(|_| JsonError::at("Invalid \\uXXXX escape", backslash))?;
                             let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| "invalid \\u escape".to_string())?;
+                                .map_err(|_| JsonError::at("Invalid \\uXXXX escape", backslash))?;
                             self.pos += 4;
                             out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
                         }
-                        _ => return Err("invalid escape".to_string()),
+                        _ => return Err(JsonError::at("Invalid \\escape", backslash)),
                     }
+                }
+                byte if byte < 0x20 => {
+                    return Err(JsonError::at("Invalid control character at", self.pos));
                 }
                 _ => {
                     // Multi-byte UTF-8: copy the full sequence.
                     let start = self.pos;
                     let len = utf8_len(byte);
                     if start + len > self.bytes.len() {
-                        return Err("invalid UTF-8".to_string());
+                        return Err(JsonError::at("Unterminated string starting at", start));
                     }
                     let chunk = std::str::from_utf8(&self.bytes[start..start + len])
-                        .map_err(|_| "invalid UTF-8".to_string())?;
+                        .map_err(|_| JsonError::at("Invalid control character at", start))?;
                     out.push_str(chunk);
                     self.pos += len;
                 }
@@ -2311,7 +2368,7 @@ impl JsonParser<'_> {
         }
     }
 
-    fn parse_number(&mut self) -> Result<Value, String> {
+    fn parse_number(&mut self) -> Result<Value, JsonError> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -2335,19 +2392,19 @@ impl JsonParser<'_> {
             }
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid number".to_string())?;
+            .map_err(|_| JsonError::at("Expecting value", start))?;
         if text.is_empty() || text == "-" {
-            return Err("invalid number".to_string());
+            return Err(JsonError::at("Expecting value", start));
         }
         if text.contains('.') || text.contains('e') || text.contains('E') {
             text.parse::<f64>()
                 .map(Value::Float)
-                .map_err(|_| "invalid number".to_string())
+                .map_err(|_| JsonError::at("Expecting value", start))
         } else {
             text.parse::<i64>()
                 .map(Value::Int)
                 .or_else(|_| text.parse::<f64>().map(Value::Float))
-                .map_err(|_| "invalid number".to_string())
+                .map_err(|_| JsonError::at("Expecting value", start))
         }
     }
 }

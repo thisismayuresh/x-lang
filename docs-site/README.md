@@ -234,6 +234,7 @@ in the Rust binary. `--watch` works for `run`, `check`, and `format`, and
 ```sh
 x run path/to/main.x [arguments...]
 x path/to/main.x [arguments...]
+x init [name]
 x check path/to/main.x
 x lint path/to/main.x
 x build path/to/main.x
@@ -252,6 +253,18 @@ x help
 
 - `run` executes an X source file and supplies remaining command-line values
   through the `string[] args` parameter to `main`.
+- `init [name]` scaffolds a self-contained project in `./<name>/`: a named
+  `x.<name>.toml` config, a starter entry file (`main.x`), an executable `x`
+  launcher, a bundled copy of the `xrs` runtime, `README.md`, and a
+  `.gitignore` for the binary. `x` is the project-local launcher; `xrs` is
+  the interpreter binary it executes. The launcher prefers the bundled copy
+  and falls back to an `xrs` on `PATH`. On a terminal it asks for the
+  project name, entry file, strict typing, type checker, and whether to bundle
+  the runtime;
+  `--yes` accepts the defaults. `--directory`, `--entry`, `--name`,
+  `--strict`/`--no-strict`, `--no-type-checker`, `--no-binary`, `--here`,
+  `--force`, and `-y` make it scriptable. A non-empty target is refused
+  unless `--force` is given. Run the result with `cd <name> && ./x run main.x`.
 - Running `x file.x` is shorthand for `x run file.x`.
 - The entry file may have any name; `main.x` is only the CLI/playground
   default. A zero- or one-argument `main` is auto-invoked when present;
@@ -318,7 +331,10 @@ x help
 ## Project configuration
 
 The CLI discovers `x.toml` in the current directory by default, falling back
-to the source file's directory when the current directory has none. Pass
+to the source file's directory when the current directory has none. A named
+project config written by `x init`, `x.<project>.toml`, is also discovered
+when no `x.toml` is present (`x.toml` always wins; `x.test.toml` is never
+treated as a project config). Pass
 `--config path/to/file.toml` to select another file, or `--no-config` to
 disable discovery. Command-line `--feature NAME=on|off` settings override
 feature values in TOML. The supported features are `access_modifiers`,

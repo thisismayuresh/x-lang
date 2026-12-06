@@ -2,9 +2,8 @@
 //! the runtime half of `test_import_scoping.py` (per-file privacy), and
 //! the runtime half of `test_namespace_imports.py`.
 //!
-//! Two per-file-privacy tests remain `#[ignore]`d with `rust bug:`
-//! reasons (member-import scope leakage) and are listed in
-//! KNOWN DIVERGENCES; everything else passes.
+//! The per-file-privacy member-import tests now pass (scope leakage
+//! fixed); no test in this file is `#[ignore]`d.
 
 use x_lang::api::{self, run_files};
 

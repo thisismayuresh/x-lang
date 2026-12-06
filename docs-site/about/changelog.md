@@ -16,7 +16,7 @@ on its own (`vscode-xlang/package.json`).
 
 - **`x-lang` crate — `0.2.0`** (`Cargo.toml`; the Python `x` CLI package
   and `pyproject.toml` are gone — the Rust `xrs` binary implements
-  `run` / `check` / `format` / `repl` / `version` / `help`, plus
+  `run` / `init` / `check` / `format` / `repl` / `version` / `help`, plus
   `--watch` for `run`, `check`, and `format`)
 - **VS Code extension — `0.1.7`** (`vscode-xlang/package.json`; bundles
   the Rust `xlsp` language server; the Python server is gone)
@@ -62,6 +62,47 @@ on its own (`vscode-xlang/package.json`).
 
 
 ## Unreleased
+
+### CLI — `x init`
+
+- **`x init [name]` scaffolds a self-contained X project.** It creates
+  `./<name>/` with a named `x.<name>.toml` config, a starter entry file
+  (`main.x`), an executable `x` launcher, a bundled copy of the `xrs`
+  runtime (`--no-binary` opts out), `README.md`, and a `.gitignore`. The
+  executable `x` is the project-level entry point; `xrs` is the interpreter
+  it executes, bundled by default and falling back to an `xrs` on `PATH`.
+  Generated READMEs explain both. On a
+  terminal it asks for the project name, entry file, strict typing, type
+  checker, and whether to bundle the runtime; `--yes` accepts defaults, and
+  `--directory`, `--entry`, `--name`, `--strict`/`--no-strict`,
+  `--no-type-checker`, `--here`, `--force`, and `-y` make it scriptable.
+  Non-empty targets are refused unless `--force` is passed.
+- **`x.<project>.toml` is discovered when `x.toml` is absent.** Discovery
+  still prefers `x.toml`; among named configs the lexicographically first is
+  used, and `x.test.toml` is never treated as a project config. The LSP uses
+  the same discovery, so editor settings follow the generated project.
+- Covered by `tests/cli_init.rs` (5 tests: scaffold + bundled/launcher run,
+  named-config discovery, overwrite safety, flag matrix, usage errors).
+
+### Bug fixes
+
+- **`JSON.parse` failures now quote CPython's `json` wording.** Malformed
+  documents report `Expecting property name enclosed in double quotes: line
+  1 column 2 (char 1)`, `Expecting value`, `Expecting ',' delimiter`,
+  `Extra data`, `Unterminated string starting at`, invalid escapes, and
+  control characters with the same `line/column/char` offsets as the
+  reference. The parser now carries a positioned `JsonError` and formats
+  offsets via `json_location`; the 500-level `nests too deeply` cap is
+  unchanged. `tests/json_template_deep.rs::parse_garbage_exact_messages_match_reference`
+  is un-ignored.
+- **Stale `KNOWN DIVERGENCES` blocks reconciled.** Match-null, destructuring
+  default+rest, local `const`, same-arity overloads, `@trace`, nested
+  classes, deep unary/template nesting, the string-length cap, `Math.pow`
+  range, JSON depth/cycles/functions/indent, and library import rejection
+  were already fixed; their comments and `#[ignore]` markers are cleared.
+  The `null`-to-non-nullable test now runs through the config/type-checker
+  path that the CLI and reference use. Only the intentional Set hash-order
+  divergence remains ignored.
 
 ### File vault
 

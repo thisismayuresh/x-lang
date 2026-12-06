@@ -39,7 +39,7 @@ const USER_REPORT: &str = "integer function hello() {\n    let integer a =\"Hell
 
 #[test]
 fn bare_return_is_allowed_in_void_functions_and_methods() {
-    let source = r#"
+    let source = r"
 void function stop(integer value) {
     if (value < 0) {
         return;
@@ -60,7 +60,7 @@ function main() {
     box.close();
     return 0;
 }
-"#;
+";
     let result = run(source, &config(""));
     assert!(
         result.ok,

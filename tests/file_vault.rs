@@ -273,7 +273,7 @@ fn file_vault_shreds_the_original_folder_after_split() {
 
 #[test]
 fn file_system_overwrite_bytes_writes_in_place_without_truncating() {
-    let source = r#"
+    let source = r"
 import System.io.FileSystem
 
 function main(string[] args) {
@@ -284,7 +284,7 @@ function main(string[] args) {
     print(FileSystem.readBytes(path, 0, 5));
     FileSystem.deleteFile(path);
 }
-"#;
+";
 
     let directory = scratch("overwrite-bytes");
     let path = directory.join("bytes.bin");
